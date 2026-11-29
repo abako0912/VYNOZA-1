@@ -256,7 +256,7 @@ class SettingsScreenTest {
       composeTestRule.waitForIdle()
       val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
       val copiedText = clipboard.primaryClip?.getItemAt(0)?.text?.toString().orEmpty()
-      assertTrue(copiedText.contains("v1.0.9 (Build 10)"))
+      assertTrue(copiedText.contains("v1.0.10 (Build 11)"))
       composeTestRule.onNodeWithTag("settings_dialog_close_button").performClick()
       composeTestRule.waitForIdle()
 
