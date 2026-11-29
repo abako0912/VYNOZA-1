@@ -266,7 +266,7 @@ class SettingsScreenTest {
       composeTestRule.waitForIdle()
       composeTestRule.onNodeWithTag("settings_about_dialog").assertIsDisplayed()
       composeTestRule
-        .onNode(hasText("v1.0.9 (Build 10)") and hasAnyAncestor(hasTestTag("settings_about_dialog")))
+        .onNode(hasText("v1.0.10 (Build 11)") and hasAnyAncestor(hasTestTag("settings_about_dialog")))
         .performScrollTo()
         .assertIsDisplayed()
       composeTestRule
