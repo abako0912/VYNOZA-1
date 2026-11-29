@@ -141,8 +141,8 @@ class SettingsScreenTest {
             onOpenNotifications = { notificationsOpened = true },
             onSignOut = { signedOut = true },
             appUpdateState = updateState.value,
-            currentAppVersionName = "1.0.9",
-            currentAppVersionCode = 10,
+            currentAppVersionName = "1.0.10",
+            currentAppVersionCode = 11,
             onCheckForUpdates = { checkUpdatesClicks += 1 },
             onOpenUpdateDialog = { openUpdateDialogClicks += 1 },
           )
