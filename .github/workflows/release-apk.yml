@@ -130,9 +130,10 @@ jobs:
           echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
 
-      - name: Configure Audius API key for build
+      - name: Configure build environment variables
         env:
           AUDIUS_API_KEY_SECRET: ${{ secrets.AUDIUS_API_KEY }}
+          PUSH_WORKER_URL_SECRET: ${{ secrets.VYNOZA_PUSH_WORKER_URL }}
         run: |
           CLEAN_KEY=$(printf '%s' "$AUDIUS_API_KEY_SECRET" | tr -d '\r\n ')
           if [ -z "$CLEAN_KEY" ]; then
@@ -140,6 +141,10 @@ jobs:
             exit 1
           fi
           printf 'AUDIUS_API_KEY=%s\n' "$CLEAN_KEY" > .env
+          CLEAN_WORKER_URL=$(printf '%s' "$PUSH_WORKER_URL_SECRET" | tr -d '\r\n ')
+          if [ -n "$CLEAN_WORKER_URL" ]; then
+            printf 'VYNOZA_PUSH_WORKER_URL=%s\n' "$CLEAN_WORKER_URL" >> .env
+          fi
 
       - name: Make Gradle wrapper executable
         run: chmod +x gradlew

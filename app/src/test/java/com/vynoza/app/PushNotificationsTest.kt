@@ -204,6 +204,10 @@ class PushNotificationsTest {
     assertEquals(null, PushDispatchClient.resolveConfiguredWorkerUrl(""))
     assertEquals(null, PushDispatchClient.resolveConfiguredWorkerUrl(PushDispatchClient.WORKER_URL_PLACEHOLDER))
     assertEquals("https://worker.example", PushDispatchClient.resolveConfiguredWorkerUrl("https://worker.example/"))
+    assertEquals(
+      "https://vynoza-push.abubakarbako968.workers.dev",
+      PushDispatchClient.resolveConfiguredWorkerUrl(BuildConfig.VYNOZA_PUSH_WORKER_URL),
+    )
     assertEquals(PushDispatchOutcome.Success, clientWithStatus(500).dispatch("", "jwt", payload))
     assertEquals(
       PushDispatchOutcome.Success,
