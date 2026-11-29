@@ -1,5 +1,9 @@
 package com.vynoza.app.ui.notifications
 
+import android.Manifest
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -26,27 +30,43 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Comment
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.Notifications
+import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PersonAdd
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vynoza.app.R
 import com.vynoza.app.core.model.NotificationType
 import com.vynoza.app.core.model.UiState
 import com.vynoza.app.core.model.VynozaNotification
+import com.vynoza.app.data.preferences.VynozaAppPreferences
+import com.vynoza.app.push.VynozaForegroundTracker
+import com.vynoza.app.push.VynozaNotificationDisplayHelper
 import com.vynoza.app.ui.components.VynozaEmptyStateCard
 import com.vynoza.app.ui.components.VynozaErrorCard
 import com.vynoza.app.ui.theme.VynozaBorderSubtle
@@ -61,10 +81,56 @@ import com.vynoza.app.ui.theme.VynozaVioletContainer
 fun NotificationsScreen(
   viewModel: NotificationsViewModel,
   onOpenCreatorProfile: (String) -> Unit = {},
+  onOpenVideo: (videoId: String, commentId: String?) -> Unit = { _, _ -> },
+  appPreferences: VynozaAppPreferences = VynozaAppPreferences(),
+  onUpdatePushPreferences: (Boolean, Boolean, Boolean, Boolean) -> Unit = { _, _, _, _ -> },
+  onNotificationPermissionPrompted: () -> Unit = {},
+  showPermissionBannerIfDisabled: Boolean = false,
   modifier: Modifier = Modifier,
 ) {
+  val context = LocalContext.current
+  val lifecycleOwner = LocalLifecycleOwner.current
   val notificationsState by viewModel.notificationsState.collectAsStateWithLifecycle()
   val selectedFilter by viewModel.selectedFilter.collectAsStateWithLifecycle()
+  var showPushPrefsDialog by remember { mutableStateOf(false) }
+  var osNotificationsEnabled by remember {
+    mutableStateOf(VynozaNotificationDisplayHelper.areSystemNotificationsEnabled(context))
+  }
+
+  DisposableEffect(lifecycleOwner, context) {
+    VynozaForegroundTracker.isNotificationsScreenVisible = true
+    val observer =
+      LifecycleEventObserver { _, event ->
+        if (event == Lifecycle.Event.ON_RESUME) {
+          osNotificationsEnabled = VynozaNotificationDisplayHelper.areSystemNotificationsEnabled(context)
+        }
+      }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose {
+      VynozaForegroundTracker.isNotificationsScreenVisible = false
+      lifecycleOwner.lifecycle.removeObserver(observer)
+    }
+  }
+
+  val permissionLauncher =
+    rememberLauncherForActivityResult(
+      contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+      onNotificationPermissionPrompted()
+      osNotificationsEnabled = granted && VynozaNotificationDisplayHelper.areSystemNotificationsEnabled(context)
+      if (!granted) {
+        VynozaNotificationDisplayHelper.openAppNotificationSettings(context)
+      }
+    }
+
+  if (showPushPrefsDialog) {
+    PushNotificationPreferencesDialog(
+      preferences = appPreferences,
+      onUpdatePreferences = onUpdatePushPreferences,
+      onPermissionPrompted = onNotificationPermissionPrompted,
+      onDismiss = { showPushPrefsDialog = false },
+    )
+  }
 
   Column(
     modifier = modifier
@@ -76,11 +142,37 @@ fun NotificationsScreen(
   ) {
     Column(modifier = Modifier.fillMaxWidth().widthIn(max = 640.dp)) {
       Spacer(modifier = Modifier.height(16.dp))
-      Text(
-        text = stringResource(R.string.notifications_title),
-        style = MaterialTheme.typography.headlineMedium,
-        color = MaterialTheme.colorScheme.onBackground,
-      )
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Text(
+          text = stringResource(R.string.notifications_title),
+          style = MaterialTheme.typography.headlineMedium,
+          color = MaterialTheme.colorScheme.onBackground,
+        )
+        OutlinedButton(
+          onClick = { showPushPrefsDialog = true },
+          shape = RoundedCornerShape(20.dp),
+          border = BorderStroke(1.dp, VynozaBorderSubtle),
+          contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+          modifier = Modifier.height(48.dp).testTag("notifications_push_prefs_button"),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.Tune,
+            contentDescription = null,
+            tint = VynozaLavenderSoft,
+            modifier = Modifier.size(18.dp),
+          )
+          Spacer(modifier = Modifier.size(6.dp))
+          Text(
+            text = stringResource(R.string.push_prefs_button),
+            style = MaterialTheme.typography.labelLarge,
+            color = VynozaLavenderSoft,
+          )
+        }
+      }
       Spacer(modifier = Modifier.height(12.dp))
       Row(
         modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -104,6 +196,60 @@ fun NotificationsScreen(
               selectedBorderColor = VynozaPurplePrimary,
             ),
           )
+        }
+      }
+
+      if (showPermissionBannerIfDisabled && !osNotificationsEnabled) {
+        Spacer(modifier = Modifier.height(10.dp))
+        Surface(
+          shape = RoundedCornerShape(16.dp),
+          color = VynozaSurfaceElevated,
+          border = BorderStroke(1.dp, VynozaPurplePrimary.copy(alpha = 0.5f)),
+          modifier = Modifier.fillMaxWidth().testTag("notifications_enable_push_banner"),
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth().padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.NotificationsActive,
+              contentDescription = null,
+              tint = VynozaLavenderSoft,
+              modifier = Modifier.size(24.dp),
+            )
+            Column(
+              modifier = Modifier.weight(1f),
+              verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+              Text(
+                text = stringResource(R.string.push_banner_enable_title),
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+              )
+              Text(
+                text = stringResource(R.string.push_banner_enable_subtitle),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            Button(
+              onClick = {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                  !VynozaNotificationDisplayHelper.hasPostNotificationsPermission(context)
+                ) {
+                  permissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } else {
+                  VynozaNotificationDisplayHelper.openAppNotificationSettings(context)
+                }
+              },
+              shape = RoundedCornerShape(12.dp),
+              colors = ButtonDefaults.buttonColors(containerColor = VynozaPurplePrimary),
+              modifier = Modifier.height(48.dp).testTag("notifications_enable_push_cta"),
+            ) {
+              Text(stringResource(R.string.push_prefs_enable_cta))
+            }
+          }
         }
       }
     }
@@ -148,8 +294,22 @@ fun NotificationsScreen(
                   if (!item.read) {
                     viewModel.markAsRead(item.id)
                   }
-                  if (item.actorId.isNotBlank() && item.actorId != NotificationType.SYSTEM.wireValue) {
-                    onOpenCreatorProfile(item.actorId)
+                  val type = NotificationType.fromWire(item.type)
+                  val videoId = item.targetVideoId?.takeIf { it.isNotBlank() }
+                  when {
+                    type == NotificationType.COMMENT && videoId != null -> {
+                      onOpenVideo(
+                        videoId,
+                        item.targetCommentId?.takeIf { it.isNotBlank() }
+                          ?: com.vynoza.app.push.PushDeepLinkIntents.OPEN_COMMENTS_SENTINEL,
+                      )
+                    }
+                    type == NotificationType.LIKE && videoId != null -> {
+                      onOpenVideo(videoId, null)
+                    }
+                    item.actorId.isNotBlank() && item.actorId != NotificationType.SYSTEM.wireValue -> {
+                      onOpenCreatorProfile(item.actorId)
+                    }
                   }
                 },
               )

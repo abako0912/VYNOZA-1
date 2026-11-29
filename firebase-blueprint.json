@@ -201,6 +201,10 @@
           "type": "string",
           "description": "Optional related video ID."
         },
+        "targetCommentId": {
+          "type": "string",
+          "description": "Optional related comment document ID for comment notifications."
+        },
         "message": {
           "type": "string",
           "description": "Notification message body (1-240 characters)."
@@ -360,6 +364,70 @@
         }
       },
       "required": ["videoId", "userId", "createdAt"]
+    },
+    "UserFcmToken": {
+      "title": "UserFcmToken",
+      "description": "Owner-scoped Android FCM registration token keyed by installation ID.",
+      "type": "object",
+      "properties": {
+        "token": {
+          "type": "string",
+          "description": "Firebase Cloud Messaging device registration token."
+        },
+        "installationId": {
+          "type": "string",
+          "description": "App installation identifier matching document ID."
+        },
+        "platform": {
+          "type": "string",
+          "enum": ["android"],
+          "description": "Client device platform."
+        },
+        "appVersion": {
+          "type": "string",
+          "description": "Installed application version name/code."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when installation token was first registered."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest token refresh."
+        }
+      },
+      "required": ["token", "installationId", "platform", "appVersion", "createdAt", "updatedAt"]
+    },
+    "NotificationPreferences": {
+      "title": "NotificationPreferences",
+      "description": "Owner-scoped push notification preference toggles stored at /users/{userId}/preferences/notifications.",
+      "type": "object",
+      "properties": {
+        "pushEnabled": {
+          "type": "boolean",
+          "description": "Master switch for Android push notifications."
+        },
+        "likesEnabled": {
+          "type": "boolean",
+          "description": "Whether like push notifications are enabled."
+        },
+        "commentsEnabled": {
+          "type": "boolean",
+          "description": "Whether comment push notifications are enabled."
+        },
+        "followsEnabled": {
+          "type": "boolean",
+          "description": "Whether new follower push notifications are enabled."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last preference update."
+        }
+      },
+      "required": ["pushEnabled", "likesEnabled", "commentsEnabled", "followsEnabled", "updatedAt"]
     }
   },
   "firestore": {
@@ -386,6 +454,14 @@
     "/users/{userId}/notifications/{notificationId}": {
       "schema": { "$ref": "#/entities/VynozaNotification" },
       "description": "Owner-scoped notifications for likes, comments, and followers."
+    },
+    "/users/{userId}/fcm_tokens/{installationId}": {
+      "schema": { "$ref": "#/entities/UserFcmToken" },
+      "description": "Owner-only FCM device token registrations for background push delivery."
+    },
+    "/users/{userId}/preferences/{prefId}": {
+      "schema": { "$ref": "#/entities/NotificationPreferences" },
+      "description": "Owner-only notification preferences document (prefId = 'notifications')."
     },
     "/users/{userId}/following/{targetUserId}": {
       "schema": { "$ref": "#/entities/FollowEdge" },

@@ -1287,6 +1287,334 @@ test("Followers subcollection (/users/{uid}/followers): reads, anti-spoofing, du
   );
 });
 
+test("Atomic social notifications: like/comment/follow transactions, anti-forgery, legacy comment compat, FCM tokens, and preferences", async () => {
+  const CARA_UID = "cara_uid_789";
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const now = new Date(Date.now() - 10000);
+    for (const [uid, uname, name] of [
+      [ALICE_UID, "alice_v", "Alice"],
+      [BOB_UID, "bob_v", "Bob"],
+      [CARA_UID, "cara_k", "Cara"],
+    ]) {
+      await ctx.firestore().collection("users_public").doc(uid).set({
+        userId: uid,
+        username: uname,
+        displayName: name,
+        bio: "",
+        discoverable: true,
+        followersCount: 0,
+        followingCount: 0,
+        videosCount: uid === ALICE_UID ? 1 : 0,
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+    await ctx.firestore().collection("videos").doc("vid_atomic_1").set({
+      authorId: ALICE_UID,
+      authorUsername: "alice_v",
+      caption: "Atomic notification clip",
+      visibility: "public",
+      status: "ready",
+      storagePath: "vynoza/videos/atomic",
+      playbackUrl: "https://res.cloudinary.com/idkq3e9l/video/upload/v1/atomic.mp4",
+      likesCount: 0,
+      commentsCount: 0,
+      sharesCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
+  });
+
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const caraDb = testEnv.authenticatedContext(CARA_UID).firestore();
+
+  // 1. Forged notifications WITHOUT canonical like/comment/follow must FAIL
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("notifications").doc("forged_like").set({
+      recipientId: ALICE_UID,
+      actorId: BOB_UID,
+      actorUsername: "bob_v",
+      type: "like",
+      targetVideoId: "vid_atomic_1",
+      message: "@bob_v liked your video",
+      read: false,
+      createdAt: new Date(Date.now() - 500),
+    })
+  );
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("notifications").doc("forged_follow").set({
+      recipientId: ALICE_UID,
+      actorId: BOB_UID,
+      actorUsername: "bob_v",
+      type: "follow",
+      message: "@bob_v started following you",
+      read: false,
+      createdAt: new Date(Date.now() - 500),
+    })
+  );
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("notifications").doc("forged_system").set({
+      recipientId: ALICE_UID,
+      actorId: BOB_UID,
+      actorUsername: "bob_v",
+      type: "system",
+      message: "Fake system alert",
+      read: false,
+      createdAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // 2. Atomic LIKE transaction (4 writes: likes, liked_videos, video likesCount, notification) SUCCEEDS
+  await assertSucceeds(
+    bobDb.runTransaction(async (tx) => {
+      const videoRef = bobDb.collection("videos").doc("vid_atomic_1");
+      const likeRef = videoRef.collection("likes").doc(BOB_UID);
+      const likedRef = bobDb.collection("users").doc(BOB_UID).collection("liked_videos").doc("vid_atomic_1");
+      const notifRef = bobDb.collection("users").doc(ALICE_UID).collection("notifications").doc("notif_like_1");
+      const videoSnap = await tx.get(videoRef);
+      const now = new Date(Date.now() - 400);
+      tx.set(likeRef, { videoId: "vid_atomic_1", userId: BOB_UID, createdAt: now });
+      tx.set(likedRef, { videoId: "vid_atomic_1", userId: BOB_UID, createdAt: now });
+      tx.update(videoRef, { likesCount: videoSnap.data().likesCount + 1, updatedAt: now });
+      tx.set(notifRef, {
+        recipientId: ALICE_UID,
+        actorId: BOB_UID,
+        actorUsername: "bob_v",
+        type: "like",
+        targetVideoId: "vid_atomic_1",
+        message: "@bob_v liked your video",
+        read: false,
+        createdAt: now,
+      });
+    })
+  );
+
+  // Self-notification (Alice liking her own video and writing notification to herself) must FAIL
+  await assertFails(
+    aliceDb.runTransaction(async (tx) => {
+      const videoRef = aliceDb.collection("videos").doc("vid_atomic_1");
+      const likeRef = videoRef.collection("likes").doc(ALICE_UID);
+      const likedRef = aliceDb.collection("users").doc(ALICE_UID).collection("liked_videos").doc("vid_atomic_1");
+      const notifRef = aliceDb.collection("users").doc(ALICE_UID).collection("notifications").doc("notif_self_like");
+      const videoSnap = await tx.get(videoRef);
+      const now = new Date(Date.now() - 350);
+      tx.set(likeRef, { videoId: "vid_atomic_1", userId: ALICE_UID, createdAt: now });
+      tx.set(likedRef, { videoId: "vid_atomic_1", userId: ALICE_UID, createdAt: now });
+      tx.update(videoRef, { likesCount: videoSnap.data().likesCount + 1, updatedAt: now });
+      tx.set(notifRef, {
+        recipientId: ALICE_UID,
+        actorId: ALICE_UID,
+        actorUsername: "alice_v",
+        type: "like",
+        targetVideoId: "vid_atomic_1",
+        message: "@alice_v liked your video",
+        read: false,
+        createdAt: now,
+      });
+    })
+  );
+
+  // 3. Atomic COMMENT transaction with targetCommentId (3 writes: comment, video, notification) SUCCEEDS
+  await assertSucceeds(
+    bobDb.runTransaction(async (tx) => {
+      const videoRef = bobDb.collection("videos").doc("vid_atomic_1");
+      const commentRef = videoRef.collection("comments").doc("cmt_bob_1");
+      const notifRef = bobDb.collection("users").doc(ALICE_UID).collection("notifications").doc("notif_cmt_1");
+      const videoSnap = await tx.get(videoRef);
+      const now = new Date(Date.now() - 300);
+      tx.set(commentRef, {
+        videoId: "vid_atomic_1",
+        authorId: BOB_UID,
+        authorUsername: "bob_v",
+        authorDisplayName: "Bob",
+        text: "Fire edit!",
+        createdAt: now,
+      });
+      tx.update(videoRef, {
+        commentsCount: videoSnap.data().commentsCount + 1,
+        lastCommentId: "cmt_bob_1",
+        updatedAt: now,
+      });
+      tx.set(notifRef, {
+        recipientId: ALICE_UID,
+        actorId: BOB_UID,
+        actorUsername: "bob_v",
+        type: "comment",
+        targetVideoId: "vid_atomic_1",
+        targetCommentId: "cmt_bob_1",
+        message: "@bob_v commented: Fire edit!",
+        read: false,
+        createdAt: now,
+      });
+    })
+  );
+
+  // Cara CANNOT forge a comment notification referencing Bob's targetCommentId!
+  await assertFails(
+    caraDb.collection("users").doc(ALICE_UID).collection("notifications").doc("forged_cmt_cara").set({
+      recipientId: ALICE_UID,
+      actorId: CARA_UID,
+      actorUsername: "cara_k",
+      type: "comment",
+      targetVideoId: "vid_atomic_1",
+      targetCommentId: "cmt_bob_1",
+      message: "@cara_k spoofed comment",
+      read: false,
+      createdAt: new Date(Date.now() - 250),
+    })
+  );
+
+  // Comment notification WITHOUT targetCommentId must FAIL even when commentsCount > 0
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("notifications").doc("legacy_cmt_notif").set({
+      recipientId: ALICE_UID,
+      actorId: BOB_UID,
+      actorUsername: "bob_v",
+      type: "comment",
+      targetVideoId: "vid_atomic_1",
+      message: "@bob_v commented: legacy client",
+      read: false,
+      createdAt: new Date(Date.now() - 200),
+    })
+  );
+
+  // Older clients creating a comment WITHOUT writing a notification continue to succeed
+  await assertSucceeds(
+    bobDb.runTransaction(async (tx) => {
+      const videoRef = bobDb.collection("videos").doc("vid_atomic_1");
+      const commentRef = videoRef.collection("comments").doc("cmt_bob_legacy");
+      const videoSnap = await tx.get(videoRef);
+      const now = new Date(Date.now() - 180);
+      tx.set(commentRef, {
+        videoId: "vid_atomic_1",
+        authorId: BOB_UID,
+        authorUsername: "bob_v",
+        authorDisplayName: "Bob",
+        text: "Legacy client comment still works",
+        createdAt: now,
+      });
+      tx.update(videoRef, {
+        commentsCount: videoSnap.data().commentsCount + 1,
+        lastCommentId: "cmt_bob_legacy",
+        updatedAt: now,
+      });
+    })
+  );
+
+  // Notification mark-as-read with targetCommentId present continues to succeed for Alice
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("notifications").doc("notif_cmt_1").update({
+      read: true,
+    })
+  );
+
+  // 4. Atomic FOLLOW transaction (5 writes: following, followers, bob public, alice public, notification) SUCCEEDS
+  await assertSucceeds(
+    bobDb.runTransaction(async (tx) => {
+      const followingRef = bobDb.collection("users").doc(BOB_UID).collection("following").doc(ALICE_UID);
+      const followerRef = bobDb.collection("users").doc(ALICE_UID).collection("followers").doc(BOB_UID);
+      const bobRef = bobDb.collection("users_public").doc(BOB_UID);
+      const aliceRef = bobDb.collection("users_public").doc(ALICE_UID);
+      const notifRef = bobDb.collection("users").doc(ALICE_UID).collection("notifications").doc("notif_follow_1");
+      const bobSnap = await tx.get(bobRef);
+      const aliceSnap = await tx.get(aliceRef);
+      const now = new Date(Date.now() - 150);
+      tx.set(followingRef, {
+        followerId: BOB_UID,
+        targetUserId: ALICE_UID,
+        targetUsername: "alice_v",
+        createdAt: now,
+      });
+      tx.set(followerRef, {
+        followerId: BOB_UID,
+        targetUserId: ALICE_UID,
+        followerUsername: "bob_v",
+        createdAt: now,
+      });
+      tx.update(bobRef, { followingCount: bobSnap.data().followingCount + 1, updatedAt: now });
+      tx.update(aliceRef, { followersCount: aliceSnap.data().followersCount + 1, updatedAt: now });
+      tx.set(notifRef, {
+        recipientId: ALICE_UID,
+        actorId: BOB_UID,
+        actorUsername: "bob_v",
+        type: "follow",
+        message: "@bob_v started following you",
+        read: false,
+        createdAt: now,
+      });
+    })
+  );
+
+  // 5. FCM tokens (/users/{uid}/fcm_tokens/{installationId}) are strictly owner-only
+  const tokenCreatedAt = new Date(Date.now() - 5000);
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("fcm_tokens").doc("inst_pixel_1").set({
+      token: "fcm_token_sample_abcdefghijklmnopqrstuvwxyz_123456",
+      installationId: "inst_pixel_1",
+      platform: "android",
+      appVersion: "1.0.10",
+      createdAt: tokenCreatedAt,
+      updatedAt: tokenCreatedAt,
+    })
+  );
+  // Owner can refresh token while preserving createdAt
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("fcm_tokens").doc("inst_pixel_1").update({
+      token: "fcm_token_refreshed_abcdefghijklmnopqrstuvwxyz_7890",
+      appVersion: "1.0.10",
+      updatedAt: new Date(Date.now() - 100),
+    })
+  );
+  // Bob cannot read, write, or delete Alice's FCM tokens
+  await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("fcm_tokens").get());
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("fcm_tokens").doc("inst_bob").set({
+      token: "fcm_token_forged_abcdefghijklmnopqrstuvwxyz_123456",
+      installationId: "inst_bob",
+      platform: "android",
+      appVersion: "1.0.10",
+      createdAt: tokenCreatedAt,
+      updatedAt: tokenCreatedAt,
+    })
+  );
+  await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("fcm_tokens").doc("inst_pixel_1").delete());
+  // Alice can delete her own token on sign-out
+  await assertSucceeds(aliceDb.collection("users").doc(ALICE_UID).collection("fcm_tokens").doc("inst_pixel_1").delete());
+
+  // 6. Notification preferences (/users/{uid}/preferences/notifications) are strictly owner-only
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("preferences").doc("notifications").set({
+      pushEnabled: true,
+      likesEnabled: true,
+      commentsEnabled: false,
+      followsEnabled: true,
+      updatedAt: new Date(Date.now() - 100),
+    })
+  );
+  await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("preferences").doc("notifications").get());
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("preferences").doc("notifications").set({
+      pushEnabled: false,
+      likesEnabled: false,
+      commentsEnabled: false,
+      followsEnabled: false,
+      updatedAt: new Date(Date.now() - 50),
+    })
+  );
+  // Disallowed preference doc ID fails
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("preferences").doc("other_doc").set({
+      pushEnabled: true,
+      likesEnabled: true,
+      commentsEnabled: true,
+      followsEnabled: true,
+      updatedAt: new Date(Date.now() - 50),
+    })
+  );
+});
+
+
 
 
 

@@ -23,8 +23,8 @@
     <string name="home_tab_for_you">For You</string>
     <string name="home_tab_following">Following</string>
     <string name="home_empty_title">Your VYNOZA feed is ready</string>
-    <string name="home_empty_subtitle">No public short videos are published yet. Record or select a video in Create, or discover creators once they join.</string>
-    <string name="home_empty_cta">Open Create Studio</string>
+    <string name="home_empty_subtitle">No public short videos are published yet. Tap Post (+) to record or pick a video in Camera Studio, or discover creators once they join.</string>
+    <string name="home_empty_cta">Open Camera Studio</string>
 
     <!-- Discover -->
     <string name="discover_title">Discover</string>
@@ -174,6 +174,8 @@
     <string name="camera_studio_open_settings">App Settings</string>
     <string name="camera_studio_retake">Retake</string>
     <string name="camera_studio_use_clip">Use Clip</string>
+    <string name="camera_studio_drafts">Drafts</string>
+    <string name="camera_studio_drafts_title">Saved Studio Drafts</string>
 
     <!-- Video Editor & Publishing -->
     <string name="video_editor_title">Video Editor</string>
@@ -195,5 +197,60 @@
     <string name="video_editor_saved_drafts">Saved Studio Drafts</string>
     <string name="video_editor_open_camera_studio">Camera Studio</string>
     <string name="video_editor_open_editor_gallery">Edit from Gallery</string>
+
+    <!-- Settings -->
+    <string name="settings_title">Settings</string>
+    <string name="settings_back">Back to Profile</string>
+    <string name="settings_group_account_profile">Account &amp; Profile</string>
+    <string name="settings_group_activity_app">Activity &amp; App</string>
+    <string name="settings_group_updates_info">Updates &amp; Info</string>
+    <string name="settings_account_title">Account</string>
+    <string name="settings_account_subtitle">Email, handle, profile link, and password reset</string>
+    <string name="settings_edit_profile_title">Edit Profile</string>
+    <string name="settings_edit_profile_subtitle">Update your display name, username, and bio</string>
+    <string name="settings_privacy_title">Privacy and Security</string>
+    <string name="settings_privacy_subtitle">App permissions, install security, and Cloud Firestore protection</string>
+    <string name="settings_notifications_title">Notifications</string>
+    <string name="settings_notifications_subtitle">Open your inbox for likes, comments, and followers</string>
+    <string name="settings_preferences_title">App Preferences</string>
+    <string name="settings_preferences_subtitle">Default feed audio mute and automatic update checks</string>
+    <string name="settings_data_storage_title">Data Usage and Storage</string>
+    <string name="settings_data_storage_subtitle">Inspect studio cache, saved drafts, and clear temporary files</string>
+    <string name="settings_check_updates_title">Check for Updates</string>
+    <string name="settings_help_support_title">Help and Support</string>
+    <string name="settings_help_support_subtitle">Studio tips, GitHub issue tracker, and device diagnostics</string>
+    <string name="settings_about_title">About VYNOZA</string>
+    <string name="settings_about_subtitle">App version, package details, and platform acknowledgements</string>
+    <string name="settings_logout_title">Log Out</string>
+    <string name="settings_logout_subtitle">Sign out from this device cleanly without losing cloud data</string>
+    <string name="settings_logout_confirm_title">Log out of VYNOZA?</string>
+    <string name="settings_logout_confirm_body">Your published videos, profile, followers, and local drafts will stay saved.</string>
+
+    <!-- Push Notifications -->
+    <string name="notif_channel_likes_name">Likes</string>
+    <string name="notif_channel_likes_desc">Alerts when creators like your videos</string>
+    <string name="notif_channel_comments_name">Comments</string>
+    <string name="notif_channel_comments_desc">Alerts when someone comments on your videos</string>
+    <string name="notif_channel_follows_name">New Followers</string>
+    <string name="notif_channel_follows_desc">Alerts when creators follow your account</string>
+    <string name="notif_channel_general_name">General</string>
+    <string name="notif_channel_general_desc">General VYNOZA account updates</string>
+    <string name="push_prefs_button">Push Alerts</string>
+    <string name="push_prefs_title">Push Notification Settings</string>
+    <string name="push_prefs_os_enabled">Device notifications are allowed</string>
+    <string name="push_prefs_os_disabled">Device notifications are currently turned off in Android</string>
+    <string name="push_prefs_enable_cta">Allow Notifications</string>
+    <string name="push_prefs_open_settings_cta">Open Android Settings</string>
+    <string name="push_prefs_master_title">Push Notifications</string>
+    <string name="push_prefs_master_subtitle">Receive background and lock-screen alerts via Firebase Cloud Messaging</string>
+    <string name="push_prefs_likes_title">Likes</string>
+    <string name="push_prefs_likes_subtitle">Notify when someone likes your video</string>
+    <string name="push_prefs_comments_title">Comments</string>
+    <string name="push_prefs_comments_subtitle">Notify when someone comments on your video</string>
+    <string name="push_prefs_follows_title">New Followers</string>
+    <string name="push_prefs_follows_subtitle">Notify when someone starts following you</string>
+    <string name="push_prefs_delivery_note">Background delivery depends on Android battery settings, Doze mode, and force-stop state.</string>
+    <string name="push_banner_enable_title">Turn on push notifications</string>
+    <string name="push_banner_enable_subtitle">Get real-time alerts for likes, comments, and new followers even when VYNOZA is closed.</string>
 </resources>
 

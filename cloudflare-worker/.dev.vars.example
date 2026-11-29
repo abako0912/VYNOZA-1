@@ -1,0 +1,7 @@
+# Local Wrangler development secrets template (NEVER commit real private keys)
+# For production, upload these with:
+#   npx wrangler secret put FIREBASE_SERVICE_ACCOUNT_EMAIL
+#   npx wrangler secret put FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY
+
+FIREBASE_SERVICE_ACCOUNT_EMAIL="vynoza-push-worker@gen-lang-client-0304923032.iam.gserviceaccount.com"
+FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\nREPLACE_WITH_SERVICE_ACCOUNT_PRIVATE_KEY\n-----END PRIVATE KEY-----\n"

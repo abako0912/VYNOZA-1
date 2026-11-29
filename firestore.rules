@@ -76,9 +76,49 @@ service cloud.firestore {
              data.actorUsername is string && data.actorUsername.size() >= 3 && data.actorUsername.size() <= 30 &&
              data.type in ['like', 'comment', 'follow', 'system'] &&
              (!('targetVideoId' in data) || (data.targetVideoId is string && isValidId(data.targetVideoId))) &&
+             (!('targetCommentId' in data) || (data.targetCommentId is string && isValidId(data.targetCommentId))) &&
              data.message is string && data.message.size() >= 1 && data.message.size() <= 240 &&
              data.read is bool &&
              data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    function isValidCanonicalNotificationCreate(userId) {
+      return (
+        incoming().type == 'like' &&
+        'targetVideoId' in incoming() &&
+        !('targetCommentId' in incoming()) &&
+        existsAfter(/databases/$(database)/documents/videos/$(incoming().targetVideoId)/likes/$(request.auth.uid)) &&
+        getAfter(/databases/$(database)/documents/videos/$(incoming().targetVideoId)).data.authorId == userId
+      ) || (
+        incoming().type == 'follow' &&
+        !('targetVideoId' in incoming()) &&
+        !('targetCommentId' in incoming()) &&
+        existsAfter(/databases/$(database)/documents/users/$(userId)/followers/$(request.auth.uid))
+      ) || (
+        incoming().type == 'comment' &&
+        'targetVideoId' in incoming() &&
+        'targetCommentId' in incoming() &&
+        getAfter(/databases/$(database)/documents/videos/$(incoming().targetVideoId)).data.authorId == userId &&
+        existsAfter(/databases/$(database)/documents/videos/$(incoming().targetVideoId)/comments/$(incoming().targetCommentId)) &&
+        getAfter(/databases/$(database)/documents/videos/$(incoming().targetVideoId)/comments/$(incoming().targetCommentId)).data.authorId == request.auth.uid
+      );
+    }
+
+    function isValidFcmToken(data, installationId) {
+      return data.token is string && data.token.size() >= 20 && data.token.size() <= 4096 &&
+             data.installationId is string && data.installationId == installationId && isValidId(data.installationId) &&
+             data.platform == 'android' &&
+             data.appVersion is string && data.appVersion.size() >= 1 && data.appVersion.size() <= 40 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidNotificationPreferences(data) {
+      return data.pushEnabled is bool &&
+             data.likesEnabled is bool &&
+             data.commentsEnabled is bool &&
+             data.followsEnabled is bool &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
 
     function isValidFollowEdge(data) {
@@ -149,12 +189,16 @@ service cloud.firestore {
 
         allow create: if isValidId(notificationId) &&
                          isSignedIn() &&
+                         request.auth.uid != userId &&
                          incoming().actorId == request.auth.uid &&
                          incoming().recipientId == userId &&
+                         incoming().read == false &&
+                         incoming().type in ['like', 'comment', 'follow'] &&
                          incoming().keys().hasAll(['recipientId', 'actorId', 'actorUsername', 'type', 'message', 'read', 'createdAt']) &&
-                         incoming().keys().hasOnly(['recipientId', 'actorId', 'actorUsername', 'type', 'targetVideoId', 'message', 'read', 'createdAt']) &&
+                         incoming().keys().hasOnly(['recipientId', 'actorId', 'actorUsername', 'type', 'targetVideoId', 'targetCommentId', 'message', 'read', 'createdAt']) &&
                          isValidNotification(incoming()) &&
-                         exists(/databases/$(database)/documents/users_public/$(userId));
+                         exists(/databases/$(database)/documents/users_public/$(userId)) &&
+                         isValidCanonicalNotificationCreate(userId);
 
         allow update: if isValidId(notificationId) &&
                          isOwner(userId) &&
@@ -166,6 +210,43 @@ service cloud.firestore {
                          incoming().message == existing().message &&
                          incoming().createdAt == existing().createdAt &&
                          incoming().diff(existing()).affectedKeys().hasOnly(['read']);
+      }
+
+      // 1a-ii. User FCM Device Tokens Subcollection (Strict owner-only)
+      match /fcm_tokens/{installationId} {
+        allow list: if isValidId(userId) && isOwner(userId);
+        allow get, delete: if isValidId(userId) && isValidId(installationId) && isOwner(userId);
+
+        allow create: if isValidId(userId) &&
+                         isValidId(installationId) &&
+                         isOwner(userId) &&
+                         incoming().keys().hasAll(['token', 'installationId', 'platform', 'appVersion', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['token', 'installationId', 'platform', 'appVersion', 'createdAt', 'updatedAt']) &&
+                         isValidFcmToken(incoming(), installationId);
+
+        allow update: if isValidId(userId) &&
+                         isValidId(installationId) &&
+                         isOwner(userId) &&
+                         incoming().keys().hasAll(['token', 'installationId', 'platform', 'appVersion', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['token', 'installationId', 'platform', 'appVersion', 'createdAt', 'updatedAt']) &&
+                         isValidFcmToken(incoming(), installationId) &&
+                         incoming().installationId == existing().installationId &&
+                         incoming().platform == existing().platform &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['token', 'appVersion', 'updatedAt']);
+      }
+
+      // 1a-iii. User Notification Preferences Subcollection (Strict owner-only)
+      match /preferences/{prefId} {
+        allow list: if isValidId(userId) && isOwner(userId);
+        allow get, delete: if isValidId(userId) && prefId == 'notifications' && isOwner(userId);
+
+        allow create, update: if isValidId(userId) &&
+                                 prefId == 'notifications' &&
+                                 isOwner(userId) &&
+                                 incoming().keys().hasAll(['pushEnabled', 'likesEnabled', 'commentsEnabled', 'followsEnabled', 'updatedAt']) &&
+                                 incoming().keys().hasOnly(['pushEnabled', 'likesEnabled', 'commentsEnabled', 'followsEnabled', 'updatedAt']) &&
+                                 isValidNotificationPreferences(incoming());
       }
 
       // 1b. User Following Subcollection (coupled atomically with target's /followers/{userId})

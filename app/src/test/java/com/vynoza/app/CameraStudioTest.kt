@@ -24,6 +24,8 @@ import com.vynoza.app.core.studio.CameraLayoutOption
 import com.vynoza.app.core.studio.CameraLensFacing
 import com.vynoza.app.core.studio.CameraTimerOption
 import com.vynoza.app.core.studio.CaptureMode
+import com.vynoza.app.core.studio.CreateStudioDraft
+import com.vynoza.app.core.studio.EditorMediaClip
 import com.vynoza.app.core.studio.EditorMediaKind
 import com.vynoza.app.core.studio.MusicTrack
 import com.vynoza.app.core.studio.MusicTrimSelection
@@ -578,5 +580,45 @@ class CameraStudioTest {
     } finally {
       samplePhoto.delete()
     }
+  }
+
+  @Test
+  fun `camera studio preserves access to saved drafts and supports opening or deleting a draft`() {
+    grantCameraAndMicPermissions(camera = true, mic = true)
+    val controller = FakeStudioCameraController()
+    val viewModel = CameraStudioViewModel(controller)
+    val draft1 =
+      CreateStudioDraft(
+        id = "draft_cam_1",
+        title = "Rooftop Sunset",
+        clips = listOf(EditorMediaClip(uriString = "file:///tmp/clip.mp4", kind = EditorMediaKind.VIDEO, durationMs = 5_000L)),
+      )
+    var openedDraft: CreateStudioDraft? = null
+    var deletedDraftId: String? = null
+
+    composeTestRule.setContent {
+      VynozaTheme {
+        CameraStudioScreen(
+          viewModel = viewModel,
+          onClose = {},
+          onCaptureCompleted = {},
+          savedDrafts = listOf(draft1),
+          onOpenDraft = { openedDraft = it },
+          onDeleteDraft = { deletedDraftId = it },
+        )
+      }
+    }
+    composeTestRule.waitForIdle()
+
+    composeTestRule.onNodeWithTag("camera_drafts_button").assertIsDisplayed().performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("camera_drafts_sheet").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("camera_draft_item_draft_cam_1").assertIsDisplayed()
+
+    composeTestRule.onNodeWithTag("camera_draft_delete_draft_cam_1").performClick()
+    assertEquals("draft_cam_1", deletedDraftId)
+
+    composeTestRule.onNodeWithTag("camera_draft_item_draft_cam_1").performClick()
+    assertEquals("draft_cam_1", openedDraft?.id)
   }
 }

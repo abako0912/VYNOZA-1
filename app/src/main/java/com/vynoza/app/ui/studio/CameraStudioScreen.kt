@@ -42,14 +42,17 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.Cameraswitch
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FlashAuto
 import androidx.compose.material.icons.rounded.FlashOff
 import androidx.compose.material.icons.rounded.FlashOn
 import androidx.compose.material.icons.rounded.GridOn
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.MovieCreation
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Timer
@@ -69,13 +72,16 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -89,12 +95,14 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil.compose.AsyncImage
 import kotlinx.coroutines.launch
 import com.vynoza.app.R
 import com.vynoza.app.core.studio.CameraCaptureOutput
 import com.vynoza.app.core.studio.CameraFlashMode
 import com.vynoza.app.core.studio.CameraTimerOption
 import com.vynoza.app.core.studio.CaptureMode
+import com.vynoza.app.core.studio.CreateStudioDraft
 import com.vynoza.app.core.studio.RecordingDurationOption
 import com.vynoza.app.core.studio.StudioEffectCatalog
 import com.vynoza.app.data.music.AudiusMusicRepository
@@ -119,9 +127,13 @@ import com.vynoza.app.ui.theme.VynozaVioletContainer
 fun CameraStudioRoute(
   onClose: () -> Unit,
   onCaptureCompleted: (CameraCaptureOutput) -> Unit,
+  onOpenDraft: (CreateStudioDraft) -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
+  val localStore = remember(context) { StudioStoreProvider.get(context) }
+  val savedDrafts by localStore.observeDrafts().collectAsStateWithLifecycle(initialValue = emptyList())
+  val scope = rememberCoroutineScope()
   val soundPreviewController = remember(context) { ExoStudioAudioPreviewController(context) }
   val cameraController = remember { CameraXStudioController() }
   val cameraViewModel = remember(cameraController, soundPreviewController) {
@@ -133,7 +145,7 @@ fun CameraStudioRoute(
   val musicViewModel = remember(context, soundPreviewController) {
     MusicStudioViewModel(
       musicRepository = AudiusMusicRepository(),
-      localStore = StudioStoreProvider.get(context),
+      localStore = localStore,
       previewController = soundPreviewController,
       waveformExtractor = MediaExtractorWaveformSampler(),
     )
@@ -149,6 +161,9 @@ fun CameraStudioRoute(
     viewModel = cameraViewModel,
     onClose = onClose,
     onCaptureCompleted = onCaptureCompleted,
+    savedDrafts = savedDrafts,
+    onOpenDraft = onOpenDraft,
+    onDeleteDraft = { draftId -> scope.launch { localStore.deleteDraft(draftId) } },
     musicStudioContent = { onBack, onSelected ->
       MusicStudioScreen(
         viewModel = musicViewModel,
@@ -166,11 +181,15 @@ fun CameraStudioScreen(
   onClose: () -> Unit,
   onCaptureCompleted: (CameraCaptureOutput) -> Unit,
   musicStudioContent: @Composable (onBack: () -> Unit, onSelected: (com.vynoza.app.core.studio.MusicTrimSelection) -> Unit) -> Unit = { _, _ -> },
+  savedDrafts: List<CreateStudioDraft> = emptyList(),
+  onOpenDraft: (CreateStudioDraft) -> Unit = {},
+  onDeleteDraft: (String) -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
   val lifecycleOwner = LocalLifecycleOwner.current
   val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+  var isDraftsSheetOpen by remember { mutableStateOf(false) }
 
   val permissionLauncher =
     rememberLauncherForActivityResult(
@@ -244,6 +263,7 @@ fun CameraStudioScreen(
   BackHandler {
     when {
       uiState.isMusicSheetOpen -> viewModel.closeMusicStudio()
+      isDraftsSheetOpen -> isDraftsSheetOpen = false
       uiState.isEffectsGalleryOpen -> viewModel.closeEffectsGallery()
       uiState.reviewOutput != null -> viewModel.retakeCapture()
       uiState.countdownRemainingSec != null -> viewModel.cancelCountdown()
@@ -424,6 +444,34 @@ fun CameraStudioScreen(
               color = VynozaLavenderSoft,
               modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
             )
+          }
+        }
+
+        if (savedDrafts.isNotEmpty() && !uiState.isRecording && uiState.reviewOutput == null) {
+          Surface(
+            onClick = { isDraftsSheetOpen = true },
+            shape = RoundedCornerShape(99.dp),
+            color = VynozaObsidian.copy(alpha = 0.72f),
+            border = BorderStroke(1.dp, VynozaPurplePrimary.copy(alpha = 0.65f)),
+            modifier = Modifier.align(Alignment.CenterHorizontally).defaultMinSize(minHeight = 48.dp).testTag("camera_drafts_button"),
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.Bookmark,
+                contentDescription = null,
+                tint = VynozaLavenderSoft,
+                modifier = Modifier.size(16.dp),
+              )
+              Text(
+                text = "${stringResource(R.string.camera_studio_drafts)} (${savedDrafts.size})",
+                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = Color.White,
+              )
+            }
           }
         }
 
@@ -946,6 +994,131 @@ fun CameraStudioScreen(
           viewModel::closeMusicStudio,
           viewModel::onMusicSelected,
         )
+      }
+    }
+
+    // Saved Studio Drafts Sheet
+    if (isDraftsSheetOpen && savedDrafts.isNotEmpty()) {
+      Box(
+        modifier =
+          Modifier
+            .fillMaxSize()
+            .background(VynozaObsidian.copy(alpha = 0.6f))
+            .clickable { isDraftsSheetOpen = false },
+      )
+      CameraSavedDraftsSheet(
+        drafts = savedDrafts,
+        onSelectDraft = { draft ->
+          isDraftsSheetOpen = false
+          onOpenDraft(draft)
+        },
+        onDeleteDraft = onDeleteDraft,
+        onDismiss = { isDraftsSheetOpen = false },
+        modifier = Modifier.align(Alignment.BottomCenter).widthIn(max = 720.dp),
+      )
+    }
+  }
+}
+
+@Composable
+private fun CameraSavedDraftsSheet(
+  drafts: List<CreateStudioDraft>,
+  onSelectDraft: (CreateStudioDraft) -> Unit,
+  onDeleteDraft: (String) -> Unit,
+  onDismiss: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  Surface(
+    shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+    color = VynozaSurfaceElevated,
+    border = BorderStroke(1.dp, VynozaBorderSubtle),
+    modifier = modifier.fillMaxWidth().testTag("camera_drafts_sheet"),
+  ) {
+    Column(
+      modifier = Modifier.navigationBarsPadding().padding(18.dp),
+      verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Text(
+          text = "${stringResource(R.string.camera_studio_drafts_title)} (${drafts.size})",
+          style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+          color = Color.White,
+        )
+        IconButton(
+          onClick = onDismiss,
+          modifier = Modifier.size(48.dp).testTag("camera_drafts_close_button"),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.Close,
+            contentDescription = stringResource(R.string.dismiss),
+            tint = Color.White,
+          )
+        }
+      }
+
+      Column(
+        modifier = Modifier.fillMaxWidth().height(260.dp).verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        drafts.forEach { draft ->
+          Surface(
+            onClick = { onSelectDraft(draft) },
+            shape = RoundedCornerShape(14.dp),
+            color = VynozaObsidian,
+            border = BorderStroke(1.dp, VynozaBorderSubtle),
+            modifier = Modifier.fillMaxWidth().testTag("camera_draft_item_${draft.id}"),
+          ) {
+            Row(
+              modifier = Modifier.padding(10.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+              Box(
+                modifier = Modifier.size(48.dp).clip(RoundedCornerShape(10.dp)).background(VynozaVioletContainer),
+                contentAlignment = Alignment.Center,
+              ) {
+                if (!draft.coverFrameUriString.isNullOrBlank()) {
+                  AsyncImage(
+                    model = Uri.parse(draft.coverFrameUriString),
+                    contentDescription = draft.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                  )
+                } else {
+                  Icon(Icons.Rounded.MovieCreation, contentDescription = null, tint = VynozaLavenderSoft)
+                }
+              }
+              Column(modifier = Modifier.weight(1f)) {
+                Text(
+                  text = draft.title.ifBlank { "Untitled Draft" },
+                  style = MaterialTheme.typography.titleSmall,
+                  color = Color.White,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                  text = "${draft.clips.size} clip(s) • ${draft.privacy.label}",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = VynozaTextSecondary,
+                )
+              }
+              IconButton(
+                onClick = { onDeleteDraft(draft.id) },
+                modifier = Modifier.size(48.dp).testTag("camera_draft_delete_${draft.id}"),
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.DeleteOutline,
+                  contentDescription = "Delete draft ${draft.title}",
+                  tint = VynozaRoseAccent,
+                )
+              }
+            }
+          }
+        }
       }
     }
   }

@@ -7,6 +7,10 @@ import com.vynoza.app.core.error.handleFirestoreError
 import com.vynoza.app.core.model.FollowEdge
 import com.vynoza.app.core.model.FollowerEdge
 import com.vynoza.app.core.model.UserPublicProfile
+import com.vynoza.app.push.NoOpPushDispatchScheduler
+import com.vynoza.app.push.PushDispatchScheduler
+import com.vynoza.app.push.PushNotificationDispatchRequest
+import com.vynoza.app.push.WorkManagerPushDispatchScheduler
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
@@ -45,11 +49,14 @@ interface VynozaUserSource {
 class UserRepository(
   private val db: FirebaseFirestore,
   private val auth: FirebaseAuth = Firebase.auth,
+  private val pushDispatchScheduler: PushDispatchScheduler = NoOpPushDispatchScheduler,
 ) : VynozaUserSource {
   constructor(context: Context) : this(
-    FirebaseFirestore.getInstance(
-      context.applicationContext.getString(R.string.firestore_database_id)
-    )
+    db =
+      FirebaseFirestore.getInstance(
+        context.applicationContext.getString(R.string.firestore_database_id)
+      ),
+    pushDispatchScheduler = WorkManagerPushDispatchScheduler(context.applicationContext),
   )
 
   private fun requireUserId(): String =
@@ -272,7 +279,7 @@ class UserRepository(
           .takeIf { it.length in 3..30 && USERNAME_REGEX.matches(it) }
           ?: deriveValidUsername(auth.currentUser?.displayName, uid)
 
-      val didFollow =
+      val createdNotifId =
         db.runTransaction { tx ->
           // Firestore transactions require all reads before any writes.
           val followingEdgeSnap = tx.get(followingEdgeRef)
@@ -284,8 +291,15 @@ class UserRepository(
           val alreadyFollowing = followingEdgeSnap.exists()
           val alreadyHasFollowerRecord = followerEdgeSnap.exists()
           if (alreadyFollowing && alreadyHasFollowerRecord) {
-            return@runTransaction false
+            return@runTransaction null
           }
+
+          val finalActorUsername =
+            selfSnap
+              .takeIf { it.exists() }
+              ?.getString("username")
+              ?.takeIf { it.length in 3..30 && USERNAME_REGEX.matches(it) }
+              ?: resolvedActorUsername
 
           if (!alreadyFollowing) {
             val resolvedTargetUsername =
@@ -315,19 +329,12 @@ class UserRepository(
           }
 
           if (!alreadyHasFollowerRecord) {
-            val resolvedFollowerUsername =
-              selfSnap
-                .takeIf { it.exists() }
-                ?.getString("username")
-                ?.takeIf { it.length in 3..30 && USERNAME_REGEX.matches(it) }
-                ?: resolvedActorUsername
-
             tx.set(
               followerEdgeRef,
               mapOf(
                 "followerId" to uid,
                 "targetUserId" to target.userId,
-                "followerUsername" to resolvedFollowerUsername,
+                "followerUsername" to finalActorUsername,
                 "createdAt" to FieldValue.serverTimestamp(),
               ),
             )
@@ -340,32 +347,39 @@ class UserRepository(
               ),
             )
           }
-          !alreadyFollowing
-        }.await()
 
-      if (didFollow) {
-        try {
-          db.collection("users")
-            .document(target.userId)
-            .collection("notifications")
-            .document()
-            .set(
+          if (!alreadyFollowing) {
+            val notifRef =
+              db.collection("users")
+                .document(target.userId)
+                .collection("notifications")
+                .document()
+            tx.set(
+              notifRef,
               mapOf(
                 "recipientId" to target.userId,
                 "actorId" to uid,
-                "actorUsername" to resolvedActorUsername,
+                "actorUsername" to finalActorUsername,
                 "type" to "follow",
-                "message" to "@$resolvedActorUsername started following you",
+                "message" to "@$finalActorUsername started following you",
                 "read" to false,
                 "createdAt" to FieldValue.serverTimestamp(),
-              )
+              ),
             )
-            .await()
-        } catch (e: CancellationException) {
-          throw e
-        } catch (_: Exception) {
-          // Non-fatal: the atomic follow transaction already succeeded.
-        }
+            notifRef.id
+          } else {
+            null
+          }
+        }.await()
+
+      if (createdNotifId != null) {
+        pushDispatchScheduler.schedule(
+          PushNotificationDispatchRequest(
+            notificationId = createdNotifId,
+            type = "follow",
+            recipientId = target.userId,
+          )
+        )
       }
       Result.success(Unit)
     } catch (e: CancellationException) {

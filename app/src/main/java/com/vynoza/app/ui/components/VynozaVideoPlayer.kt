@@ -89,11 +89,12 @@ fun VynozaVideoPlayer(
   modifier: Modifier = Modifier,
   muteButtonTopPadding: Dp = 12.dp,
   resizeMode: Int = AspectRatioFrameLayout.RESIZE_MODE_ZOOM,
+  initialMuted: Boolean = false,
 ) {
   val context = LocalContext.current
   val lifecycleOwner = LocalLifecycleOwner.current
 
-  var isMuted by remember { mutableStateOf(false) }
+  var isMuted by remember(playbackUrl, initialMuted) { mutableStateOf(initialMuted) }
   var userPaused by remember { mutableStateOf(false) }
   var isBuffering by remember { mutableStateOf(true) }
   var playbackError by remember { mutableStateOf<String?>(null) }

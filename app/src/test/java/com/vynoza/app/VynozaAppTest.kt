@@ -54,21 +54,47 @@ import com.vynoza.app.ui.components.formatCompactCount
 import com.vynoza.app.ui.components.resolveCloudinaryThumbnailUrl
 import com.vynoza.app.ui.components.resolveShareableProfileUrl
 import com.vynoza.app.ui.components.resolveShareableVideoUrl
-import com.vynoza.app.ui.create.CreateScreen
+import android.os.Looper
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import com.vynoza.app.core.studio.CameraCaptureOutput
+import com.vynoza.app.core.studio.CreateStudioDraft
+import com.vynoza.app.core.studio.EditorMediaClip
+import com.vynoza.app.core.studio.EditorMediaKind
+import com.vynoza.app.core.studio.MusicTrack
+import com.vynoza.app.core.update.AppReleaseInfo
+import com.vynoza.app.core.update.AppUpdateCheckResult
+import com.vynoza.app.data.preferences.DataStoreVynozaPreferences
+import com.vynoza.app.data.preferences.InMemoryVynozaPreferences
+import com.vynoza.app.data.studio.CreateStudioLocalStore
+import com.vynoza.app.data.update.ApkInstallerPort
+import com.vynoza.app.data.update.AppUpdateSource
 import com.vynoza.app.ui.create.CreateViewModel
 import com.vynoza.app.ui.create.PublishPostState
+import com.vynoza.app.ui.update.AppUpdateViewModel
 import com.vynoza.app.ui.discover.DiscoverScreen
 import com.vynoza.app.ui.discover.DiscoverViewModel
 import com.vynoza.app.ui.home.HomeScreen
 import com.vynoza.app.ui.home.HomeViewModel
+import com.vynoza.app.ui.navigation.VynozaMainShell
 import com.vynoza.app.ui.notifications.NotificationsScreen
 import com.vynoza.app.ui.notifications.NotificationsViewModel
 import com.vynoza.app.ui.profile.ProfileScreen
 import com.vynoza.app.ui.profile.ProfileViewModel
 import com.vynoza.app.ui.profile.PublicProfileScreen
 import com.vynoza.app.ui.profile.PublicProfileViewModel
+import com.vynoza.app.ui.studio.CameraStudioScreen
+import com.vynoza.app.ui.studio.CameraStudioViewModel
+import com.vynoza.app.data.studio.CameraBindResult
+import com.vynoza.app.data.studio.CameraRecordCallbackEvent
+import com.vynoza.app.data.studio.StudioCameraController
 import com.vynoza.app.ui.theme.VynozaTheme
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -419,97 +445,81 @@ class VynozaAppTest {
   }
 
   @Test
-  fun `create screen uploads only on publish, prevents duplicates, and gates success on firestore save`() {
-    val context = ApplicationProvider.getApplicationContext<Context>()
-    val uploadGate = CompletableDeferred<VideoUploadResult>()
-    var uploadCalls = 0
-    var firestoreShouldFail = true
-    var firestorePublishCalls = 0
+  fun `create viewmodel uploads only on publish, prevents duplicates, and gates success on firestore save`() =
+    runBlocking {
+      val context = ApplicationProvider.getApplicationContext<Context>()
+      val uploadGate = CompletableDeferred<VideoUploadResult>()
+      var uploadCalls = 0
+      var firestoreShouldFail = true
+      var firestorePublishCalls = 0
 
-    val fakeStorage =
-      object : MediaStorageService {
-        override fun inspectLocalClip(context: Context, uri: Uri, source: ClipSource) =
-          LocalVideoClip(uri, "sample.mp4", 2048L, "video/mp4", source)
+      assertEquals("idkq3e9l", CloudinaryMediaStorageService.CLOUDINARY_CLOUD_NAME)
 
-        override fun validateClipForUpload(context: Context, clip: LocalVideoClip) =
-          ClipValidationResult.Valid("video/mp4", 2048L)
+      val fakeStorage =
+        object : MediaStorageService {
+          override fun inspectLocalClip(context: Context, uri: Uri, source: ClipSource) =
+            LocalVideoClip(uri, "sample.mp4", 2048L, "video/mp4", source)
 
-        override suspend fun uploadVideo(
-          context: Context,
-          clip: LocalVideoClip,
-          onProgress: (Float?) -> Unit,
-        ): VideoUploadResult {
-          uploadCalls += 1
-          onProgress(0.5f)
-          return uploadGate.await()
-        }
-      }
+          override fun validateClipForUpload(context: Context, clip: LocalVideoClip) =
+            ClipValidationResult.Valid("video/mp4", 2048L)
 
-    val vm =
-      CreateViewModel(
-        mediaStorageService = fakeStorage,
-        currentUserId = "test_uid",
-        postPublisher = { _, _, _, _ ->
-          firestorePublishCalls += 1
-          if (firestoreShouldFail) {
-            Result.failure(RuntimeException("Firestore unavailable"))
-          } else {
-            Result.success("vid_123")
+          override suspend fun uploadVideo(
+            context: Context,
+            clip: LocalVideoClip,
+            onProgress: (Float?) -> Unit,
+          ): VideoUploadResult {
+            uploadCalls += 1
+            onProgress(0.5f)
+            return uploadGate.await()
           }
-        },
-      )
+        }
 
-    composeTestRule.setContent {
-      VynozaTheme { CreateScreen(viewModel = vm) }
+      val vm =
+        CreateViewModel(
+          mediaStorageService = fakeStorage,
+          currentUserId = "test_uid",
+          postPublisher = { _, _, _, _ ->
+            firestorePublishCalls += 1
+            if (firestoreShouldFail) {
+              Result.failure(RuntimeException("Firestore unavailable"))
+            } else {
+              Result.success("vid_123")
+            }
+          },
+        )
+
+      // Selecting clip must NOT trigger automatic upload
+      vm.onClipAcquired(context, Uri.parse("content://media/external/video/media/42"), ClipSource.GALLERY_PICKER)
+      assertEquals(0, uploadCalls)
+
+      vm.onCaptionChanged("First upload")
+      vm.publishSelectedClip(context)
+      Shadows.shadowOf(Looper.getMainLooper()).idle()
+
+      // Duplicate publish while uploading must be ignored
+      vm.publishSelectedClip(context)
+      assertEquals(1, uploadCalls)
+      assertTrue(vm.uiState.value.publishState is PublishPostState.Uploading)
+
+      // Complete upload, simulate Firestore save error -> must show error, NOT success
+      uploadGate.complete(
+        VideoUploadResult.Success(
+          secureUrl = "https://res.cloudinary.com/idkq3e9l/video/upload/v1/sample.mp4",
+          publicId = "sample",
+        )
+      )
+      Shadows.shadowOf(Looper.getMainLooper()).idle()
+      assertEquals(1, firestorePublishCalls)
+      assertTrue(vm.uiState.value.publishState is PublishPostState.Error)
+
+      // Retry when Firestore succeeds -> reuses cached upload & shows Success
+      firestoreShouldFail = false
+      vm.publishSelectedClip(context)
+      Shadows.shadowOf(Looper.getMainLooper()).idle()
+      assertEquals(1, uploadCalls)
+      assertEquals(2, firestorePublishCalls)
+      assertTrue(vm.uiState.value.publishState is PublishPostState.Success)
     }
-    composeTestRule.waitForIdle()
-
-    composeTestRule.onNodeWithTag("create_record_button").assertIsDisplayed()
-    composeTestRule.onNodeWithTag("create_gallery_button").assertIsDisplayed()
-    composeTestRule.onNodeWithText("Cloudinary Video Upload").performScrollTo().assertIsDisplayed()
-    composeTestRule
-      .onNodeWithTag("create_cloudinary_target")
-      .performScrollTo()
-      .assertTextContains("idkq3e9l", substring = true)
-    composeTestRule
-      .onNodeWithText("Firebase Storage is not provisioned", substring = true)
-      .assertDoesNotExist()
-
-    // Selecting clip must NOT trigger automatic upload
-    vm.onClipAcquired(context, Uri.parse("content://media/external/video/media/42"), ClipSource.GALLERY_PICKER)
-    composeTestRule.waitForIdle()
-    assertEquals(0, uploadCalls)
-
-    composeTestRule.onNodeWithTag("create_caption_input").performScrollTo().performTextInput("First upload")
-    composeTestRule.onNodeWithTag("create_publish_button").performScrollTo().performClick()
-    composeTestRule.waitForIdle()
-
-    // Duplicate click while uploading must be ignored
-    vm.publishSelectedClip(context)
-    assertEquals(1, uploadCalls)
-    assertTrue(vm.uiState.value.publishState is PublishPostState.Uploading)
-
-    // Complete upload, simulate Firestore save error -> must show error, NOT success
-    uploadGate.complete(
-      VideoUploadResult.Success(
-        secureUrl = "https://res.cloudinary.com/idkq3e9l/video/upload/v1/sample.mp4",
-        publicId = "sample",
-      )
-    )
-    composeTestRule.waitForIdle()
-    assertEquals(1, firestorePublishCalls)
-    assertTrue(vm.uiState.value.publishState is PublishPostState.Error)
-    composeTestRule.onNodeWithTag("create_error_banner").performScrollTo().assertIsDisplayed()
-
-    // Retry when Firestore succeeds -> reuses cached upload & shows success banner
-    firestoreShouldFail = false
-    composeTestRule.onNodeWithTag("create_publish_button").performScrollTo().performClick()
-    composeTestRule.waitForIdle()
-    assertEquals(1, uploadCalls)
-    assertEquals(2, firestorePublishCalls)
-    assertTrue(vm.uiState.value.publishState is PublishPostState.Success)
-    composeTestRule.onNodeWithTag("create_success_banner").performScrollTo().assertIsDisplayed()
-  }
 
   private class InMemoryVynozaBackend(
     initialVideos: List<VideoPost>,
@@ -1866,6 +1876,454 @@ class VynozaAppTest {
       val pubData = (stalePublicVmB.publicProfileState.first { it is com.vynoza.app.core.model.UiState.Success } as com.vynoza.app.core.model.UiState.Success).data
       assertEquals(1L, ownData.followersCount)
       assertEquals(1L, pubData.followersCount)
+    }
+  }
+
+  @Test
+  fun `bottom navigation Post button opens Camera Studio directly without old Create menu and routes capture to Video Editor`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    Shadows.shadowOf(context as android.app.Application).grantPermissions(
+      android.Manifest.permission.CAMERA,
+      android.Manifest.permission.RECORD_AUDIO,
+    )
+    val sampleClip = File(context.cacheDir, "nav_test_clip.mp4").apply { writeBytes(ByteArray(512) { 0x22 }) }
+
+    try {
+      val backend =
+        InMemoryVynozaBackend(
+          initialVideos = emptyList(),
+          initialProfiles = mapOf("creator_1" to UserPublicProfile(userId = "creator_1", username = "vynoza_star", displayName = "Star")),
+        )
+      val fakeAuth =
+        object : VynozaAuthService {
+          private val state = MutableStateFlow<FirebaseUser?>(null)
+          override val currentUser: FirebaseUser?
+            get() = state.value
+
+          override fun authStateFlow(): Flow<FirebaseUser?> = state.asStateFlow()
+
+          override suspend fun signInWithEmailAndPassword(
+            email: String,
+            password: String,
+          ): AuthOperationResult = AuthOperationResult.Success
+
+          override suspend fun createAccountWithEmailAndPassword(
+            email: String,
+            password: String,
+            displayName: String,
+          ): AuthOperationResult = AuthOperationResult.Success
+
+          override suspend fun sendPasswordResetEmail(email: String): AuthOperationResult =
+            AuthOperationResult.Success
+
+          override fun signOut() {
+            state.value = null
+          }
+        }
+      val fakeStorage =
+        object : MediaStorageService {
+          override fun inspectLocalClip(context: Context, uri: Uri, source: ClipSource) =
+            LocalVideoClip(uri, "nav.mp4", 512L, "video/mp4", source)
+          override fun validateClipForUpload(context: Context, clip: LocalVideoClip) =
+            ClipValidationResult.Valid("video/mp4", 512L)
+          override suspend fun uploadVideo(context: Context, clip: LocalVideoClip, onProgress: (Float?) -> Unit) =
+            VideoUploadResult.Success("https://res.cloudinary.com/idkq3e9l/video/upload/v1/nav.mp4", "nav")
+        }
+      val sharedCreateVm =
+        CreateViewModel(
+          mediaStorageService = fakeStorage,
+          currentUserId = "creator_1",
+          postPublisher = { _, _, _, _ -> Result.success("vid_nav_1") },
+        )
+      val cameraController =
+        object : StudioCameraController {
+          override fun bindCamera(
+            context: Context,
+            lifecycleOwner: androidx.lifecycle.LifecycleOwner,
+            previewView: androidx.camera.view.PreviewView,
+            captureMode: com.vynoza.app.core.studio.CaptureMode,
+            lensFacing: com.vynoza.app.core.studio.CameraLensFacing,
+            layoutOption: com.vynoza.app.core.studio.CameraLayoutOption,
+            flashMode: com.vynoza.app.core.studio.CameraFlashMode,
+            onBound: (Result<CameraBindResult>) -> Unit,
+          ) {
+            onBound(Result.success(CameraBindResult(hasFlashUnit = true, hasFrontCamera = true, hasBackCamera = true)))
+          }
+          override fun applyFlashMode(flashMode: com.vynoza.app.core.studio.CameraFlashMode, captureMode: com.vynoza.app.core.studio.CaptureMode) = Unit
+          override fun startRecording(context: Context, outputFile: File, withAudio: Boolean, onEvent: (CameraRecordCallbackEvent) -> Unit) = false
+          override fun stopRecording() = Unit
+          override fun capturePhoto(context: Context, outputFile: File, flashMode: com.vynoza.app.core.studio.CameraFlashMode, onComplete: (Result<File>) -> Unit) = Unit
+          override fun release() = Unit
+        }
+      val cameraVm = CameraStudioViewModel(cameraController)
+      var captureCompletedCallback: ((CameraCaptureOutput) -> Unit)? = null
+
+      composeTestRule.setContent {
+        VynozaTheme {
+          VynozaMainShell(
+            currentUserId = "creator_1",
+            authService = fakeAuth,
+            userSource = backend,
+            videoSource = backend,
+            notificationSource = backend,
+            sharedCreateVm = sharedCreateVm,
+            checkAppUpdatesOnStart = false,
+            cameraStudioContent = { onClose, onCaptureCompleted, _ ->
+              captureCompletedCallback = onCaptureCompleted
+              CameraStudioScreen(
+                viewModel = cameraVm,
+                onClose = onClose,
+                onCaptureCompleted = onCaptureCompleted,
+              )
+            },
+          )
+        }
+      }
+      composeTestRule.waitForIdle()
+
+      // Tap Post (+) in bottom navigation -> opens Camera Studio immediately
+      composeTestRule.onNodeWithTag("nav_create").assertIsDisplayed().performClick()
+      composeTestRule.waitForIdle()
+
+      composeTestRule.onNodeWithTag("camera_studio_screen").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("camera_gallery_button").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("nav_create").assertDoesNotExist()
+      composeTestRule.onNodeWithTag("create_record_button").assertDoesNotExist()
+      composeTestRule.onNodeWithTag("create_gallery_button").assertDoesNotExist()
+      composeTestRule.onNodeWithTag("create_templates_studio_button").assertDoesNotExist()
+      composeTestRule.onNodeWithTag("create_publish_button").assertDoesNotExist()
+
+      // Close returns cleanly to Home with bottom nav restored
+      composeTestRule.onNodeWithTag("camera_close_button").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithTag("nav_create").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("camera_studio_screen").assertDoesNotExist()
+
+      // Re-open via Post (+) and complete capture -> transitions straight to Video Editor
+      composeTestRule.onNodeWithTag("nav_create").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithTag("camera_studio_screen").assertIsDisplayed()
+
+      composeTestRule.runOnIdle {
+        captureCompletedCallback?.invoke(
+          CameraCaptureOutput(
+            clips = listOf(
+              EditorMediaClip(
+                uriString = Uri.fromFile(sampleClip).toString(),
+                kind = EditorMediaKind.VIDEO,
+                durationMs = 4_000L,
+              )
+            )
+          )
+        )
+      }
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithTag("video_editor_screen").assertIsDisplayed()
+    } finally {
+      sampleClip.delete()
+    }
+  }
+
+  @Test
+  fun `profile settings gear navigates to SettingsScreen, opens Notifications, and returns cleanly`() {
+    val backend =
+      InMemoryVynozaBackend(
+        initialVideos = emptyList(),
+        initialProfiles =
+          mapOf("creator_1" to UserPublicProfile(userId = "creator_1", username = "vynoza_star", displayName = "Star")),
+      )
+    val fakeAuth =
+      object : VynozaAuthService {
+        private val state = MutableStateFlow<FirebaseUser?>(null)
+        override val currentUser: FirebaseUser?
+          get() = state.value
+
+        override fun authStateFlow(): Flow<FirebaseUser?> = state.asStateFlow()
+        override suspend fun signInWithEmailAndPassword(email: String, password: String) =
+          AuthOperationResult.Success
+        override suspend fun createAccountWithEmailAndPassword(
+          email: String,
+          password: String,
+          displayName: String,
+        ) = AuthOperationResult.Success
+        override suspend fun sendPasswordResetEmail(email: String) = AuthOperationResult.Success
+        override fun signOut() {
+          state.value = null
+        }
+      }
+    val fakeStorage =
+      object : MediaStorageService {
+        override fun inspectLocalClip(context: Context, uri: Uri, source: ClipSource) =
+          LocalVideoClip(uri, "nav.mp4", 512L, "video/mp4", source)
+        override fun validateClipForUpload(context: Context, clip: LocalVideoClip) =
+          ClipValidationResult.Valid("video/mp4", 512L)
+        override suspend fun uploadVideo(context: Context, clip: LocalVideoClip, onProgress: (Float?) -> Unit) =
+          VideoUploadResult.Success("https://res.cloudinary.com/idkq3e9l/video/upload/v1/nav.mp4", "nav")
+      }
+    val sharedCreateVm =
+      CreateViewModel(
+        mediaStorageService = fakeStorage,
+        currentUserId = "creator_1",
+        postPublisher = { _, _, _, _ -> Result.success("vid_nav_2") },
+      )
+    val fakeStudioStore =
+      object : CreateStudioLocalStore {
+        override fun observeDrafts(): Flow<List<CreateStudioDraft>> = MutableStateFlow(emptyList())
+        override suspend fun getDraft(draftId: String): CreateStudioDraft? = null
+        override suspend fun saveDraft(draft: CreateStudioDraft) = Result.success(draft)
+        override suspend fun deleteDraft(draftId: String) = Result.success(Unit)
+        override fun observeFavorites(): Flow<List<MusicTrack>> = MutableStateFlow(emptyList())
+        override fun observeFavoriteIds(): Flow<Set<String>> = MutableStateFlow(emptySet())
+        override suspend fun toggleFavorite(track: MusicTrack) = Result.success(true)
+        override fun observeRecentlyPlayed(): Flow<List<MusicTrack>> = MutableStateFlow(emptyList())
+        override suspend fun recordRecentlyPlayed(track: MusicTrack, maxItems: Int) = Result.success(Unit)
+        override suspend fun clearRecentlyPlayed() = Result.success(Unit)
+      }
+
+    composeTestRule.setContent {
+      VynozaTheme {
+        VynozaMainShell(
+          currentUserId = "creator_1",
+          authService = fakeAuth,
+          userSource = backend,
+          videoSource = backend,
+          notificationSource = backend,
+          sharedCreateVm = sharedCreateVm,
+          checkAppUpdatesOnStart = false,
+          preferencesSource = InMemoryVynozaPreferences(),
+          studioStore = fakeStudioStore,
+        )
+      }
+    }
+    composeTestRule.waitForIdle()
+
+    // Go to Profile and open Settings
+    composeTestRule.onNodeWithTag("nav_profile").performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("profile_settings_button").assertIsDisplayed().performClick()
+    composeTestRule.waitForIdle()
+
+    composeTestRule.onNodeWithTag("settings_screen").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("nav_profile").assertDoesNotExist()
+
+    // Navigate via Notifications row -> Notifications destination opens
+    composeTestRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_item_notifications"))
+    composeTestRule.onNodeWithTag("settings_item_notifications").performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithText("All caught up").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("nav_profile").assertIsDisplayed()
+
+    // Return to Profile -> open Settings -> navigate Back to Profile
+    composeTestRule.onNodeWithTag("nav_profile").performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("profile_settings_button").performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("settings_screen").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("settings_back_button").performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("profile_grid").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("nav_create").assertIsDisplayed()
+  }
+
+  @Test
+  fun `reopened preferences control feed mute and launch update checks, check updates delegates, and logout preserves data`() {
+    val tempPrefsFile = File.createTempFile("vynoza_reopen_audit", ".preferences_pb")
+    tempPrefsFile.delete()
+    val dsScope1 = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    kotlinx.coroutines.runBlocking {
+      try {
+        val store1 =
+          DataStoreVynozaPreferences(
+            PreferenceDataStoreFactory.create(scope = dsScope1, produceFile = { tempPrefsFile })
+          )
+        store1.setStartFeedMuted(true)
+        store1.setAutoCheckUpdatesOnLaunch(false)
+        assertTrue(store1.preferencesFlow.first().startFeedMuted)
+      } finally {
+        dsScope1.coroutineContext.job.cancelAndJoin()
+      }
+    }
+
+    val dsScope2 = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    try {
+      val reopenedStore =
+        DataStoreVynozaPreferences(
+          PreferenceDataStoreFactory.create(scope = dsScope2, produceFile = { tempPrefsFile })
+        )
+      val backend =
+        InMemoryVynozaBackend(
+          initialVideos =
+            listOf(
+              VideoPost(
+                id = "vid_muted_1",
+                authorId = "creator_1",
+                authorUsername = "vynoza_star",
+                caption = "Muted default check",
+                playbackUrl = "https://res.cloudinary.com/idkq3e9l/video/upload/v1/sample.mp4",
+              )
+            ),
+          initialProfiles =
+            mapOf("creator_1" to UserPublicProfile(userId = "creator_1", username = "vynoza_star", displayName = "Star")),
+        )
+      var signOutCalled = 0
+      val fakeAuth =
+        object : VynozaAuthService {
+          private val state = MutableStateFlow<FirebaseUser?>(null)
+          override val currentUser: FirebaseUser?
+            get() = state.value
+
+          override fun authStateFlow(): Flow<FirebaseUser?> = state.asStateFlow()
+          override suspend fun signInWithEmailAndPassword(email: String, password: String) =
+            AuthOperationResult.Success
+          override suspend fun createAccountWithEmailAndPassword(
+            email: String,
+            password: String,
+            displayName: String,
+          ) = AuthOperationResult.Success
+          override suspend fun sendPasswordResetEmail(email: String) = AuthOperationResult.Success
+          override fun signOut() {
+            signOutCalled += 1
+            state.value = null
+          }
+        }
+      val fakeStorage =
+        object : MediaStorageService {
+          override fun inspectLocalClip(context: Context, uri: Uri, source: ClipSource) =
+            LocalVideoClip(uri, "audit.mp4", 512L, "video/mp4", source)
+          override fun validateClipForUpload(context: Context, clip: LocalVideoClip) =
+            ClipValidationResult.Valid("video/mp4", 512L)
+          override suspend fun uploadVideo(context: Context, clip: LocalVideoClip, onProgress: (Float?) -> Unit) =
+            VideoUploadResult.Success("https://res.cloudinary.com/idkq3e9l/video/upload/v1/audit.mp4", "audit")
+        }
+      val sharedCreateVm =
+        CreateViewModel(
+          mediaStorageService = fakeStorage,
+          currentUserId = "creator_1",
+          postPublisher = { _, _, _, _ -> Result.success("vid_audit") },
+        )
+      val fakeStudioStore =
+        object : CreateStudioLocalStore {
+          override fun observeDrafts(): Flow<List<CreateStudioDraft>> = MutableStateFlow(emptyList())
+          override suspend fun getDraft(draftId: String): CreateStudioDraft? = null
+          override suspend fun saveDraft(draft: CreateStudioDraft) = Result.success(draft)
+          override suspend fun deleteDraft(draftId: String) = Result.success(Unit)
+          override fun observeFavorites(): Flow<List<MusicTrack>> = MutableStateFlow(emptyList())
+          override fun observeFavoriteIds(): Flow<Set<String>> = MutableStateFlow(emptySet())
+          override suspend fun toggleFavorite(track: MusicTrack) = Result.success(true)
+          override fun observeRecentlyPlayed(): Flow<List<MusicTrack>> = MutableStateFlow(emptyList())
+          override suspend fun recordRecentlyPlayed(track: MusicTrack, maxItems: Int) = Result.success(Unit)
+          override suspend fun clearRecentlyPlayed() = Result.success(Unit)
+        }
+      var updateCheckCalls = 0
+      var lastForceArg: Boolean? = null
+      val fakeUpdateSource =
+        object : AppUpdateSource {
+          override suspend fun checkForLatestUpdate(
+            context: Context,
+            currentVersionCode: Int,
+            currentVersionName: String,
+            force: Boolean,
+          ): AppUpdateCheckResult {
+            updateCheckCalls += 1
+            lastForceArg = force
+            return AppUpdateCheckResult.UpToDate(
+              currentVersionName = currentVersionName,
+              currentVersionCode = currentVersionCode,
+              statusMessage = "Already on latest 1.0.9",
+            )
+          }
+
+          override fun isVersionDismissed(context: Context, release: AppReleaseInfo) = false
+          override fun dismissVersion(context: Context, release: AppReleaseInfo) = Unit
+          override fun clearDismissedVersion(context: Context) = Unit
+        }
+      val fakeInstaller =
+        object : ApkInstallerPort {
+          override suspend fun downloadAndVerifyApk(
+            context: Context,
+            release: AppReleaseInfo,
+            currentVersionCode: Int,
+            onProgress: (Long, Long?, Float?) -> Unit,
+          ) = Result.failure<File>(UnsupportedOperationException())
+          override fun canRequestPackageInstalls(context: Context) = true
+          override fun launchUnknownSourcesSettings(context: Context) = Result.success(Unit)
+          override fun launchPackageInstaller(context: Context, apkFile: File) = Result.success(Unit)
+        }
+      val appUpdateVm =
+        AppUpdateViewModel(
+          updateRepository = fakeUpdateSource,
+          apkInstaller = fakeInstaller,
+          currentVersionCode = 10,
+          currentVersionName = "1.0.9",
+        )
+
+      composeTestRule.setContent {
+        VynozaTheme {
+          VynozaMainShell(
+            currentUserId = "creator_1",
+            authService = fakeAuth,
+            userSource = backend,
+            videoSource = backend,
+            notificationSource = backend,
+            sharedCreateVm = sharedCreateVm,
+            checkAppUpdatesOnStart = true,
+            preferencesSource = reopenedStore,
+            studioStore = fakeStudioStore,
+            appUpdateViewModel = appUpdateVm,
+          )
+        }
+      }
+      composeTestRule.waitUntil(timeoutMillis = 3_000L) {
+        composeTestRule
+          .onAllNodes(hasTestTag("video_mute_toggle"))
+          .fetchSemanticsNodes()
+          .isNotEmpty()
+      }
+      composeTestRule.waitForIdle()
+
+      // autoCheckUpdatesOnLaunch = false must NOT fire an automatic update check on reopen
+      assertEquals(0, updateCheckCalls)
+      // startFeedMuted = true must start Home video muted
+      composeTestRule.onNodeWithTag("video_mute_toggle").assertContentDescriptionEquals("Unmute video")
+
+      // Open Profile -> Settings
+      composeTestRule.onNodeWithTag("nav_profile").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithTag("profile_settings_button").performClick()
+      composeTestRule.waitForIdle()
+
+      // Check for Updates row calls existing AppUpdateViewModel with force = true
+      composeTestRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_item_check_updates"))
+      composeTestRule.onNodeWithTag("settings_item_check_updates").performClick()
+      composeTestRule.waitForIdle()
+      assertEquals(1, updateCheckCalls)
+      assertEquals(true, lastForceArg)
+      composeTestRule.onNodeWithText("Already on latest 1.0.9").assertIsDisplayed()
+
+      // Double-calling Back safely leaves user on Profile (idempotent popBackStack)
+      composeTestRule.onNodeWithTag("settings_back_button").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithTag("profile_grid").assertIsDisplayed()
+
+      // Reopen Settings -> Log Out triggers Firebase Auth signOut without deleting user data
+      composeTestRule.onNodeWithTag("profile_settings_button").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_item_logout"))
+      composeTestRule.onNodeWithTag("settings_item_logout").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithTag("settings_logout_confirm_dialog").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("settings_logout_confirm_button").performClick()
+      composeTestRule.waitForIdle()
+
+      assertEquals(1, signOutCalled)
+      kotlinx.coroutines.runBlocking {
+        assertEquals("vynoza_star", backend.observePublicProfile("creator_1").first()?.username)
+        assertEquals(1, backend.observeUserVideos("creator_1").first().size)
+        assertTrue(reopenedStore.preferencesFlow.first().startFeedMuted)
+      }
+    } finally {
+      dsScope2.cancel()
+      tempPrefsFile.delete()
     }
   }
 }

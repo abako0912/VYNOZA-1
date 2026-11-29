@@ -80,9 +80,20 @@ data class VynozaNotification(
   val actorUsername: String = "",
   val type: String = NotificationType.SYSTEM.wireValue,
   val targetVideoId: String? = null,
+  val targetCommentId: String? = null,
   val message: String = "",
   val read: Boolean = false,
   @ServerTimestamp val createdAt: Timestamp? = null,
+)
+
+@Keep
+@IgnoreExtraProperties
+data class NotificationPreferences(
+  val pushEnabled: Boolean = true,
+  val likesEnabled: Boolean = true,
+  val commentsEnabled: Boolean = true,
+  val followsEnabled: Boolean = true,
+  @ServerTimestamp val updatedAt: Timestamp? = null,
 )
 
 @Keep

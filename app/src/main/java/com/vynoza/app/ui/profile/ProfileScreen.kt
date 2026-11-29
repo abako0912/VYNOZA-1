@@ -28,6 +28,7 @@ import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.AlertDialog
@@ -89,6 +90,7 @@ fun ProfileScreen(
   viewModel: ProfileViewModel,
   onSignOut: () -> Unit,
   onOpenCreatorProfile: (String) -> Unit = {},
+  onOpenSettings: () -> Unit = {},
   appUpdateState: AppUpdateUiState = AppUpdateUiState.Idle,
   currentAppVersionName: String = BuildConfig.VERSION_NAME,
   currentAppVersionCode: Int = BuildConfig.VERSION_CODE,
@@ -128,15 +130,30 @@ fun ProfileScreen(
         style = MaterialTheme.typography.headlineMedium,
         color = MaterialTheme.colorScheme.onBackground,
       )
-      IconButton(
-        onClick = onSignOut,
-        modifier = Modifier.testTag("sign_out_button"),
+      Row(
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically,
       ) {
-        Icon(
-          imageVector = Icons.AutoMirrored.Rounded.Logout,
-          contentDescription = stringResource(R.string.profile_sign_out),
-          tint = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        IconButton(
+          onClick = onOpenSettings,
+          modifier = Modifier.size(48.dp).testTag("profile_settings_button"),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.Settings,
+            contentDescription = stringResource(R.string.settings_title),
+            tint = VynozaLavenderSoft,
+          )
+        }
+        IconButton(
+          onClick = onSignOut,
+          modifier = Modifier.size(48.dp).testTag("sign_out_button"),
+        ) {
+          Icon(
+            imageVector = Icons.AutoMirrored.Rounded.Logout,
+            contentDescription = stringResource(R.string.profile_sign_out),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
       }
     }
 
@@ -609,7 +626,7 @@ private fun ProfileSavedVideoTile(
 }
 
 @Composable
-private fun EditProfileDialog(
+internal fun EditProfileDialog(
   profile: UserPublicProfile,
   editStatus: EditProfileStatus,
   onDismiss: () -> Unit,

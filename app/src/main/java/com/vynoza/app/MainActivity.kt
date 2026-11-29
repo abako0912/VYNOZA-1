@@ -12,38 +12,61 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import com.google.firebase.FirebaseApp
 import com.google.firebase.firestore.FirebaseFirestore
+import com.vynoza.app.core.model.NotificationType
+import com.vynoza.app.data.preferences.VynozaPreferencesProvider
 import com.vynoza.app.data.repository.NotificationRepository
 import com.vynoza.app.data.repository.UserRepository
 import com.vynoza.app.data.repository.VideoRepository
 import com.vynoza.app.data.service.CloudinaryMediaStorageService
 import com.vynoza.app.data.service.FirebaseVynozaAuthService
+import com.vynoza.app.push.PushDeepLinkIntents
+import com.vynoza.app.push.VynozaNotificationChannels
+import com.vynoza.app.push.VynozaPushSyncRepository
+import com.vynoza.app.push.WorkManagerPushDispatchScheduler
 import com.vynoza.app.ui.navigation.VynozaAppRoot
 import com.vynoza.app.ui.theme.VynozaTheme
 
 class MainActivity : ComponentActivity() {
   private var deepLinkedVideoId by mutableStateOf<String?>(null)
+  private var deepLinkedCommentId by mutableStateOf<String?>(null)
   private var deepLinkedUserId by mutableStateOf<String?>(null)
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
-    deepLinkedVideoId = extractVideoIdFromIntent(intent)
-    deepLinkedUserId = extractUserIdFromIntent(intent)
+    applyDeepLinkIntent(intent)
     enableEdgeToEdge(
       statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
       navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
     )
+
+    VynozaNotificationChannels.ensureChannelsCreated(applicationContext)
 
     if (FirebaseApp.getApps(this).isEmpty()) {
       FirebaseApp.initializeApp(this)
     }
     val databaseId = getString(R.string.firestore_database_id)
     val firestore = FirebaseFirestore.getInstance(databaseId)
+    val appCtx = applicationContext
 
     setContent {
       VynozaTheme {
         val authService = remember { FirebaseVynozaAuthService() }
-        val userRepository = remember(firestore) { UserRepository(firestore) }
-        val videoRepository = remember(firestore) { VideoRepository(firestore) }
+        val pushScheduler = remember(appCtx) { WorkManagerPushDispatchScheduler(appCtx) }
+        val pushSyncRepository =
+          remember(firestore, appCtx) {
+            VynozaPushSyncRepository(
+              db = firestore,
+              preferencesSource = VynozaPreferencesProvider.get(appCtx),
+            )
+          }
+        val userRepository =
+          remember(firestore, pushScheduler) {
+            UserRepository(db = firestore, pushDispatchScheduler = pushScheduler)
+          }
+        val videoRepository =
+          remember(firestore, pushScheduler) {
+            VideoRepository(db = firestore, pushDispatchScheduler = pushScheduler)
+          }
         val notificationRepository = remember(firestore) { NotificationRepository(firestore) }
         val mediaStorageService = remember { CloudinaryMediaStorageService() }
 
@@ -53,8 +76,11 @@ class MainActivity : ComponentActivity() {
           videoRepository = videoRepository,
           notificationRepository = notificationRepository,
           mediaStorageService = mediaStorageService,
+          pushSyncSource = pushSyncRepository,
           deepLinkedVideoId = deepLinkedVideoId,
           onDeepLinkConsumed = { deepLinkedVideoId = null },
+          deepLinkedCommentId = deepLinkedCommentId,
+          onCommentDeepLinkConsumed = { deepLinkedCommentId = null },
           deepLinkedUserId = deepLinkedUserId,
           onUserDeepLinkConsumed = { deepLinkedUserId = null },
         )
@@ -65,6 +91,29 @@ class MainActivity : ComponentActivity() {
   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
     setIntent(intent)
+    applyDeepLinkIntent(intent)
+  }
+
+  private fun applyDeepLinkIntent(intent: Intent?) {
+    val pushPayload = PushDeepLinkIntents.extract(intent)
+    if (pushPayload != null) {
+      val type = NotificationType.fromWire(pushPayload.type)
+      when {
+        type == NotificationType.FOLLOW && !pushPayload.actorId.isNullOrBlank() -> {
+          deepLinkedUserId = pushPayload.actorId
+        }
+        !pushPayload.targetVideoId.isNullOrBlank() -> {
+          deepLinkedVideoId = pushPayload.targetVideoId
+          deepLinkedCommentId =
+            pushPayload.targetCommentId
+              ?: if (type == NotificationType.COMMENT) PushDeepLinkIntents.OPEN_COMMENTS_SENTINEL else null
+        }
+        !pushPayload.actorId.isNullOrBlank() -> {
+          deepLinkedUserId = pushPayload.actorId
+        }
+      }
+      return
+    }
     extractVideoIdFromIntent(intent)?.let { videoId ->
       deepLinkedVideoId = videoId
     }

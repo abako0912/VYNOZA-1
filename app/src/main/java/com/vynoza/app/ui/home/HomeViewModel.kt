@@ -57,6 +57,7 @@ class HomeViewModel(
 
   private val _optimisticFollowOverrides = MutableStateFlow<Map<String, Boolean>>(emptyMap())
   private val _optimisticSaveOverrides = MutableStateFlow<Map<String, Boolean>>(emptyMap())
+  private val _deepLinkedPinnedVideo = MutableStateFlow<VideoPost?>(null)
 
   private val _actionError = MutableStateFlow<String?>(null)
   val actionError: StateFlow<String?> = _actionError.asStateFlow()
@@ -98,12 +99,18 @@ class HomeViewModel(
       },
       userRepository.observePublicProfile(currentUserId),
       userRepository.observeDiscoverCreators(),
-      _selectedTab,
-    ) { (videos, likedVideoIds, savedVideoIds), followedIds, myProfile, creators, tab ->
+      combine(_selectedTab, _deepLinkedPinnedVideo) { tab, pinned -> tab to pinned },
+    ) { (videos, likedVideoIds, savedVideoIds), followedIds, myProfile, creators, (tab, pinnedVideo) ->
+      val baseVideos =
+        if (pinnedVideo != null && videos.none { it.id == pinnedVideo.id }) {
+          listOf(pinnedVideo) + videos
+        } else {
+          videos
+        }
       val filtered =
         when (tab) {
-          HomeFeedTab.FOR_YOU -> videos
-          HomeFeedTab.FOLLOWING -> videos.filter { it.authorId in followedIds }
+          HomeFeedTab.FOR_YOU -> baseVideos
+          HomeFeedTab.FOLLOWING -> baseVideos.filter { it.authorId in followedIds || it.id == pinnedVideo?.id }
         }
       UiState.Success(
         HomeFeedData(
@@ -247,7 +254,23 @@ class HomeViewModel(
     }
   }
 
-  fun openComments(videoId: String) = commentsDelegate.openComments(videoId)
+  fun ensureDeepLinkedVideoAvailable(videoId: String) {
+    val cleanId = videoId.trim()
+    if (cleanId.isEmpty()) return
+    val currentVideos = (feedState.value as? UiState.Success)?.data?.videos.orEmpty()
+    if (currentVideos.any { it.id == cleanId }) return
+    viewModelScope.launch {
+      videoRepository.getVideoById(cleanId).onSuccess { post ->
+        if (post != null) {
+          _selectedTab.value = HomeFeedTab.FOR_YOU
+          _deepLinkedPinnedVideo.value = post
+        }
+      }
+    }
+  }
+
+  fun openComments(videoId: String, highlightCommentId: String? = null) =
+    commentsDelegate.openComments(videoId, highlightCommentId)
 
   fun closeComments() = commentsDelegate.closeComments()
 

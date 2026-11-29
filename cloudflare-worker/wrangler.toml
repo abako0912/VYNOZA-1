@@ -1,0 +1,15 @@
+name = "vynoza-push-worker"
+main = "src/index.mjs"
+compatibility_date = "2026-10-01"
+
+[vars]
+FIREBASE_PROJECT_ID = "gen-lang-client-0304923032"
+FIRESTORE_DATABASE_ID = "ai-studio-android-vynoza-949a66ed-fd5d-471c-842b-9e4334b3819d"
+COOLDOWN_SECONDS = "600"
+
+# Bind your Cloudflare D1 free-tier database after running:
+#   wrangler d1 create vynoza-push-db
+# [[d1_databases]]
+# binding = "DB"
+# database_name = "vynoza-push-db"
+# database_id = "REPLACE_WITH_D1_DATABASE_ID"

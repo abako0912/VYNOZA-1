@@ -6,6 +6,10 @@ import com.vynoza.app.core.error.OperationType
 import com.vynoza.app.core.error.handleFirestoreError
 import com.vynoza.app.core.model.VideoComment
 import com.vynoza.app.core.model.VideoPost
+import com.vynoza.app.push.NoOpPushDispatchScheduler
+import com.vynoza.app.push.PushDispatchScheduler
+import com.vynoza.app.push.PushNotificationDispatchRequest
+import com.vynoza.app.push.WorkManagerPushDispatchScheduler
 import com.google.firebase.Firebase
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
@@ -59,11 +63,14 @@ interface VynozaVideoSource {
 class VideoRepository(
   private val db: FirebaseFirestore,
   private val auth: FirebaseAuth = Firebase.auth,
+  private val pushDispatchScheduler: PushDispatchScheduler = NoOpPushDispatchScheduler,
 ) : VynozaVideoSource {
   constructor(context: Context) : this(
-    FirebaseFirestore.getInstance(
-      context.applicationContext.getString(R.string.firestore_database_id)
-    )
+    db =
+      FirebaseFirestore.getInstance(
+        context.applicationContext.getString(R.string.firestore_database_id)
+      ),
+    pushDispatchScheduler = WorkManagerPushDispatchScheduler(context.applicationContext),
   )
 
   private fun requireUserId(): String =
@@ -199,6 +206,7 @@ class VideoRepository(
     val isLiked: Boolean,
     val authorId: String,
     val changed: Boolean,
+    val notificationId: String? = null,
   )
 
   override suspend fun toggleVideoLike(
@@ -218,6 +226,12 @@ class VideoRepository(
       val videoRef = db.collection("videos").document(videoId)
       val videoLikeRef = videoRef.collection("likes").document(uid)
       val userLikedRef = db.collection("users").document(uid).collection("liked_videos").document(videoId)
+      val providedUsername =
+        actorUsername
+          ?.trim()
+          ?.lowercase()
+          ?.takeIf { it.length in 3..30 && USERNAME_REGEX.matches(it) }
+      val selfProfileRef = db.collection("users_public").document(uid)
 
       val outcome =
         db.runTransaction { tx ->
@@ -225,6 +239,7 @@ class VideoRepository(
           val videoSnap = tx.get(videoRef)
           val videoLikeSnap = tx.get(videoLikeRef)
           val userLikedSnap = tx.get(userLikedRef)
+          val selfProfileSnap = if (providedUsername == null) tx.get(selfProfileRef) else null
 
           check(videoSnap.exists()) { "Video post was not found." }
           val authorId = videoSnap.getString("authorId").orEmpty()
@@ -252,6 +267,7 @@ class VideoRepository(
             )
           }
 
+          var createdNotifId: String? = null
           if (desiredLiked) {
             val likePayload =
               mapOf(
@@ -268,6 +284,34 @@ class VideoRepository(
                 "updatedAt" to FieldValue.serverTimestamp(),
               ),
             )
+
+            if (authorId.isNotBlank() && authorId != uid) {
+              val resolvedUsername =
+                providedUsername
+                  ?: selfProfileSnap
+                    ?.getString("username")
+                    ?.takeIf { it.length in 3..30 && USERNAME_REGEX.matches(it) }
+                  ?: UserRepository.deriveValidUsername(auth.currentUser?.displayName, uid)
+              val notifRef =
+                db.collection("users")
+                  .document(authorId)
+                  .collection("notifications")
+                  .document()
+              tx.set(
+                notifRef,
+                mapOf(
+                  "recipientId" to authorId,
+                  "actorId" to uid,
+                  "actorUsername" to resolvedUsername,
+                  "type" to "like",
+                  "targetVideoId" to videoId,
+                  "message" to "@$resolvedUsername liked your video",
+                  "read" to false,
+                  "createdAt" to FieldValue.serverTimestamp(),
+                ),
+              )
+              createdNotifId = notifRef.id
+            }
           } else {
             check(currentLikes > 0L) { "Cannot decrement likes count below zero." }
             tx.delete(videoLikeRef)
@@ -287,46 +331,19 @@ class VideoRepository(
             isLiked = desiredLiked,
             authorId = authorId,
             changed = true,
+            notificationId = createdNotifId,
           )
         }.await()
 
-      if (outcome.changed && outcome.isLiked && outcome.authorId.isNotBlank() && outcome.authorId != uid) {
-        try {
-          val resolvedUsername =
-            actorUsername
-              ?.trim()
-              ?.lowercase()
-              ?.takeIf { it.length in 3..30 && USERNAME_REGEX.matches(it) }
-              ?: db.collection("users_public")
-                .document(uid)
-                .get()
-                .await()
-                .getString("username")
-                ?.takeIf { it.length in 3..30 && USERNAME_REGEX.matches(it) }
-              ?: UserRepository.deriveValidUsername(auth.currentUser?.displayName, uid)
-
-          db.collection("users")
-            .document(outcome.authorId)
-            .collection("notifications")
-            .document()
-            .set(
-              mapOf(
-                "recipientId" to outcome.authorId,
-                "actorId" to uid,
-                "actorUsername" to resolvedUsername,
-                "type" to "like",
-                "targetVideoId" to videoId,
-                "message" to "@$resolvedUsername liked your video",
-                "read" to false,
-                "createdAt" to FieldValue.serverTimestamp(),
-              )
-            )
-            .await()
-        } catch (e: CancellationException) {
-          throw e
-        } catch (_: Exception) {
-          // Non-fatal: the atomic like transaction already succeeded.
-        }
+      if (outcome.changed && outcome.isLiked && outcome.notificationId != null && outcome.authorId.isNotBlank()) {
+        pushDispatchScheduler.schedule(
+          PushNotificationDispatchRequest(
+            notificationId = outcome.notificationId,
+            type = "like",
+            recipientId = outcome.authorId,
+            targetVideoId = videoId,
+          )
+        )
       }
 
       Result.success(outcome.isLiked)
@@ -417,7 +434,7 @@ class VideoRepository(
       val videoRef = db.collection("videos").document(videoId)
       val commentRef = videoRef.collection("comments").document(commentId)
 
-      val videoAuthorId =
+      val outcome =
         db.runTransaction { tx ->
           // Firestore transactions require all reads before any writes.
           val videoSnap = tx.get(videoRef)
@@ -445,33 +462,47 @@ class VideoRepository(
               "updatedAt" to FieldValue.serverTimestamp(),
             ),
           )
-          authorId
+
+          val createdNotifId =
+            if (authorId.isNotBlank() && authorId != uid) {
+              val notifRef =
+                db.collection("users")
+                  .document(authorId)
+                  .collection("notifications")
+                  .document()
+              tx.set(
+                notifRef,
+                mapOf(
+                  "recipientId" to authorId,
+                  "actorId" to uid,
+                  "actorUsername" to authorUsername,
+                  "type" to "comment",
+                  "targetVideoId" to videoId,
+                  "targetCommentId" to commentId,
+                  "message" to "@$authorUsername commented: ${cleanText.take(80)}".take(240),
+                  "read" to false,
+                  "createdAt" to FieldValue.serverTimestamp(),
+                ),
+              )
+              notifRef.id
+            } else {
+              null
+            }
+          authorId to createdNotifId
         }.await()
 
-      if (videoAuthorId.isNotBlank() && videoAuthorId != uid) {
-        try {
-          db.collection("users")
-            .document(videoAuthorId)
-            .collection("notifications")
-            .document()
-            .set(
-              mapOf(
-                "recipientId" to videoAuthorId,
-                "actorId" to uid,
-                "actorUsername" to authorUsername,
-                "type" to "comment",
-                "targetVideoId" to videoId,
-                "message" to "@$authorUsername commented: ${cleanText.take(80)}".take(240),
-                "read" to false,
-                "createdAt" to FieldValue.serverTimestamp(),
-              )
-            )
-            .await()
-        } catch (e: CancellationException) {
-          throw e
-        } catch (_: Exception) {
-          // Non-fatal: the atomic comment transaction already succeeded.
-        }
+      val videoAuthorId = outcome.first
+      val notificationId = outcome.second
+      if (notificationId != null && videoAuthorId.isNotBlank()) {
+        pushDispatchScheduler.schedule(
+          PushNotificationDispatchRequest(
+            notificationId = notificationId,
+            type = "comment",
+            recipientId = videoAuthorId,
+            targetVideoId = videoId,
+            targetCommentId = commentId,
+          )
+        )
       }
 
       Result.success(

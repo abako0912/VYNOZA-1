@@ -85,8 +85,11 @@ fun HomeScreen(
   onNavigateToCreate: () -> Unit,
   onOpenCreatorProfile: (String) -> Unit = {},
   isScreenVisible: Boolean = true,
+  startFeedMuted: Boolean = false,
   targetVideoId: String? = null,
   onTargetVideoConsumed: () -> Unit = {},
+  targetCommentId: String? = null,
+  onTargetCommentConsumed: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
@@ -98,6 +101,12 @@ fun HomeScreen(
   val actionError by viewModel.actionError.collectAsStateWithLifecycle()
   val commentsState by viewModel.commentsState.collectAsStateWithLifecycle()
   val shareUnavailableMsg = stringResource(R.string.share_unavailable)
+
+  LaunchedEffect(targetVideoId) {
+    if (!targetVideoId.isNullOrBlank()) {
+      viewModel.ensureDeepLinkedVideoAvailable(targetVideoId)
+    }
+  }
 
   val activeCommentVideo =
     (feedState as? UiState.Success)?.data?.videos?.firstOrNull {
@@ -169,11 +178,19 @@ fun HomeScreen(
         } else {
           val pagerState = rememberPagerState(pageCount = { videos.size })
 
-          LaunchedEffect(targetVideoId, videos) {
+          LaunchedEffect(targetVideoId, targetCommentId, videos) {
             if (!targetVideoId.isNullOrBlank()) {
               val index = videos.indexOfFirst { it.id == targetVideoId }
               if (index >= 0) {
                 pagerState.scrollToPage(index)
+                if (!targetCommentId.isNullOrBlank()) {
+                  val highlightId =
+                    targetCommentId.takeUnless {
+                      it == com.vynoza.app.push.PushDeepLinkIntents.OPEN_COMMENTS_SENTINEL
+                    }
+                  viewModel.openComments(targetVideoId, highlightId)
+                  onTargetCommentConsumed()
+                }
                 onTargetVideoConsumed()
               }
             }
@@ -237,6 +254,7 @@ fun HomeScreen(
                   onOpenCreatorProfile(post.authorId)
                 }
               },
+              startFeedMuted = startFeedMuted,
             )
           }
         }
@@ -364,6 +382,7 @@ private fun VideoFeedCard(
   onToggleSave: () -> Unit,
   onShare: () -> Unit,
   onOpenCreatorProfile: () -> Unit,
+  startFeedMuted: Boolean = false,
 ) {
   val playbackUrl = post.playbackUrl?.takeIf { it.isNotBlank() }
   Box(
@@ -380,6 +399,7 @@ private fun VideoFeedCard(
         playbackUrl = playbackUrl,
         isActive = isActive,
         muteButtonTopPadding = 64.dp,
+        initialMuted = startFeedMuted,
         modifier = Modifier.fillMaxSize(),
       )
       Box(

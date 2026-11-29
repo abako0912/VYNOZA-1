@@ -17,6 +17,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.background
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -39,6 +41,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -59,6 +62,7 @@ import com.vynoza.app.ui.theme.VynozaLavenderSoft
 import com.vynoza.app.ui.theme.VynozaPurplePrimary
 import com.vynoza.app.ui.theme.VynozaSurfaceDeep
 import com.vynoza.app.ui.theme.VynozaSurfaceElevated
+import com.vynoza.app.ui.theme.VynozaVioletContainer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -79,6 +83,7 @@ import java.util.Locale
 
 data class VideoCommentsUiState(
   val activeVideoId: String? = null,
+  val highlightedCommentId: String? = null,
   val draftText: String = "",
   val comments: List<VideoComment> = emptyList(),
   val isLoading: Boolean = false,
@@ -95,6 +100,7 @@ class VideoCommentsDelegate(
   private val currentUserId: String,
 ) {
   private val _activeVideoId = MutableStateFlow<String?>(null)
+  private val _highlightedCommentId = MutableStateFlow<String?>(null)
   private val _refreshCounter = MutableStateFlow(0)
   private val _draftText = MutableStateFlow("")
   private val _isSubmitting = MutableStateFlow(false)
@@ -130,16 +136,17 @@ class VideoCommentsDelegate(
 
   val uiState: StateFlow<VideoCommentsUiState> =
     combine(
-      _activeVideoId,
+      combine(_activeVideoId, _highlightedCommentId) { videoId, highlightId -> videoId to highlightId },
       _draftText,
       commentsStreamState,
       _actionError,
       combine(_isSubmitting, _deletingCommentIds) { submitting, deletingIds ->
         submitting to deletingIds
       },
-    ) { activeVideoId, draftText, streamState, actionError, (isSubmitting, deletingIds) ->
+    ) { (activeVideoId, highlightedCommentId), draftText, streamState, actionError, (isSubmitting, deletingIds) ->
       VideoCommentsUiState(
         activeVideoId = activeVideoId,
+        highlightedCommentId = highlightedCommentId,
         draftText = draftText,
         comments = (streamState as? UiState.Success)?.data.orEmpty(),
         isLoading = activeVideoId != null && streamState is UiState.Loading,
@@ -154,8 +161,10 @@ class VideoCommentsDelegate(
       initialValue = VideoCommentsUiState(),
     )
 
-  fun openComments(videoId: String) {
+  fun openComments(videoId: String, highlightCommentId: String? = null) {
     if (videoId.isBlank()) return
+    val cleanHighlight = highlightCommentId?.takeIf { it.isNotBlank() }
+    _highlightedCommentId.value = cleanHighlight
     if (_activeVideoId.value != videoId) {
       _draftText.value = ""
       _actionError.value = null
@@ -165,6 +174,7 @@ class VideoCommentsDelegate(
 
   fun closeComments() {
     _activeVideoId.value = null
+    _highlightedCommentId.value = null
     _draftText.value = ""
     _actionError.value = null
   }
@@ -375,7 +385,16 @@ fun CommentsBottomSheet(
           }
 
           else -> {
+            val listState = rememberLazyListState()
+            LaunchedEffect(state.highlightedCommentId, state.comments) {
+              val targetId = state.highlightedCommentId ?: return@LaunchedEffect
+              val idx = state.comments.indexOfFirst { it.id == targetId }
+              if (idx >= 0) {
+                listState.animateScrollToItem(idx)
+              }
+            }
             LazyColumn(
+              state = listState,
               modifier = Modifier.fillMaxWidth().testTag("comments_list"),
               contentPadding = PaddingValues(vertical = 12.dp),
               verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -384,6 +403,7 @@ fun CommentsBottomSheet(
                 CommentItemRow(
                   comment = comment,
                   isOwnedByCurrentUser = comment.authorId == currentUserId,
+                  isHighlighted = comment.id == state.highlightedCommentId,
                   isDeleting = comment.id in state.deletingCommentIds,
                   onAuthorClick = {
                     if (comment.authorId.isNotBlank()) {
@@ -468,6 +488,7 @@ fun CommentsBottomSheet(
 private fun CommentItemRow(
   comment: VideoComment,
   isOwnedByCurrentUser: Boolean,
+  isHighlighted: Boolean,
   isDeleting: Boolean,
   onAuthorClick: () -> Unit,
   onDeleteClick: () -> Unit,
@@ -478,7 +499,18 @@ private fun CommentItemRow(
   val canOpenProfile = comment.authorId.isNotBlank()
 
   Row(
-    modifier = Modifier.fillMaxWidth().testTag("comment_item_${comment.id}"),
+    modifier =
+      Modifier
+        .fillMaxWidth()
+        .clip(RoundedCornerShape(12.dp))
+        .then(
+          if (isHighlighted) {
+            Modifier.background(VynozaVioletContainer.copy(alpha = 0.45f)).padding(horizontal = 8.dp, vertical = 6.dp)
+          } else {
+            Modifier
+          }
+        )
+        .testTag("comment_item_${comment.id}"),
     verticalAlignment = Alignment.Top,
     horizontalArrangement = Arrangement.spacedBy(12.dp),
   ) {

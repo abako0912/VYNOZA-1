@@ -38,7 +38,6 @@ import com.vynoza.app.data.templates.TemplateMediaStorage
 import com.vynoza.app.data.templates.TemplateVideoEffects
 import com.vynoza.app.data.templates.TemplateVideoExportDriver
 import com.vynoza.app.data.templates.VideoTemplateProcessor
-import com.vynoza.app.ui.create.CreateScreen
 import com.vynoza.app.ui.create.CreateViewModel
 import com.vynoza.app.ui.templates.TemplatesStudioScreen
 import com.vynoza.app.ui.templates.TemplatesStudioViewModel
@@ -431,28 +430,6 @@ class TemplatesStudioTest {
       assertEquals(null, state.validationError)
       fakeRenderedMp4.delete()
     }
-
-  @Test
-  fun `create screen shows templates studio entry and studio navigates gallery to editor`() {
-    var openedStudio = false
-    val createVm =
-      CreateViewModel(
-        mediaStorageService = CloudinaryMediaStorageService(),
-        currentUserId = "user_1",
-      )
-
-    composeTestRule.setContent {
-      VynozaTheme {
-        CreateScreen(
-          viewModel = createVm,
-          onOpenTemplatesStudio = { openedStudio = true },
-        )
-      }
-    }
-
-    composeTestRule.onNodeWithTag("create_templates_studio_button").performScrollTo().performClick()
-    assertTrue(openedStudio)
-  }
 
   @Test
   fun `templates studio screen displays all 5 templates, opens editor, and updates compare toggle`() {

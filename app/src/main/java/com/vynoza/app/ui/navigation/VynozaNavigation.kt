@@ -1,5 +1,9 @@
 package com.vynoza.app.ui.navigation
 
+import android.Manifest
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.StringRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -32,14 +36,23 @@ import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
@@ -52,14 +65,26 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.vynoza.app.R
+import com.vynoza.app.core.studio.CameraCaptureOutput
+import com.vynoza.app.core.studio.CreateStudioDraft
+import com.vynoza.app.data.preferences.VynozaAppPreferences
+import com.vynoza.app.data.preferences.VynozaPreferencesProvider
+import com.vynoza.app.data.preferences.VynozaPreferencesSource
 import com.vynoza.app.data.repository.NotificationRepository
 import com.vynoza.app.data.repository.UserRepository
 import com.vynoza.app.data.repository.VideoRepository
+import com.vynoza.app.data.repository.VynozaNotificationSource
+import com.vynoza.app.data.repository.VynozaUserSource
+import com.vynoza.app.data.repository.VynozaVideoSource
 import com.vynoza.app.data.service.MediaStorageService
 import com.vynoza.app.data.service.VynozaAuthService
+import com.vynoza.app.data.studio.CreateStudioLocalStore
+import com.vynoza.app.data.studio.StudioStoreProvider
+import com.vynoza.app.push.VynozaNotificationChannels
+import com.vynoza.app.push.VynozaNotificationDisplayHelper
+import com.vynoza.app.push.VynozaPushSyncSource
 import com.vynoza.app.ui.auth.AuthScreen
 import com.vynoza.app.ui.auth.AuthViewModel
-import com.vynoza.app.ui.create.CreateScreen
 import com.vynoza.app.ui.create.CreateViewModel
 import com.vynoza.app.ui.discover.DiscoverScreen
 import com.vynoza.app.ui.discover.DiscoverViewModel
@@ -71,30 +96,21 @@ import com.vynoza.app.ui.profile.ProfileScreen
 import com.vynoza.app.ui.profile.ProfileViewModel
 import com.vynoza.app.ui.profile.PublicProfileScreen
 import com.vynoza.app.ui.profile.PublicProfileViewModel
-import android.net.Uri
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
-import androidx.compose.ui.platform.LocalContext
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.vynoza.app.core.studio.CreateStudioDraft
-import com.vynoza.app.data.service.ClipSource
+import com.vynoza.app.ui.settings.SettingsScreen
+import com.vynoza.app.ui.settings.SettingsViewModel
 import com.vynoza.app.ui.studio.CameraStudioRoute
 import com.vynoza.app.ui.studio.VideoEditorRoute
-import com.vynoza.app.ui.templates.TemplatesStudioScreen
-import com.vynoza.app.ui.templates.TemplatesStudioViewModel
 import com.vynoza.app.ui.theme.VynozaLavenderSoft
 import com.vynoza.app.ui.theme.VynozaObsidian
 import com.vynoza.app.ui.theme.VynozaSurfaceDeep
 import com.vynoza.app.ui.theme.VynozaVioletContainer
 import com.vynoza.app.ui.update.AppUpdateDialogHost
 import com.vynoza.app.ui.update.AppUpdateViewModel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 private const val PUBLIC_PROFILE_ROUTE = "public_profile/{userId}"
-private const val TEMPLATES_STUDIO_ROUTE = "templates_studio"
+private const val SETTINGS_ROUTE = "settings"
 private const val CAMERA_STUDIO_ROUTE = "camera_studio"
 private const val VIDEO_EDITOR_ROUTE = "video_editor"
 
@@ -107,7 +123,7 @@ enum class VynozaDestination(
 ) {
   HOME("home", R.string.nav_home, Icons.Rounded.Home, Icons.Outlined.Home, "nav_home"),
   DISCOVER("discover", R.string.nav_discover, Icons.Rounded.Explore, Icons.Outlined.Explore, "nav_discover"),
-  CREATE("create", R.string.nav_create, Icons.Rounded.AddBox, Icons.Outlined.AddBox, "nav_create"),
+  CREATE(CAMERA_STUDIO_ROUTE, R.string.nav_create, Icons.Rounded.AddBox, Icons.Outlined.AddBox, "nav_create"),
   NOTIFICATIONS(
     "notifications",
     R.string.nav_notifications,
@@ -125,8 +141,11 @@ fun VynozaAppRoot(
   videoRepository: VideoRepository,
   notificationRepository: NotificationRepository,
   mediaStorageService: MediaStorageService,
+  pushSyncSource: VynozaPushSyncSource? = null,
   deepLinkedVideoId: String? = null,
   onDeepLinkConsumed: () -> Unit = {},
+  deepLinkedCommentId: String? = null,
+  onCommentDeepLinkConsumed: () -> Unit = {},
   deepLinkedUserId: String? = null,
   onUserDeepLinkConsumed: () -> Unit = {},
 ) {
@@ -159,15 +178,33 @@ fun VynozaAppRoot(
         )
       }
 
+      val sharedCreateVm: CreateViewModel =
+        viewModel(
+          key = "create_${user.uid}",
+          factory = viewModelFactory {
+            initializer {
+              CreateViewModel(
+                mediaStorageService = mediaStorageService,
+                videoRepository = videoRepository,
+                userRepository = userRepository,
+                currentUserId = user.uid,
+              )
+            }
+          },
+        )
+
       VynozaMainShell(
         currentUserId = user.uid,
         authService = authService,
-        userRepository = userRepository,
-        videoRepository = videoRepository,
-        notificationRepository = notificationRepository,
-        mediaStorageService = mediaStorageService,
+        userSource = userRepository,
+        videoSource = videoRepository,
+        notificationSource = notificationRepository,
+        sharedCreateVm = sharedCreateVm,
+        pushSyncSource = pushSyncSource,
         deepLinkedVideoId = deepLinkedVideoId,
         onDeepLinkConsumed = onDeepLinkConsumed,
+        deepLinkedCommentId = deepLinkedCommentId,
+        onCommentDeepLinkConsumed = onCommentDeepLinkConsumed,
         deepLinkedUserId = deepLinkedUserId,
         onUserDeepLinkConsumed = onUserDeepLinkConsumed,
       )
@@ -176,44 +213,65 @@ fun VynozaAppRoot(
 }
 
 @Composable
-private fun VynozaMainShell(
+internal fun VynozaMainShell(
   currentUserId: String,
   authService: VynozaAuthService,
-  userRepository: UserRepository,
-  videoRepository: VideoRepository,
-  notificationRepository: NotificationRepository,
-  mediaStorageService: MediaStorageService,
+  userSource: VynozaUserSource,
+  videoSource: VynozaVideoSource,
+  notificationSource: VynozaNotificationSource,
+  sharedCreateVm: CreateViewModel,
   deepLinkedVideoId: String? = null,
   onDeepLinkConsumed: () -> Unit = {},
+  deepLinkedCommentId: String? = null,
+  onCommentDeepLinkConsumed: () -> Unit = {},
   deepLinkedUserId: String? = null,
   onUserDeepLinkConsumed: () -> Unit = {},
+  checkAppUpdatesOnStart: Boolean = true,
+  preferencesSource: VynozaPreferencesSource? = null,
+  studioStore: CreateStudioLocalStore? = null,
+  pushSyncSource: VynozaPushSyncSource? = null,
+  appUpdateViewModel: AppUpdateViewModel? = null,
+  cameraStudioContent: (
+    @Composable (
+      onClose: () -> Unit,
+      onCaptureCompleted: (CameraCaptureOutput) -> Unit,
+      onOpenDraft: (CreateStudioDraft) -> Unit,
+    ) -> Unit
+  )? = null,
 ) {
   val navController = rememberNavController()
   val navBackStackEntry by navController.currentBackStackEntryAsState()
   val currentRoute = navBackStackEntry?.destination?.route
-  var pendingTemplateVideoUri by remember { mutableStateOf<Uri?>(null) }
   var pendingEditorDraft by remember { mutableStateOf<CreateStudioDraft?>(null) }
-
-  val sharedCreateVm: CreateViewModel =
-    viewModel(
-      key = "create_$currentUserId",
-      factory = viewModelFactory {
-        initializer {
-          CreateViewModel(
-            mediaStorageService = mediaStorageService,
-            videoRepository = videoRepository,
-            userRepository = userRepository,
-            currentUserId = currentUserId,
-          )
-        }
-      },
-    )
+  var localTargetVideoId by remember { mutableStateOf<String?>(null) }
+  var localTargetCommentId by remember { mutableStateOf<String?>(null) }
+  val shellScope = rememberCoroutineScope()
 
   fun navigateTo(route: String) {
     navController.navigate(route) {
       popUpTo(navController.graph.findStartDestination().id) { saveState = true }
       launchSingleTop = true
       restoreState = true
+    }
+  }
+
+  fun openCameraStudio() {
+    if (!sharedCreateVm.uiState.value.isPublishing) {
+      sharedCreateVm.clearSelection()
+    }
+    navController.navigate(CAMERA_STUDIO_ROUTE) {
+      launchSingleTop = true
+    }
+  }
+
+  fun openVideoEditorWithDraft(draft: CreateStudioDraft) {
+    if (!sharedCreateVm.uiState.value.isPublishing) {
+      sharedCreateVm.clearSelection()
+    }
+    pendingEditorDraft = draft
+    navController.navigate(VIDEO_EDITOR_ROUTE) {
+      popUpTo(CAMERA_STUDIO_ROUTE) { inclusive = true }
+      launchSingleTop = true
     }
   }
 
@@ -229,6 +287,23 @@ private fun VynozaMainShell(
     }
   }
 
+  fun openVideoFromNotification(videoId: String, commentId: String?) {
+    val cleanVideoId = videoId.trim()
+    if (cleanVideoId.isEmpty()) return
+    localTargetVideoId = cleanVideoId
+    localTargetCommentId = commentId?.takeIf { it.isNotBlank() }
+    navigateTo(VynozaDestination.HOME.route)
+  }
+
+  LaunchedEffect(deepLinkedVideoId, deepLinkedCommentId) {
+    val videoId = deepLinkedVideoId?.takeIf { it.isNotBlank() }
+    if (videoId != null) {
+      openVideoFromNotification(videoId, deepLinkedCommentId)
+      onDeepLinkConsumed()
+      onCommentDeepLinkConsumed()
+    }
+  }
+
   LaunchedEffect(deepLinkedUserId) {
     val userId = deepLinkedUserId?.takeIf { it.isNotBlank() }
     if (userId != null) {
@@ -238,18 +313,104 @@ private fun VynozaMainShell(
   }
 
   val appContext = LocalContext.current
-  val appUpdateVm: AppUpdateViewModel =
-    viewModel(
-      key = "app_update_$currentUserId",
-      factory = viewModelFactory {
-        initializer { AppUpdateViewModel() }
-      },
+  val resolvedPreferencesSource =
+    remember(appContext, preferencesSource) {
+      preferencesSource ?: VynozaPreferencesProvider.get(appContext)
+    }
+  val resolvedStudioStore =
+    remember(appContext, studioStore) {
+      studioStore ?: StudioStoreProvider.get(appContext)
+    }
+  val loadedPreferences by
+    resolvedPreferencesSource.preferencesFlow.collectAsStateWithLifecycle(
+      initialValue = null
     )
+  val appPreferences = loadedPreferences ?: VynozaAppPreferences()
+
+  LaunchedEffect(appContext) {
+    VynozaNotificationChannels.ensureChannelsCreated(appContext)
+  }
+
+  LaunchedEffect(currentUserId, pushSyncSource) {
+    pushSyncSource?.syncSession(currentUserId)
+  }
+
+  val notifPermissionLauncher =
+    rememberLauncherForActivityResult(
+      contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+      shellScope.launch {
+        resolvedPreferencesSource.setNotificationPermissionPrompted(true)
+      }
+    }
+
+  LaunchedEffect(currentUserId, checkAppUpdatesOnStart, loadedPreferences) {
+    val prefs = loadedPreferences ?: return@LaunchedEffect
+    if (checkAppUpdatesOnStart &&
+      Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+      !prefs.notificationPermissionPrompted &&
+      !VynozaNotificationDisplayHelper.hasPostNotificationsPermission(appContext)
+    ) {
+      resolvedPreferencesSource.setNotificationPermissionPrompted(true)
+      notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
+  }
+
+  fun performCleanSignOut() {
+    if (pushSyncSource == null) {
+      authService.signOut()
+      return
+    }
+    shellScope.launch {
+      withTimeoutOrNull(1500L) {
+        pushSyncSource.removeCurrentDeviceToken(currentUserId)
+      }
+      authService.signOut()
+    }
+  }
+
+  fun updatePushPreferences(
+    pushEnabled: Boolean,
+    likesEnabled: Boolean,
+    commentsEnabled: Boolean,
+    followsEnabled: Boolean,
+  ) {
+    shellScope.launch {
+      if (pushSyncSource != null) {
+        pushSyncSource.saveNotificationPreferences(
+          userId = currentUserId,
+          pushEnabled = pushEnabled,
+          likesEnabled = likesEnabled,
+          commentsEnabled = commentsEnabled,
+          followsEnabled = followsEnabled,
+        )
+      } else {
+        resolvedPreferencesSource.setNotificationPreferences(
+          pushEnabled = pushEnabled,
+          likesEnabled = likesEnabled,
+          commentsEnabled = commentsEnabled,
+          followsEnabled = followsEnabled,
+        )
+      }
+    }
+  }
+
+  val appUpdateVm: AppUpdateViewModel =
+    appUpdateViewModel
+      ?: viewModel(
+        key = "app_update_$currentUserId",
+        factory = viewModelFactory {
+          initializer { AppUpdateViewModel() }
+        },
+      )
   val appUpdateState by appUpdateVm.uiState.collectAsStateWithLifecycle()
   val isUpdateDialogVisible by appUpdateVm.isDialogVisible.collectAsStateWithLifecycle()
 
-  LaunchedEffect(Unit) {
-    appUpdateVm.checkForUpdates(appContext, force = false)
+  LaunchedEffect(checkAppUpdatesOnStart, loadedPreferences) {
+    val prefs = loadedPreferences ?: return@LaunchedEffect
+    if (checkAppUpdatesOnStart && prefs.autoCheckUpdatesOnLaunch) {
+      appUpdateVm.checkForUpdates(appContext, force = false)
+    }
   }
 
   val lifecycleOwner = LocalLifecycleOwner.current
@@ -282,9 +443,9 @@ private fun VynozaMainShell(
   ) {
     val useNavigationRail = maxWidth >= 600.dp
     val isFullScreenRoute =
-      currentRoute == TEMPLATES_STUDIO_ROUTE ||
-        currentRoute == CAMERA_STUDIO_ROUTE ||
-        currentRoute == VIDEO_EDITOR_ROUTE
+      currentRoute == CAMERA_STUDIO_ROUTE ||
+        currentRoute == VIDEO_EDITOR_ROUTE ||
+        currentRoute == SETTINGS_ROUTE
 
     Scaffold(
       containerColor = VynozaObsidian,
@@ -297,10 +458,21 @@ private fun VynozaMainShell(
             tonalElevation = 0.dp,
           ) {
             VynozaDestination.entries.forEach { dest ->
-              val selected = currentRoute == dest.route
+              val selected =
+                if (dest == VynozaDestination.CREATE) {
+                  currentRoute == CAMERA_STUDIO_ROUTE || currentRoute == VIDEO_EDITOR_ROUTE
+                } else {
+                  currentRoute == dest.route
+                }
               NavigationBarItem(
                 selected = selected,
-                onClick = { navigateTo(dest.route) },
+                onClick = {
+                  if (dest == VynozaDestination.CREATE) {
+                    openCameraStudio()
+                  } else {
+                    navigateTo(dest.route)
+                  }
+                },
                 icon = {
                   Icon(
                     imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
@@ -334,10 +506,21 @@ private fun VynozaMainShell(
             modifier = Modifier.fillMaxHeight(),
           ) {
             VynozaDestination.entries.forEach { dest ->
-              val selected = currentRoute == dest.route
+              val selected =
+                if (dest == VynozaDestination.CREATE) {
+                  currentRoute == CAMERA_STUDIO_ROUTE || currentRoute == VIDEO_EDITOR_ROUTE
+                } else {
+                  currentRoute == dest.route
+                }
               NavigationRailItem(
                 selected = selected,
-                onClick = { navigateTo(dest.route) },
+                onClick = {
+                  if (dest == VynozaDestination.CREATE) {
+                    openCameraStudio()
+                  } else {
+                    navigateTo(dest.route)
+                  }
+                },
                 icon = {
                   Icon(
                     imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
@@ -368,15 +551,18 @@ private fun VynozaMainShell(
                 viewModel(
                   key = "home_$currentUserId",
                   factory = viewModelFactory {
-                    initializer { HomeViewModel(videoRepository, userRepository, currentUserId) }
+                    initializer { HomeViewModel(videoSource, userSource, currentUserId) }
                   },
                 )
               HomeScreen(
                 viewModel = homeVm,
                 isScreenVisible = currentRoute == VynozaDestination.HOME.route,
-                targetVideoId = deepLinkedVideoId,
-                onTargetVideoConsumed = onDeepLinkConsumed,
-                onNavigateToCreate = { navigateTo(VynozaDestination.CREATE.route) },
+                startFeedMuted = appPreferences.startFeedMuted,
+                targetVideoId = localTargetVideoId,
+                onTargetVideoConsumed = { localTargetVideoId = null },
+                targetCommentId = localTargetCommentId,
+                onTargetCommentConsumed = { localTargetCommentId = null },
+                onNavigateToCreate = ::openCameraStudio,
                 onOpenCreatorProfile = ::openCreatorProfile,
               )
             }
@@ -386,7 +572,7 @@ private fun VynozaMainShell(
                 viewModel(
                   key = "discover_$currentUserId",
                   factory = viewModelFactory {
-                    initializer { DiscoverViewModel(userRepository, videoRepository, currentUserId) }
+                    initializer { DiscoverViewModel(userSource, videoSource, currentUserId) }
                   },
                 )
               DiscoverScreen(
@@ -395,59 +581,29 @@ private fun VynozaMainShell(
               )
             }
 
-            composable(VynozaDestination.CREATE.route) {
-              val context = LocalContext.current
-              LaunchedEffect(pendingTemplateVideoUri) {
-                val uri = pendingTemplateVideoUri
-                if (uri != null) {
-                  sharedCreateVm.onClipAcquired(context, uri, ClipSource.TEMPLATE_STUDIO)
-                  pendingTemplateVideoUri = null
-                }
-              }
-              CreateScreen(
-                viewModel = sharedCreateVm,
-                onNavigateToHome = { navigateTo(VynozaDestination.HOME.route) },
-                onOpenTemplatesStudio = {
-                  navController.navigate(TEMPLATES_STUDIO_ROUTE) {
-                    launchSingleTop = true
-                  }
-                },
-                onOpenCameraStudio = {
-                  navController.navigate(CAMERA_STUDIO_ROUTE) {
-                    launchSingleTop = true
-                  }
-                },
-                onOpenVideoEditor = { draft ->
-                  if (!sharedCreateVm.uiState.value.isPublishing) {
-                    sharedCreateVm.clearSelection()
-                  }
-                  pendingEditorDraft = draft
-                  navController.navigate(VIDEO_EDITOR_ROUTE) {
-                    launchSingleTop = true
-                  }
-                },
-              )
-            }
-
             composable(CAMERA_STUDIO_ROUTE) {
-              CameraStudioRoute(
-                onClose = { navController.popBackStack() },
-                onCaptureCompleted = { output ->
-                  if (!sharedCreateVm.uiState.value.isPublishing) {
-                    sharedCreateVm.clearSelection()
-                  }
-                  pendingEditorDraft =
-                    CreateStudioDraft(
-                      clips = output.clips,
-                      selectedMusic = output.selectedMusic,
-                      effectPresetId = output.effectPresetId,
-                    )
-                  navController.navigate(VIDEO_EDITOR_ROUTE) {
-                    popUpTo(CAMERA_STUDIO_ROUTE) { inclusive = true }
-                    launchSingleTop = true
-                  }
-                },
-              )
+              val onCloseCamera: () -> Unit = { navController.popBackStack() }
+              val onCaptureDone: (CameraCaptureOutput) -> Unit = { output ->
+                openVideoEditorWithDraft(
+                  CreateStudioDraft(
+                    clips = output.clips,
+                    selectedMusic = output.selectedMusic,
+                    effectPresetId = output.effectPresetId,
+                  )
+                )
+              }
+              val onDraftSelected: (CreateStudioDraft) -> Unit = { draft ->
+                openVideoEditorWithDraft(draft)
+              }
+              if (cameraStudioContent != null) {
+                cameraStudioContent(onCloseCamera, onCaptureDone, onDraftSelected)
+              } else {
+                CameraStudioRoute(
+                  onClose = onCloseCamera,
+                  onCaptureCompleted = onCaptureDone,
+                  onOpenDraft = onDraftSelected,
+                )
+              }
             }
 
             composable(VIDEO_EDITOR_ROUTE) {
@@ -478,35 +634,26 @@ private fun VynozaMainShell(
               }
             }
 
-            composable(TEMPLATES_STUDIO_ROUTE) {
-              val studioVm: TemplatesStudioViewModel =
-                viewModel(
-                  key = "templates_studio_$currentUserId",
-                  factory = viewModelFactory {
-                    initializer { TemplatesStudioViewModel() }
-                  },
-                )
-              TemplatesStudioScreen(
-                viewModel = studioVm,
-                onBackToCreate = { navController.popBackStack() },
-                onExportedVideoReadyForPublish = { exportedUri ->
-                  pendingTemplateVideoUri = exportedUri
-                  navController.popBackStack()
-                },
-              )
-            }
-
             composable(VynozaDestination.NOTIFICATIONS.route) {
               val notifVm: NotificationsViewModel =
                 viewModel(
                   key = "notifications_$currentUserId",
                   factory = viewModelFactory {
-                    initializer { NotificationsViewModel(notificationRepository, currentUserId) }
+                    initializer { NotificationsViewModel(notificationSource, currentUserId) }
                   },
                 )
               NotificationsScreen(
                 viewModel = notifVm,
                 onOpenCreatorProfile = ::openCreatorProfile,
+                onOpenVideo = ::openVideoFromNotification,
+                appPreferences = appPreferences,
+                onUpdatePushPreferences = ::updatePushPreferences,
+                onNotificationPermissionPrompted = {
+                  shellScope.launch {
+                    resolvedPreferencesSource.setNotificationPermissionPrompted(true)
+                  }
+                },
+                showPermissionBannerIfDisabled = checkAppUpdatesOnStart,
               )
             }
 
@@ -515,13 +662,59 @@ private fun VynozaMainShell(
                 viewModel(
                   key = "profile_$currentUserId",
                   factory = viewModelFactory {
-                    initializer { ProfileViewModel(userRepository, videoRepository, currentUserId) }
+                    initializer { ProfileViewModel(userSource, videoSource, currentUserId) }
                   },
                 )
               ProfileScreen(
                 viewModel = profileVm,
-                onSignOut = { authService.signOut() },
+                onSignOut = ::performCleanSignOut,
                 onOpenCreatorProfile = ::openCreatorProfile,
+                onOpenSettings = {
+                  navController.navigate(SETTINGS_ROUTE) {
+                    launchSingleTop = true
+                  }
+                },
+                appUpdateState = appUpdateState,
+                currentAppVersionName = appUpdateVm.currentVersionName,
+                currentAppVersionCode = appUpdateVm.currentVersionCode,
+                onCheckForUpdates = { appUpdateVm.checkForUpdates(appContext, force = true) },
+                onOpenUpdateDialog = appUpdateVm::openUpdateDialog,
+              )
+            }
+
+            composable(SETTINGS_ROUTE) {
+              val profileVm: ProfileViewModel =
+                viewModel(
+                  key = "profile_$currentUserId",
+                  factory = viewModelFactory {
+                    initializer { ProfileViewModel(userSource, videoSource, currentUserId) }
+                  },
+                )
+              val settingsVm: SettingsViewModel =
+                viewModel(
+                  key = "settings_$currentUserId",
+                  factory = viewModelFactory {
+                    initializer {
+                      SettingsViewModel(
+                        preferencesSource = resolvedPreferencesSource,
+                        studioStore = resolvedStudioStore,
+                        authService = authService,
+                        pushSyncSource = pushSyncSource,
+                        currentUserId = currentUserId,
+                      )
+                    }
+                  },
+                )
+              SettingsScreen(
+                profileViewModel = profileVm,
+                settingsViewModel = settingsVm,
+                accountEmail = authService.currentUser?.email,
+                onBack = { navController.popBackStack(SETTINGS_ROUTE, inclusive = true) },
+                onOpenNotifications = {
+                  navController.popBackStack(SETTINGS_ROUTE, inclusive = true)
+                  navigateTo(VynozaDestination.NOTIFICATIONS.route)
+                },
+                onSignOut = ::performCleanSignOut,
                 appUpdateState = appUpdateState,
                 currentAppVersionName = appUpdateVm.currentVersionName,
                 currentAppVersionCode = appUpdateVm.currentVersionCode,
@@ -541,8 +734,8 @@ private fun VynozaMainShell(
                   factory = viewModelFactory {
                     initializer {
                       PublicProfileViewModel(
-                        userRepository = userRepository,
-                        videoRepository = videoRepository,
+                        userRepository = userSource,
+                        videoRepository = videoSource,
                         targetUserId = targetUserId,
                         currentUserId = currentUserId,
                       )
