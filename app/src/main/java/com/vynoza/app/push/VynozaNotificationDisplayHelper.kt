@@ -63,16 +63,25 @@ object VynozaNotificationDisplayHelper {
     if (!recipientId.isNullOrBlank() && recipientId != signedInUid) {
       return false
     }
+    val resolvedType = NotificationType.fromWire(type)
+    // Security alerts are critical and protected against accidental opt-out.
+    if (resolvedType == NotificationType.SECURITY_ALERT) {
+      return true
+    }
     if (isNotificationsScreenVisible) {
       return false
     }
     if (!preferences.pushEnabled) {
       return false
     }
-    return when (NotificationType.fromWire(type)) {
+    return when (resolvedType) {
       NotificationType.LIKE -> preferences.likesNotificationsEnabled
       NotificationType.COMMENT -> preferences.commentsNotificationsEnabled
+      NotificationType.REPLY -> preferences.repliesNotificationsEnabled
       NotificationType.FOLLOW -> preferences.followsNotificationsEnabled
+      NotificationType.MENTION -> preferences.mentionsNotificationsEnabled
+      NotificationType.ANNOUNCEMENT -> preferences.announcementsNotificationsEnabled
+      NotificationType.SECURITY_ALERT -> true
       NotificationType.SYSTEM -> true
     }
   }
@@ -95,19 +104,28 @@ object VynozaNotificationDisplayHelper {
 
     VynozaNotificationChannels.ensureChannelsCreated(context)
 
+    val resolvedType = NotificationType.fromWire(type)
     val actorUsername = data["actorUsername"]?.trim()?.takeIf { it.isNotEmpty() } ?: "vynoza_creator"
     val defaultTitle =
-      when (NotificationType.fromWire(type)) {
+      when (resolvedType) {
         NotificationType.LIKE -> "New Like"
         NotificationType.COMMENT -> "New Comment"
+        NotificationType.REPLY -> "New Reply"
+        NotificationType.MENTION -> "New Mention"
         NotificationType.FOLLOW -> "New Follower"
+        NotificationType.SECURITY_ALERT -> "Security Alert"
+        NotificationType.ANNOUNCEMENT -> "VYNOZA Update"
         NotificationType.SYSTEM -> context.getString(R.string.app_name)
       }
     val defaultBody =
-      when (NotificationType.fromWire(type)) {
+      when (resolvedType) {
         NotificationType.LIKE -> "@$actorUsername liked your video"
         NotificationType.COMMENT -> "@$actorUsername commented on your video"
+        NotificationType.REPLY -> "@$actorUsername replied to your comment"
+        NotificationType.MENTION -> "@$actorUsername mentioned you in a comment"
         NotificationType.FOLLOW -> "@$actorUsername started following you"
+        NotificationType.SECURITY_ALERT -> "New sign-in detected on your VYNOZA account."
+        NotificationType.ANNOUNCEMENT -> "New VYNOZA announcement available."
         NotificationType.SYSTEM -> "You have a new update on VYNOZA."
       }
 
@@ -141,10 +159,21 @@ object VynozaNotificationDisplayHelper {
 
     val channelId = VynozaNotificationChannels.channelIdForType(type)
     val priority =
-      if (NotificationType.fromWire(type) == NotificationType.COMMENT) {
+      if (
+        resolvedType == NotificationType.COMMENT ||
+        resolvedType == NotificationType.REPLY ||
+        resolvedType == NotificationType.MENTION ||
+        resolvedType == NotificationType.SECURITY_ALERT
+      ) {
         NotificationCompat.PRIORITY_HIGH
       } else {
         NotificationCompat.PRIORITY_DEFAULT
+      }
+    val category =
+      if (resolvedType == NotificationType.SECURITY_ALERT) {
+        NotificationCompat.CATEGORY_ALARM
+      } else {
+        NotificationCompat.CATEGORY_SOCIAL
       }
 
     val notification =
@@ -155,7 +184,7 @@ object VynozaNotificationDisplayHelper {
         .setStyle(NotificationCompat.BigTextStyle().bigText(body))
         .setAutoCancel(true)
         .setPriority(priority)
-        .setCategory(NotificationCompat.CATEGORY_SOCIAL)
+        .setCategory(category)
         .setContentIntent(pendingIntent)
         .build()
 

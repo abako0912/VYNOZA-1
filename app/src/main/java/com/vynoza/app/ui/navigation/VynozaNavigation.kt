@@ -67,6 +67,8 @@ import androidx.navigation.navArgument
 import com.vynoza.app.R
 import com.vynoza.app.core.studio.CameraCaptureOutput
 import com.vynoza.app.core.studio.CreateStudioDraft
+import com.vynoza.app.data.preferences.AccountCacheCleaner
+import com.vynoza.app.data.preferences.SavedAccountSummary
 import com.vynoza.app.data.preferences.VynozaAppPreferences
 import com.vynoza.app.data.preferences.VynozaPreferencesProvider
 import com.vynoza.app.data.preferences.VynozaPreferencesSource
@@ -76,6 +78,7 @@ import com.vynoza.app.data.repository.VideoRepository
 import com.vynoza.app.data.repository.VynozaNotificationSource
 import com.vynoza.app.data.repository.VynozaUserSource
 import com.vynoza.app.data.repository.VynozaVideoSource
+import com.vynoza.app.data.service.CloudinaryMediaStorageService
 import com.vynoza.app.data.service.MediaStorageService
 import com.vynoza.app.data.service.VynozaAuthService
 import com.vynoza.app.data.studio.CreateStudioLocalStore
@@ -148,12 +151,19 @@ fun VynozaAppRoot(
   onCommentDeepLinkConsumed: () -> Unit = {},
   deepLinkedUserId: String? = null,
   onUserDeepLinkConsumed: () -> Unit = {},
+  deepLinkedSecurityAlerts: Boolean = false,
+  onSecurityAlertsDeepLinkConsumed: () -> Unit = {},
+  deepLinkedNotificationsTab: Boolean = false,
+  onNotificationsDeepLinkConsumed: () -> Unit = {},
 ) {
   val currentUser by
     authService.authStateFlow().collectAsStateWithLifecycle(initialValue = authService.currentUser)
 
   val user = currentUser
   if (user == null) {
+    val appContext = LocalContext.current.applicationContext
+    val authPrefsSource = remember(appContext) { VynozaPreferencesProvider.get(appContext) }
+    val authPrefs by authPrefsSource.preferencesFlow.collectAsStateWithLifecycle(VynozaAppPreferences())
     val authVm: AuthViewModel =
       viewModel(
         key = "auth_vm",
@@ -161,8 +171,14 @@ fun VynozaAppRoot(
           initializer { AuthViewModel(authService) }
         },
       )
+    LaunchedEffect(authPrefs.pendingPrefillEmail) {
+      val pending = authPrefs.pendingPrefillEmail?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+      authVm.prefillEmail(pending)
+      authPrefsSource.setPendingPrefillEmail(null)
+    }
     AuthScreen(
       viewModel = authVm,
+      savedAccounts = authPrefs.savedAccounts,
       onAuthSuccess = { /* authStateFlow updates reactively */ },
     )
   } else {
@@ -200,6 +216,7 @@ fun VynozaAppRoot(
         videoSource = videoRepository,
         notificationSource = notificationRepository,
         sharedCreateVm = sharedCreateVm,
+        mediaStorageService = mediaStorageService,
         pushSyncSource = pushSyncSource,
         deepLinkedVideoId = deepLinkedVideoId,
         onDeepLinkConsumed = onDeepLinkConsumed,
@@ -207,6 +224,10 @@ fun VynozaAppRoot(
         onCommentDeepLinkConsumed = onCommentDeepLinkConsumed,
         deepLinkedUserId = deepLinkedUserId,
         onUserDeepLinkConsumed = onUserDeepLinkConsumed,
+        deepLinkedSecurityAlerts = deepLinkedSecurityAlerts,
+        onSecurityAlertsDeepLinkConsumed = onSecurityAlertsDeepLinkConsumed,
+        deepLinkedNotificationsTab = deepLinkedNotificationsTab,
+        onNotificationsDeepLinkConsumed = onNotificationsDeepLinkConsumed,
       )
     }
   }
@@ -226,10 +247,15 @@ internal fun VynozaMainShell(
   onCommentDeepLinkConsumed: () -> Unit = {},
   deepLinkedUserId: String? = null,
   onUserDeepLinkConsumed: () -> Unit = {},
+  deepLinkedSecurityAlerts: Boolean = false,
+  onSecurityAlertsDeepLinkConsumed: () -> Unit = {},
+  deepLinkedNotificationsTab: Boolean = false,
+  onNotificationsDeepLinkConsumed: () -> Unit = {},
   checkAppUpdatesOnStart: Boolean = true,
   preferencesSource: VynozaPreferencesSource? = null,
   studioStore: CreateStudioLocalStore? = null,
   pushSyncSource: VynozaPushSyncSource? = null,
+  mediaStorageService: MediaStorageService? = null,
   appUpdateViewModel: AppUpdateViewModel? = null,
   cameraStudioContent: (
     @Composable (
@@ -245,6 +271,7 @@ internal fun VynozaMainShell(
   var pendingEditorDraft by remember { mutableStateOf<CreateStudioDraft?>(null) }
   var localTargetVideoId by remember { mutableStateOf<String?>(null) }
   var localTargetCommentId by remember { mutableStateOf<String?>(null) }
+  var openSecurityAlertsInSettings by remember { mutableStateOf(false) }
   val shellScope = rememberCoroutineScope()
 
   fun navigateTo(route: String) {
@@ -312,27 +339,101 @@ internal fun VynozaMainShell(
     }
   }
 
+  LaunchedEffect(deepLinkedSecurityAlerts) {
+    if (deepLinkedSecurityAlerts) {
+      openSecurityAlertsInSettings = true
+      navController.navigate(SETTINGS_ROUTE) {
+        launchSingleTop = true
+      }
+      onSecurityAlertsDeepLinkConsumed()
+    }
+  }
+
+  LaunchedEffect(deepLinkedNotificationsTab) {
+    if (deepLinkedNotificationsTab) {
+      navigateTo(VynozaDestination.NOTIFICATIONS.route)
+      onNotificationsDeepLinkConsumed()
+    }
+  }
+
   val appContext = LocalContext.current
   val resolvedPreferencesSource =
     remember(appContext, preferencesSource) {
       preferencesSource ?: VynozaPreferencesProvider.get(appContext)
     }
   val resolvedStudioStore =
-    remember(appContext, studioStore) {
-      studioStore ?: StudioStoreProvider.get(appContext)
+    remember(appContext, studioStore, currentUserId) {
+      studioStore ?: StudioStoreProvider.get(appContext, currentUserId)
+    }
+  val resolvedMediaStorageService =
+    remember(mediaStorageService) {
+      mediaStorageService ?: CloudinaryMediaStorageService()
+    }
+  val userPreferencesFlow =
+    remember(resolvedPreferencesSource, currentUserId) {
+      resolvedPreferencesSource.preferencesFlowForUser(currentUserId)
     }
   val loadedPreferences by
-    resolvedPreferencesSource.preferencesFlow.collectAsStateWithLifecycle(
+    userPreferencesFlow.collectAsStateWithLifecycle(
       initialValue = null
     )
   val appPreferences = loadedPreferences ?: VynozaAppPreferences()
+  var currentInstallationId by remember { mutableStateOf<String?>(null) }
+
+  LaunchedEffect(resolvedPreferencesSource) {
+    currentInstallationId = runCatching { resolvedPreferencesSource.getOrCreateInstallationId() }.getOrNull()
+  }
+
+  LaunchedEffect(currentUserId, resolvedPreferencesSource) {
+    val previousUserId = runCatching { resolvedPreferencesSource.getLastActiveUserId() }.getOrNull()
+    if (!previousUserId.isNullOrBlank() && previousUserId != currentUserId) {
+      AccountCacheCleaner.clearTransientMediaCaches(appContext)
+    }
+    runCatching { resolvedPreferencesSource.setLastActiveUserId(currentUserId) }
+  }
 
   LaunchedEffect(appContext) {
     VynozaNotificationChannels.ensureChannelsCreated(appContext)
   }
 
+  fun performCleanSignOut() {
+    if (pushSyncSource == null) {
+      AccountCacheCleaner.clearTransientMediaCaches(appContext)
+      authService.signOut()
+      return
+    }
+    shellScope.launch {
+      withTimeoutOrNull(1500L) {
+        pushSyncSource.removeCurrentDeviceToken(currentUserId)
+      }
+      AccountCacheCleaner.clearTransientMediaCaches(appContext)
+      runCatching { resolvedPreferencesSource.rotateInstallationId() }
+      authService.signOut()
+    }
+  }
+
   LaunchedEffect(currentUserId, pushSyncSource) {
-    pushSyncSource?.syncSession(currentUserId)
+    val sessionValid = pushSyncSource?.syncSessionAndCheckValid(currentUserId) ?: true
+    if (!sessionValid) {
+      performCleanSignOut()
+    }
+  }
+
+  val currentProfileForSession by
+    userSource.observePublicProfile(currentUserId).collectAsStateWithLifecycle(initialValue = null)
+
+  LaunchedEffect(currentUserId, currentProfileForSession, authService.currentUserEmail) {
+    val email = authService.currentUserEmail?.trim()?.takeIf { it.isNotEmpty() } ?: return@LaunchedEffect
+    val profile = currentProfileForSession
+    resolvedPreferencesSource.upsertSavedAccount(
+      SavedAccountSummary(
+        uid = currentUserId,
+        email = email,
+        displayName = profile?.displayName?.ifBlank { "Creator" } ?: "Creator",
+        username = profile?.username?.ifBlank { "vynoza" } ?: "vynoza",
+        avatarUrl = profile?.avatarUrl,
+      )
+    )
   }
 
   val notifPermissionLauncher =
@@ -356,16 +457,16 @@ internal fun VynozaMainShell(
     }
   }
 
-  fun performCleanSignOut() {
-    if (pushSyncSource == null) {
-      authService.signOut()
-      return
-    }
-    shellScope.launch {
-      withTimeoutOrNull(1500L) {
-        pushSyncSource.removeCurrentDeviceToken(currentUserId)
+  val activeInstallationId = currentInstallationId
+  if (!activeInstallationId.isNullOrBlank()) {
+    val currentSessionRevoked by
+      userSource
+        .observeCurrentSessionRevoked(currentUserId, activeInstallationId)
+        .collectAsStateWithLifecycle(initialValue = false)
+    LaunchedEffect(currentSessionRevoked) {
+      if (currentSessionRevoked) {
+        performCleanSignOut()
       }
-      authService.signOut()
     }
   }
 
@@ -385,11 +486,48 @@ internal fun VynozaMainShell(
           followsEnabled = followsEnabled,
         )
       } else {
-        resolvedPreferencesSource.setNotificationPreferences(
+        resolvedPreferencesSource.setNotificationPreferencesForUser(
+          userId = currentUserId,
           pushEnabled = pushEnabled,
           likesEnabled = likesEnabled,
           commentsEnabled = commentsEnabled,
           followsEnabled = followsEnabled,
+        )
+      }
+    }
+  }
+
+  fun updateExpandedPushPreferences(
+    pushEnabled: Boolean,
+    likesEnabled: Boolean,
+    commentsEnabled: Boolean,
+    repliesEnabled: Boolean,
+    followsEnabled: Boolean,
+    mentionsEnabled: Boolean,
+    announcementsEnabled: Boolean,
+  ) {
+    shellScope.launch {
+      if (pushSyncSource != null) {
+        pushSyncSource.saveExpandedNotificationPreferences(
+          userId = currentUserId,
+          pushEnabled = pushEnabled,
+          likesEnabled = likesEnabled,
+          commentsEnabled = commentsEnabled,
+          repliesEnabled = repliesEnabled,
+          followsEnabled = followsEnabled,
+          mentionsEnabled = mentionsEnabled,
+          announcementsEnabled = announcementsEnabled,
+        )
+      } else {
+        resolvedPreferencesSource.setExpandedNotificationPreferencesForUser(
+          userId = currentUserId,
+          pushEnabled = pushEnabled,
+          likesEnabled = likesEnabled,
+          commentsEnabled = commentsEnabled,
+          repliesEnabled = repliesEnabled,
+          followsEnabled = followsEnabled,
+          mentionsEnabled = mentionsEnabled,
+          announcementsEnabled = announcementsEnabled,
         )
       }
     }
@@ -602,6 +740,7 @@ internal fun VynozaMainShell(
                   onClose = onCloseCamera,
                   onCaptureCompleted = onCaptureDone,
                   onOpenDraft = onDraftSelected,
+                  userId = currentUserId,
                 )
               }
             }
@@ -630,6 +769,7 @@ internal fun VynozaMainShell(
                     pendingEditorDraft = null
                     navigateTo(VynozaDestination.HOME.route)
                   },
+                  userId = currentUserId,
                 )
               }
             }
@@ -639,7 +779,13 @@ internal fun VynozaMainShell(
                 viewModel(
                   key = "notifications_$currentUserId",
                   factory = viewModelFactory {
-                    initializer { NotificationsViewModel(notificationSource, currentUserId) }
+                    initializer {
+                      NotificationsViewModel(
+                        notificationRepository = notificationSource,
+                        currentUserId = currentUserId,
+                        preferencesFlow = userPreferencesFlow,
+                      )
+                    }
                   },
                 )
               NotificationsScreen(
@@ -648,6 +794,13 @@ internal fun VynozaMainShell(
                 onOpenVideo = ::openVideoFromNotification,
                 appPreferences = appPreferences,
                 onUpdatePushPreferences = ::updatePushPreferences,
+                onUpdateExpandedPushPreferences = ::updateExpandedPushPreferences,
+                onOpenSecurityAlerts = {
+                  openSecurityAlertsInSettings = true
+                  navController.navigate(SETTINGS_ROUTE) {
+                    launchSingleTop = true
+                  }
+                },
                 onNotificationPermissionPrompted = {
                   shellScope.launch {
                     resolvedPreferencesSource.setNotificationPermissionPrompted(true)
@@ -701,6 +854,10 @@ internal fun VynozaMainShell(
                         authService = authService,
                         pushSyncSource = pushSyncSource,
                         currentUserId = currentUserId,
+                        userRepository = userSource,
+                        videoRepository = videoSource,
+                        notificationRepository = notificationSource,
+                        mediaStorageService = resolvedMediaStorageService,
                       )
                     }
                   },
@@ -720,6 +877,8 @@ internal fun VynozaMainShell(
                 currentAppVersionCode = appUpdateVm.currentVersionCode,
                 onCheckForUpdates = { appUpdateVm.checkForUpdates(appContext, force = true) },
                 onOpenUpdateDialog = appUpdateVm::openUpdateDialog,
+                openSecurityAlertsOnLaunch = openSecurityAlertsInSettings,
+                onSecurityAlertsLaunchConsumed = { openSecurityAlertsInSettings = false },
               )
             }
 

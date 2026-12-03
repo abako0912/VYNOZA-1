@@ -17,9 +17,19 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.util.UUID
+
+data class SavedAccountSummary(
+  val uid: String,
+  val email: String,
+  val displayName: String,
+  val username: String,
+  val avatarUrl: String? = null,
+)
 
 data class VynozaAppPreferences(
   val startFeedMuted: Boolean = false,
@@ -27,12 +37,24 @@ data class VynozaAppPreferences(
   val pushEnabled: Boolean = true,
   val likesNotificationsEnabled: Boolean = true,
   val commentsNotificationsEnabled: Boolean = true,
+  val repliesNotificationsEnabled: Boolean = true,
   val followsNotificationsEnabled: Boolean = true,
+  val mentionsNotificationsEnabled: Boolean = true,
+  val announcementsNotificationsEnabled: Boolean = true,
+  val securityAlertsEnabled: Boolean = true,
   val notificationPermissionPrompted: Boolean = false,
+  val savedAccounts: List<SavedAccountSummary> = emptyList(),
+  val pendingPrefillEmail: String? = null,
+)
+
+data class PendingFcmTokenRemoval(
+  val userId: String,
+  val installationId: String,
 )
 
 interface VynozaPreferencesSource {
   val preferencesFlow: Flow<VynozaAppPreferences>
+  fun preferencesFlowForUser(userId: String): Flow<VynozaAppPreferences> = preferencesFlow
   suspend fun setStartFeedMuted(muted: Boolean)
   suspend fun setAutoCheckUpdatesOnLaunch(enabled: Boolean)
   suspend fun setNotificationPreferences(
@@ -41,8 +63,67 @@ interface VynozaPreferencesSource {
     commentsEnabled: Boolean,
     followsEnabled: Boolean,
   ) {}
+  suspend fun setNotificationPreferencesForUser(
+    userId: String,
+    pushEnabled: Boolean,
+    likesEnabled: Boolean,
+    commentsEnabled: Boolean,
+    followsEnabled: Boolean,
+  ) {
+    setNotificationPreferences(
+      pushEnabled = pushEnabled,
+      likesEnabled = likesEnabled,
+      commentsEnabled = commentsEnabled,
+      followsEnabled = followsEnabled,
+    )
+  }
+  suspend fun setExpandedNotificationPreferences(
+    pushEnabled: Boolean,
+    likesEnabled: Boolean,
+    commentsEnabled: Boolean,
+    repliesEnabled: Boolean,
+    followsEnabled: Boolean,
+    mentionsEnabled: Boolean,
+    announcementsEnabled: Boolean,
+  ) {
+    setNotificationPreferences(
+      pushEnabled = pushEnabled,
+      likesEnabled = likesEnabled,
+      commentsEnabled = commentsEnabled,
+      followsEnabled = followsEnabled,
+    )
+  }
+  suspend fun setExpandedNotificationPreferencesForUser(
+    userId: String,
+    pushEnabled: Boolean,
+    likesEnabled: Boolean,
+    commentsEnabled: Boolean,
+    repliesEnabled: Boolean,
+    followsEnabled: Boolean,
+    mentionsEnabled: Boolean,
+    announcementsEnabled: Boolean,
+  ) {
+    setExpandedNotificationPreferences(
+      pushEnabled = pushEnabled,
+      likesEnabled = likesEnabled,
+      commentsEnabled = commentsEnabled,
+      repliesEnabled = repliesEnabled,
+      followsEnabled = followsEnabled,
+      mentionsEnabled = mentionsEnabled,
+      announcementsEnabled = announcementsEnabled,
+    )
+  }
   suspend fun setNotificationPermissionPrompted(prompted: Boolean) {}
   suspend fun getOrCreateInstallationId(): String = DEFAULT_INSTALLATION_ID
+  suspend fun rotateInstallationId(): String = getOrCreateInstallationId()
+  suspend fun upsertSavedAccount(account: SavedAccountSummary) {}
+  suspend fun removeSavedAccount(uid: String) {}
+  suspend fun setPendingPrefillEmail(email: String?) {}
+  suspend fun getLastActiveUserId(): String? = null
+  suspend fun setLastActiveUserId(userId: String?) {}
+  suspend fun enqueuePendingTokenRemoval(userId: String, installationId: String) {}
+  suspend fun getPendingTokenRemovals(userId: String? = null): List<PendingFcmTokenRemoval> = emptyList()
+  suspend fun removePendingTokenRemoval(userId: String, installationId: String) {}
 
   companion object {
     const val DEFAULT_INSTALLATION_ID = "inst_default"
@@ -84,16 +165,52 @@ class DataStoreVynozaPreferences(
         }
       }
       .map { prefs ->
-        VynozaAppPreferences(
-          startFeedMuted = prefs[KEY_START_FEED_MUTED] ?: false,
-          autoCheckUpdatesOnLaunch = prefs[KEY_AUTO_CHECK_UPDATES_ON_LAUNCH] ?: true,
-          pushEnabled = prefs[KEY_PUSH_ENABLED] ?: true,
-          likesNotificationsEnabled = prefs[KEY_LIKES_NOTIF_ENABLED] ?: true,
-          commentsNotificationsEnabled = prefs[KEY_COMMENTS_NOTIF_ENABLED] ?: true,
-          followsNotificationsEnabled = prefs[KEY_FOLLOWS_NOTIF_ENABLED] ?: true,
-          notificationPermissionPrompted = prefs[KEY_NOTIF_PERMISSION_PROMPTED] ?: false,
-        )
+        decodeAppPreferences(prefs, userId = null)
       }
+
+  override fun preferencesFlowForUser(userId: String): Flow<VynozaAppPreferences> {
+    val cleanUid = sanitizeUid(userId)
+    if (cleanUid.isEmpty()) return preferencesFlow
+    return dataStore.data
+      .catch { error ->
+        if (error is IOException) {
+          emit(emptyPreferences())
+        } else {
+          throw error
+        }
+      }
+      .map { prefs ->
+        decodeAppPreferences(prefs, userId = cleanUid)
+      }
+  }
+
+  private fun decodeAppPreferences(prefs: Preferences, userId: String?): VynozaAppPreferences {
+    val pushKey = userId?.let { userPrefKey(it, "push_notifications_enabled") } ?: KEY_PUSH_ENABLED
+    val likesKey = userId?.let { userPrefKey(it, "push_likes_enabled") } ?: KEY_LIKES_NOTIF_ENABLED
+    val commentsKey = userId?.let { userPrefKey(it, "push_comments_enabled") } ?: KEY_COMMENTS_NOTIF_ENABLED
+    val repliesKey = userId?.let { userPrefKey(it, "push_replies_enabled") } ?: KEY_REPLIES_NOTIF_ENABLED
+    val followsKey = userId?.let { userPrefKey(it, "push_follows_enabled") } ?: KEY_FOLLOWS_NOTIF_ENABLED
+    val mentionsKey = userId?.let { userPrefKey(it, "push_mentions_enabled") } ?: KEY_MENTIONS_NOTIF_ENABLED
+    val announcementsKey =
+      userId?.let { userPrefKey(it, "push_announcements_enabled") } ?: KEY_ANNOUNCEMENTS_NOTIF_ENABLED
+
+    return VynozaAppPreferences(
+      startFeedMuted = prefs[KEY_START_FEED_MUTED] ?: false,
+      autoCheckUpdatesOnLaunch = prefs[KEY_AUTO_CHECK_UPDATES_ON_LAUNCH] ?: true,
+      pushEnabled = prefs[pushKey] ?: true,
+      likesNotificationsEnabled = prefs[likesKey] ?: true,
+      commentsNotificationsEnabled = prefs[commentsKey] ?: true,
+      repliesNotificationsEnabled = prefs[repliesKey] ?: true,
+      followsNotificationsEnabled = prefs[followsKey] ?: true,
+      mentionsNotificationsEnabled = prefs[mentionsKey] ?: true,
+      announcementsNotificationsEnabled = prefs[announcementsKey] ?: true,
+      // Security alerts are mandatory and protected against disabling.
+      securityAlertsEnabled = true,
+      notificationPermissionPrompted = prefs[KEY_NOTIF_PERMISSION_PROMPTED] ?: false,
+      savedAccounts = decodeSavedAccounts(prefs[KEY_SAVED_ACCOUNTS_JSON]),
+      pendingPrefillEmail = prefs[KEY_PENDING_PREFILL_EMAIL]?.takeIf { it.isNotBlank() },
+    )
+  }
 
   override suspend fun setStartFeedMuted(muted: Boolean) {
     dataStore.edit { prefs ->
@@ -118,6 +235,80 @@ class DataStoreVynozaPreferences(
       prefs[KEY_LIKES_NOTIF_ENABLED] = likesEnabled
       prefs[KEY_COMMENTS_NOTIF_ENABLED] = commentsEnabled
       prefs[KEY_FOLLOWS_NOTIF_ENABLED] = followsEnabled
+    }
+  }
+
+  override suspend fun setNotificationPreferencesForUser(
+    userId: String,
+    pushEnabled: Boolean,
+    likesEnabled: Boolean,
+    commentsEnabled: Boolean,
+    followsEnabled: Boolean,
+  ) {
+    val cleanUid = sanitizeUid(userId)
+    if (cleanUid.isEmpty()) {
+      setNotificationPreferences(pushEnabled, likesEnabled, commentsEnabled, followsEnabled)
+      return
+    }
+    dataStore.edit { prefs ->
+      prefs[userPrefKey(cleanUid, "push_notifications_enabled")] = pushEnabled
+      prefs[userPrefKey(cleanUid, "push_likes_enabled")] = likesEnabled
+      prefs[userPrefKey(cleanUid, "push_comments_enabled")] = commentsEnabled
+      prefs[userPrefKey(cleanUid, "push_follows_enabled")] = followsEnabled
+    }
+  }
+
+  override suspend fun setExpandedNotificationPreferences(
+    pushEnabled: Boolean,
+    likesEnabled: Boolean,
+    commentsEnabled: Boolean,
+    repliesEnabled: Boolean,
+    followsEnabled: Boolean,
+    mentionsEnabled: Boolean,
+    announcementsEnabled: Boolean,
+  ) {
+    dataStore.edit { prefs ->
+      prefs[KEY_PUSH_ENABLED] = pushEnabled
+      prefs[KEY_LIKES_NOTIF_ENABLED] = likesEnabled
+      prefs[KEY_COMMENTS_NOTIF_ENABLED] = commentsEnabled
+      prefs[KEY_REPLIES_NOTIF_ENABLED] = repliesEnabled
+      prefs[KEY_FOLLOWS_NOTIF_ENABLED] = followsEnabled
+      prefs[KEY_MENTIONS_NOTIF_ENABLED] = mentionsEnabled
+      prefs[KEY_ANNOUNCEMENTS_NOTIF_ENABLED] = announcementsEnabled
+    }
+  }
+
+  override suspend fun setExpandedNotificationPreferencesForUser(
+    userId: String,
+    pushEnabled: Boolean,
+    likesEnabled: Boolean,
+    commentsEnabled: Boolean,
+    repliesEnabled: Boolean,
+    followsEnabled: Boolean,
+    mentionsEnabled: Boolean,
+    announcementsEnabled: Boolean,
+  ) {
+    val cleanUid = sanitizeUid(userId)
+    if (cleanUid.isEmpty()) {
+      setExpandedNotificationPreferences(
+        pushEnabled,
+        likesEnabled,
+        commentsEnabled,
+        repliesEnabled,
+        followsEnabled,
+        mentionsEnabled,
+        announcementsEnabled,
+      )
+      return
+    }
+    dataStore.edit { prefs ->
+      prefs[userPrefKey(cleanUid, "push_notifications_enabled")] = pushEnabled
+      prefs[userPrefKey(cleanUid, "push_likes_enabled")] = likesEnabled
+      prefs[userPrefKey(cleanUid, "push_comments_enabled")] = commentsEnabled
+      prefs[userPrefKey(cleanUid, "push_replies_enabled")] = repliesEnabled
+      prefs[userPrefKey(cleanUid, "push_follows_enabled")] = followsEnabled
+      prefs[userPrefKey(cleanUid, "push_mentions_enabled")] = mentionsEnabled
+      prefs[userPrefKey(cleanUid, "push_announcements_enabled")] = announcementsEnabled
     }
   }
 
@@ -146,15 +337,205 @@ class DataStoreVynozaPreferences(
     return dataStore.data.first()[KEY_INSTALLATION_ID] ?: generated
   }
 
+  override suspend fun rotateInstallationId(): String {
+    val generated = "inst_${UUID.randomUUID().toString().replace("-", "").take(24)}"
+    dataStore.edit { prefs ->
+      prefs[KEY_INSTALLATION_ID] = generated
+    }
+    return generated
+  }
+
+  override suspend fun upsertSavedAccount(account: SavedAccountSummary) {
+    val cleanUid = account.uid.trim()
+    val cleanEmail = account.email.trim()
+    if (cleanUid.isBlank() || cleanEmail.isBlank()) return
+    dataStore.edit { prefs ->
+      val existing = decodeSavedAccounts(prefs[KEY_SAVED_ACCOUNTS_JSON])
+      val updated =
+        listOf(
+          SavedAccountSummary(
+            uid = cleanUid,
+            email = cleanEmail,
+            displayName = account.displayName.trim().ifBlank { account.username.ifBlank { cleanEmail } },
+            username = account.username.trim(),
+            avatarUrl = account.avatarUrl?.takeIf { it.isNotBlank() },
+          )
+        ) + existing.filterNot { it.uid == cleanUid || it.email.equals(cleanEmail, ignoreCase = true) }
+      prefs[KEY_SAVED_ACCOUNTS_JSON] = encodeSavedAccounts(updated.take(6))
+    }
+  }
+
+  override suspend fun removeSavedAccount(uid: String) {
+    dataStore.edit { prefs ->
+      val updated = decodeSavedAccounts(prefs[KEY_SAVED_ACCOUNTS_JSON]).filterNot { it.uid == uid }
+      prefs[KEY_SAVED_ACCOUNTS_JSON] = encodeSavedAccounts(updated)
+    }
+  }
+
+  override suspend fun setPendingPrefillEmail(email: String?) {
+    dataStore.edit { prefs ->
+      if (email.isNullOrBlank()) {
+        prefs.remove(KEY_PENDING_PREFILL_EMAIL)
+      } else {
+        prefs[KEY_PENDING_PREFILL_EMAIL] = email.trim()
+      }
+    }
+  }
+
+  override suspend fun getLastActiveUserId(): String? =
+    dataStore.data
+      .catch { error ->
+        if (error is IOException) emit(emptyPreferences()) else throw error
+      }
+      .first()[KEY_LAST_ACTIVE_USER_ID]
+      ?.takeIf { it.isNotBlank() }
+
+  override suspend fun setLastActiveUserId(userId: String?) {
+    dataStore.edit { prefs ->
+      val clean = userId?.trim()?.takeIf { it.isNotEmpty() }
+      if (clean == null) {
+        prefs.remove(KEY_LAST_ACTIVE_USER_ID)
+      } else {
+        prefs[KEY_LAST_ACTIVE_USER_ID] = clean
+      }
+    }
+  }
+
+  override suspend fun enqueuePendingTokenRemoval(userId: String, installationId: String) {
+    val cleanUid = userId.trim()
+    val cleanInst = installationId.trim()
+    if (cleanUid.isBlank() || cleanInst.isBlank()) return
+    dataStore.edit { prefs ->
+      val existing = decodePendingTokenRemovals(prefs[KEY_PENDING_TOKEN_REMOVALS_JSON])
+      val entry = PendingFcmTokenRemoval(cleanUid, cleanInst)
+      val next =
+        (listOf(entry) + existing.filterNot { it.userId == cleanUid && it.installationId == cleanInst })
+          .take(20)
+      prefs[KEY_PENDING_TOKEN_REMOVALS_JSON] = encodePendingTokenRemovals(next)
+    }
+  }
+
+  override suspend fun getPendingTokenRemovals(userId: String?): List<PendingFcmTokenRemoval> {
+    val raw =
+      dataStore.data
+        .catch { error ->
+          if (error is IOException) emit(emptyPreferences()) else throw error
+        }
+        .first()[KEY_PENDING_TOKEN_REMOVALS_JSON]
+    val all = decodePendingTokenRemovals(raw)
+    val filterUid = userId?.trim()?.takeIf { it.isNotEmpty() }
+    return if (filterUid == null) all else all.filter { it.userId == filterUid }
+  }
+
+  override suspend fun removePendingTokenRemoval(userId: String, installationId: String) {
+    val cleanUid = userId.trim()
+    val cleanInst = installationId.trim()
+    dataStore.edit { prefs ->
+      val next =
+        decodePendingTokenRemovals(prefs[KEY_PENDING_TOKEN_REMOVALS_JSON])
+          .filterNot { it.userId == cleanUid && it.installationId == cleanInst }
+      if (next.isEmpty()) {
+        prefs.remove(KEY_PENDING_TOKEN_REMOVALS_JSON)
+      } else {
+        prefs[KEY_PENDING_TOKEN_REMOVALS_JSON] = encodePendingTokenRemovals(next)
+      }
+    }
+  }
+
+  private fun encodeSavedAccounts(accounts: List<SavedAccountSummary>): String {
+    val array = JSONArray()
+    accounts.forEach { account ->
+      array.put(
+        JSONObject().apply {
+          put("uid", account.uid)
+          put("email", account.email)
+          put("displayName", account.displayName)
+          put("username", account.username)
+          if (!account.avatarUrl.isNullOrBlank()) {
+            put("avatarUrl", account.avatarUrl)
+          }
+        }
+      )
+    }
+    return array.toString()
+  }
+
+  private fun decodeSavedAccounts(rawJson: String?): List<SavedAccountSummary> {
+    if (rawJson.isNullOrBlank()) return emptyList()
+    return runCatching {
+      val array = JSONArray(rawJson)
+      buildList {
+        for (i in 0 until array.length()) {
+          val obj = array.optJSONObject(i) ?: continue
+          val uid = obj.optString("uid").trim()
+          val email = obj.optString("email").trim()
+          if (uid.isBlank() || email.isBlank()) continue
+          add(
+            SavedAccountSummary(
+              uid = uid,
+              email = email,
+              displayName = obj.optString("displayName").ifBlank { email },
+              username = obj.optString("username"),
+              avatarUrl = obj.optString("avatarUrl").takeIf { it.isNotBlank() },
+            )
+          )
+        }
+      }
+    }.getOrDefault(emptyList())
+  }
+
+  private fun encodePendingTokenRemovals(items: List<PendingFcmTokenRemoval>): String {
+    val array = JSONArray()
+    items.forEach { item ->
+      array.put(
+        JSONObject().apply {
+          put("userId", item.userId)
+          put("installationId", item.installationId)
+        }
+      )
+    }
+    return array.toString()
+  }
+
+  private fun decodePendingTokenRemovals(rawJson: String?): List<PendingFcmTokenRemoval> {
+    if (rawJson.isNullOrBlank()) return emptyList()
+    return runCatching {
+      val array = JSONArray(rawJson)
+      buildList {
+        for (i in 0 until array.length()) {
+          val obj = array.optJSONObject(i) ?: continue
+          val uid = obj.optString("userId").trim()
+          val inst = obj.optString("installationId").trim()
+          if (uid.isNotBlank() && inst.isNotBlank()) {
+            add(PendingFcmTokenRemoval(uid, inst))
+          }
+        }
+      }
+    }.getOrDefault(emptyList())
+  }
+
+  private fun sanitizeUid(userId: String): String =
+    userId.trim().filter { it.isLetterOrDigit() || it == '_' || it == '-' }
+
+  private fun userPrefKey(safeUid: String, suffix: String): Preferences.Key<Boolean> =
+    booleanPreferencesKey("u_${safeUid}_$suffix")
+
   private companion object {
     val KEY_START_FEED_MUTED = booleanPreferencesKey("start_feed_muted")
     val KEY_AUTO_CHECK_UPDATES_ON_LAUNCH = booleanPreferencesKey("auto_check_updates_on_launch")
     val KEY_PUSH_ENABLED = booleanPreferencesKey("push_notifications_enabled")
     val KEY_LIKES_NOTIF_ENABLED = booleanPreferencesKey("push_likes_enabled")
     val KEY_COMMENTS_NOTIF_ENABLED = booleanPreferencesKey("push_comments_enabled")
+    val KEY_REPLIES_NOTIF_ENABLED = booleanPreferencesKey("push_replies_enabled")
     val KEY_FOLLOWS_NOTIF_ENABLED = booleanPreferencesKey("push_follows_enabled")
+    val KEY_MENTIONS_NOTIF_ENABLED = booleanPreferencesKey("push_mentions_enabled")
+    val KEY_ANNOUNCEMENTS_NOTIF_ENABLED = booleanPreferencesKey("push_announcements_enabled")
     val KEY_NOTIF_PERMISSION_PROMPTED = booleanPreferencesKey("notification_permission_prompted")
     val KEY_INSTALLATION_ID = stringPreferencesKey("push_installation_id")
+    val KEY_SAVED_ACCOUNTS_JSON = stringPreferencesKey("saved_accounts_json")
+    val KEY_PENDING_PREFILL_EMAIL = stringPreferencesKey("pending_prefill_email")
+    val KEY_LAST_ACTIVE_USER_ID = stringPreferencesKey("last_active_user_id")
+    val KEY_PENDING_TOKEN_REMOVALS_JSON = stringPreferencesKey("pending_fcm_token_removals_json")
   }
 }
 
@@ -162,8 +543,44 @@ class InMemoryVynozaPreferences(
   initial: VynozaAppPreferences = VynozaAppPreferences(),
   private var installationId: String = "inst_test_${UUID.randomUUID().toString().replace("-", "").take(12)}",
 ) : VynozaPreferencesSource {
-  private val state = MutableStateFlow(initial)
+  private val state = MutableStateFlow(initial.copy(securityAlertsEnabled = true))
+  private val perUserNotificationOverrides = MutableStateFlow<Map<String, VynozaAppPreferences>>(emptyMap())
+  private var lastActiveUserId: String? = null
+  private val pendingTokenRemovals = mutableListOf<PendingFcmTokenRemoval>()
+
   override val preferencesFlow: Flow<VynozaAppPreferences> = state.asStateFlow()
+
+  override fun preferencesFlowForUser(userId: String): Flow<VynozaAppPreferences> {
+    val cleanUid = userId.trim()
+    if (cleanUid.isBlank()) return preferencesFlow
+    return perUserNotificationOverrides.map { overrides ->
+      val global = state.value
+      val userPrefs = overrides[cleanUid]
+      if (userPrefs == null) {
+        global.copy(
+          pushEnabled = true,
+          likesNotificationsEnabled = true,
+          commentsNotificationsEnabled = true,
+          repliesNotificationsEnabled = true,
+          followsNotificationsEnabled = true,
+          mentionsNotificationsEnabled = true,
+          announcementsNotificationsEnabled = true,
+          securityAlertsEnabled = true,
+        )
+      } else {
+        global.copy(
+          pushEnabled = userPrefs.pushEnabled,
+          likesNotificationsEnabled = userPrefs.likesNotificationsEnabled,
+          commentsNotificationsEnabled = userPrefs.commentsNotificationsEnabled,
+          repliesNotificationsEnabled = userPrefs.repliesNotificationsEnabled,
+          followsNotificationsEnabled = userPrefs.followsNotificationsEnabled,
+          mentionsNotificationsEnabled = userPrefs.mentionsNotificationsEnabled,
+          announcementsNotificationsEnabled = userPrefs.announcementsNotificationsEnabled,
+          securityAlertsEnabled = true,
+        )
+      }
+    }
+  }
 
   override suspend fun setStartFeedMuted(muted: Boolean) {
     state.value = state.value.copy(startFeedMuted = muted)
@@ -185,6 +602,95 @@ class InMemoryVynozaPreferences(
         likesNotificationsEnabled = likesEnabled,
         commentsNotificationsEnabled = commentsEnabled,
         followsNotificationsEnabled = followsEnabled,
+        securityAlertsEnabled = true,
+      )
+  }
+
+  override suspend fun setNotificationPreferencesForUser(
+    userId: String,
+    pushEnabled: Boolean,
+    likesEnabled: Boolean,
+    commentsEnabled: Boolean,
+    followsEnabled: Boolean,
+  ) {
+    val cleanUid = userId.trim()
+    if (cleanUid.isBlank()) {
+      setNotificationPreferences(pushEnabled, likesEnabled, commentsEnabled, followsEnabled)
+      return
+    }
+    val cur = perUserNotificationOverrides.value[cleanUid] ?: VynozaAppPreferences()
+    perUserNotificationOverrides.value =
+      perUserNotificationOverrides.value + (
+        cleanUid to
+          cur.copy(
+            pushEnabled = pushEnabled,
+            likesNotificationsEnabled = likesEnabled,
+            commentsNotificationsEnabled = commentsEnabled,
+            followsNotificationsEnabled = followsEnabled,
+            securityAlertsEnabled = true,
+          )
+      )
+  }
+
+  override suspend fun setExpandedNotificationPreferences(
+    pushEnabled: Boolean,
+    likesEnabled: Boolean,
+    commentsEnabled: Boolean,
+    repliesEnabled: Boolean,
+    followsEnabled: Boolean,
+    mentionsEnabled: Boolean,
+    announcementsEnabled: Boolean,
+  ) {
+    state.value =
+      state.value.copy(
+        pushEnabled = pushEnabled,
+        likesNotificationsEnabled = likesEnabled,
+        commentsNotificationsEnabled = commentsEnabled,
+        repliesNotificationsEnabled = repliesEnabled,
+        followsNotificationsEnabled = followsEnabled,
+        mentionsNotificationsEnabled = mentionsEnabled,
+        announcementsNotificationsEnabled = announcementsEnabled,
+        securityAlertsEnabled = true,
+      )
+  }
+
+  override suspend fun setExpandedNotificationPreferencesForUser(
+    userId: String,
+    pushEnabled: Boolean,
+    likesEnabled: Boolean,
+    commentsEnabled: Boolean,
+    repliesEnabled: Boolean,
+    followsEnabled: Boolean,
+    mentionsEnabled: Boolean,
+    announcementsEnabled: Boolean,
+  ) {
+    val cleanUid = userId.trim()
+    if (cleanUid.isBlank()) {
+      setExpandedNotificationPreferences(
+        pushEnabled,
+        likesEnabled,
+        commentsEnabled,
+        repliesEnabled,
+        followsEnabled,
+        mentionsEnabled,
+        announcementsEnabled,
+      )
+      return
+    }
+    val cur = perUserNotificationOverrides.value[cleanUid] ?: VynozaAppPreferences()
+    perUserNotificationOverrides.value =
+      perUserNotificationOverrides.value + (
+        cleanUid to
+          cur.copy(
+            pushEnabled = pushEnabled,
+            likesNotificationsEnabled = likesEnabled,
+            commentsNotificationsEnabled = commentsEnabled,
+            repliesNotificationsEnabled = repliesEnabled,
+            followsNotificationsEnabled = followsEnabled,
+            mentionsNotificationsEnabled = mentionsEnabled,
+            announcementsNotificationsEnabled = announcementsEnabled,
+            securityAlertsEnabled = true,
+          )
       )
   }
 
@@ -193,4 +699,57 @@ class InMemoryVynozaPreferences(
   }
 
   override suspend fun getOrCreateInstallationId(): String = installationId
+
+  override suspend fun rotateInstallationId(): String {
+    val generated = "inst_test_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+    installationId = generated
+    return generated
+  }
+
+  override suspend fun upsertSavedAccount(account: SavedAccountSummary) {
+    val cleanUid = account.uid.trim()
+    val cleanEmail = account.email.trim()
+    if (cleanUid.isBlank() || cleanEmail.isBlank()) return
+    val updated =
+      listOf(account) +
+        state.value.savedAccounts.filterNot {
+          it.uid == cleanUid || it.email.equals(cleanEmail, ignoreCase = true)
+        }
+    state.value = state.value.copy(savedAccounts = updated.take(6))
+  }
+
+  override suspend fun removeSavedAccount(uid: String) {
+    state.value = state.value.copy(savedAccounts = state.value.savedAccounts.filterNot { it.uid == uid })
+  }
+
+  override suspend fun setPendingPrefillEmail(email: String?) {
+    state.value = state.value.copy(pendingPrefillEmail = email?.trim()?.takeIf { it.isNotBlank() })
+  }
+
+  override suspend fun getLastActiveUserId(): String? = lastActiveUserId
+
+  override suspend fun setLastActiveUserId(userId: String?) {
+    lastActiveUserId = userId?.trim()?.takeIf { it.isNotEmpty() }
+  }
+
+  override suspend fun enqueuePendingTokenRemoval(userId: String, installationId: String) {
+    val cleanUid = userId.trim()
+    val cleanInst = installationId.trim()
+    if (cleanUid.isBlank() || cleanInst.isBlank()) return
+    pendingTokenRemovals.removeAll { it.userId == cleanUid && it.installationId == cleanInst }
+    pendingTokenRemovals.add(0, PendingFcmTokenRemoval(cleanUid, cleanInst))
+  }
+
+  override suspend fun getPendingTokenRemovals(userId: String?): List<PendingFcmTokenRemoval> {
+    val filterUid = userId?.trim()?.takeIf { it.isNotEmpty() }
+    return if (filterUid == null) {
+      pendingTokenRemovals.toList()
+    } else {
+      pendingTokenRemovals.filter { it.userId == filterUid }
+    }
+  }
+
+  override suspend fun removePendingTokenRemoval(userId: String, installationId: String) {
+    pendingTokenRemovals.removeAll { it.userId == userId.trim() && it.installationId == installationId.trim() }
+  }
 }

@@ -1,14 +1,22 @@
 package com.vynoza.app.ui.settings
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -20,24 +28,40 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ContactSupport
+import androidx.compose.material.icons.automirrored.outlined.HelpOutline
+import androidx.compose.material.icons.automirrored.outlined.Logout
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
-import androidx.compose.material.icons.automirrored.rounded.Logout
-import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.Info
-import androidx.compose.material.icons.rounded.Notifications
-import androidx.compose.material.icons.rounded.Person
-import androidx.compose.material.icons.rounded.Security
-import androidx.compose.material.icons.rounded.Storage
-import androidx.compose.material.icons.rounded.SystemUpdate
-import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.outlined.Block
+import androidx.compose.material.icons.outlined.BugReport
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Devices
+import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.Gavel
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.Notifications
+import androidx.compose.material.icons.outlined.NotificationsActive
+import androidx.compose.material.icons.outlined.NotificationsNone
+import androidx.compose.material.icons.outlined.Person
+import androidx.compose.material.icons.outlined.Security
+import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.outlined.SwitchAccount
+import androidx.compose.material.icons.outlined.SystemUpdate
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.outlined.VerifiedUser
+import androidx.compose.material.icons.outlined.VideoLibrary
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -48,41 +72,58 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vynoza.app.BuildConfig
 import com.vynoza.app.R
 import com.vynoza.app.core.model.UiState
 import com.vynoza.app.core.update.AppUpdateUiState
+import com.vynoza.app.push.VynozaNotificationDisplayHelper
+import com.vynoza.app.ui.components.launchProfileShareSheet
 import com.vynoza.app.ui.notifications.PushNotificationPreferencesDialog
 import com.vynoza.app.ui.profile.EditProfileDialog
 import com.vynoza.app.ui.profile.ProfileViewModel
-import com.vynoza.app.ui.theme.VynozaBorderSubtle
-import com.vynoza.app.ui.theme.VynozaError
-import com.vynoza.app.ui.theme.VynozaErrorContainer
-import com.vynoza.app.ui.theme.VynozaLavenderSoft
-import com.vynoza.app.ui.theme.VynozaObsidian
-import com.vynoza.app.ui.theme.VynozaPurplePrimary
-import com.vynoza.app.ui.theme.VynozaSuccess
-import com.vynoza.app.ui.theme.VynozaSurfaceDeep
-import com.vynoza.app.ui.theme.VynozaSurfaceElevated
-import com.vynoza.app.ui.theme.VynozaVioletContainer
+import com.vynoza.app.ui.theme.VynozaSettingsCanvas
+import com.vynoza.app.ui.theme.VynozaSettingsChevron
+import com.vynoza.app.ui.theme.VynozaSettingsDivider
+import com.vynoza.app.ui.theme.VynozaSettingsIconTint
+import com.vynoza.app.ui.theme.VynozaSettingsLabel
+import com.vynoza.app.ui.theme.VynozaSettingsPanel
+import com.vynoza.app.ui.theme.VynozaSettingsSecondaryText
+import com.vynoza.app.ui.theme.VynozaSettingsSectionHeader
+import com.vynoza.app.ui.theme.VynozaSettingsUpdateHighlight
 
 private enum class SettingsDialogType {
   NONE,
   ACCOUNT,
   EDIT_PROFILE,
   PRIVACY_SECURITY,
+  PRIVACY_VISIBILITY,
   APP_PREFERENCES,
   PUSH_PREFERENCES,
   DATA_STORAGE,
   HELP_SUPPORT,
+  REPORT_PROBLEM,
+  CONTACT_US,
+  LEGAL,
   ABOUT,
+  SWITCH_ACCOUNT,
   LOGOUT,
+}
+
+private enum class SettingsSubScreen {
+  NONE,
+  MANAGE_POSTS,
+  BLOCKED_ACCOUNTS,
+  MANAGE_DEVICES,
+  SECURITY_ALERTS,
 }
 
 @Composable
@@ -98,21 +139,53 @@ fun SettingsScreen(
   currentAppVersionCode: Int = BuildConfig.VERSION_CODE,
   onCheckForUpdates: () -> Unit = {},
   onOpenUpdateDialog: () -> Unit = {},
+  openSecurityAlertsOnLaunch: Boolean = false,
+  onSecurityAlertsLaunchConsumed: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
+  val view = LocalView.current
   val profileState by profileViewModel.profileState.collectAsStateWithLifecycle()
   val editStatus by profileViewModel.editStatus.collectAsStateWithLifecycle()
   val preferences by settingsViewModel.preferences.collectAsStateWithLifecycle()
   val storageSummary by settingsViewModel.storageSummary.collectAsStateWithLifecycle()
   val isSendingPasswordReset by settingsViewModel.isSendingPasswordReset.collectAsStateWithLifecycle()
+  val isBusyAccountAction by settingsViewModel.isAccountActionBusy.collectAsStateWithLifecycle()
   val accountActionMessage by settingsViewModel.accountActionMessage.collectAsStateWithLifecycle()
   val accountActionIsError by settingsViewModel.accountActionIsError.collectAsStateWithLifecycle()
+  val privateAccount by settingsViewModel.privateAccount.collectAsStateWithLifecycle()
+  val settingsProfile by settingsViewModel.publicProfile.collectAsStateWithLifecycle()
+  val liveAccountEmail by settingsViewModel.liveAccountEmail.collectAsStateWithLifecycle()
+  val liveAccountPhone by settingsViewModel.liveAccountPhone.collectAsStateWithLifecycle()
+  val phoneVerificationState by settingsViewModel.phoneVerificationState.collectAsStateWithLifecycle()
+  val ownVideos by settingsViewModel.ownVideos.collectAsStateWithLifecycle()
+  val isPostActionBusy by settingsViewModel.isPostActionBusy.collectAsStateWithLifecycle()
+  val postActionMessage by settingsViewModel.postActionMessage.collectAsStateWithLifecycle()
+  val postActionIsError by settingsViewModel.postActionIsError.collectAsStateWithLifecycle()
+  val blockedUsers by settingsViewModel.blockedUsers.collectAsStateWithLifecycle()
+  val isPrivacyBusy by settingsViewModel.isPrivacyBusy.collectAsStateWithLifecycle()
+  val privacyActionMessage by settingsViewModel.privacyActionMessage.collectAsStateWithLifecycle()
+  val deviceSessions by settingsViewModel.deviceSessions.collectAsStateWithLifecycle()
+  val currentInstallationId by settingsViewModel.currentInstallationId.collectAsStateWithLifecycle()
+  val isDeviceBusy by settingsViewModel.isDeviceBusy.collectAsStateWithLifecycle()
+  val deviceActionMessage by settingsViewModel.deviceActionMessage.collectAsStateWithLifecycle()
+  val securityAlerts by settingsViewModel.securityAlerts.collectAsStateWithLifecycle()
   val isClearingCache by settingsViewModel.isClearingCache.collectAsStateWithLifecycle()
   val storageActionMessage by settingsViewModel.storageActionMessage.collectAsStateWithLifecycle()
 
-  val currentProfile = (profileState as? UiState.Success)?.data?.profile
+  val currentProfile = (profileState as? UiState.Success)?.data?.profile ?: settingsProfile
+  val resolvedEmail = liveAccountEmail?.takeIf { it.isNotBlank() } ?: accountEmail
   var activeDialog by remember { mutableStateOf(SettingsDialogType.NONE) }
+  var activeSubScreen by remember { mutableStateOf(SettingsSubScreen.NONE) }
+  var systemActionFeedback by remember { mutableStateOf<String?>(null) }
+
+  LaunchedEffect(openSecurityAlertsOnLaunch) {
+    if (openSecurityAlertsOnLaunch) {
+      activeSubScreen = SettingsSubScreen.SECURITY_ALERTS
+      onSecurityAlertsLaunchConsumed()
+    }
+  }
+
   val preserveUpdatesCache =
     appUpdateState is AppUpdateUiState.Downloading ||
       appUpdateState is AppUpdateUiState.Verifying ||
@@ -123,17 +196,104 @@ fun SettingsScreen(
     settingsViewModel.refreshStorageSummary(context, preserveUpdatesCache = preserveUpdatesCache)
   }
 
+  DisposableEffect(view, context) {
+    val window = context.findHostActivity()?.window
+    val controller = window?.let { WindowCompat.getInsetsController(it, view) }
+    val prevLightStatus = controller?.isAppearanceLightStatusBars
+    val prevLightNav = controller?.isAppearanceLightNavigationBars
+    runCatching {
+      controller?.isAppearanceLightStatusBars = true
+      controller?.isAppearanceLightNavigationBars = true
+    }
+    onDispose {
+      runCatching {
+        if (prevLightStatus != null) controller.isAppearanceLightStatusBars = prevLightStatus
+        if (prevLightNav != null) controller.isAppearanceLightNavigationBars = prevLightNav
+      }
+    }
+  }
+
+  when (activeSubScreen) {
+    SettingsSubScreen.MANAGE_POSTS -> {
+      ManagePostsScreen(
+        videos = ownVideos,
+        isBusy = isPostActionBusy,
+        statusMessage = postActionMessage,
+        isError = postActionIsError,
+        onUpdatePost = { videoId, caption, visibility, onDone ->
+          settingsViewModel.updatePost(videoId, caption, visibility, onDone)
+        },
+        onDeletePost = { videoId, onDone ->
+          settingsViewModel.deletePost(videoId, onDone)
+        },
+        onClearMessage = settingsViewModel::clearPostMessage,
+        onBack = { activeSubScreen = SettingsSubScreen.NONE },
+      )
+      return
+    }
+
+    SettingsSubScreen.BLOCKED_ACCOUNTS -> {
+      BlockedAccountsScreen(
+        blockedUsers = blockedUsers,
+        isBusy = isPrivacyBusy,
+        statusMessage = privacyActionMessage,
+        onUnblock = settingsViewModel::unblockUser,
+        onClearMessage = settingsViewModel::clearPrivacyMessage,
+        onBack = { activeSubScreen = SettingsSubScreen.NONE },
+      )
+      return
+    }
+
+    SettingsSubScreen.MANAGE_DEVICES -> {
+      ManageDevicesScreen(
+        sessions = deviceSessions,
+        currentInstallationId = currentInstallationId,
+        isBusy = isDeviceBusy,
+        statusMessage = deviceActionMessage,
+        onRevokeSession = settingsViewModel::revokeDeviceSession,
+        onClearMessage = settingsViewModel::clearDeviceMessage,
+        onBack = { activeSubScreen = SettingsSubScreen.NONE },
+      )
+      return
+    }
+
+    SettingsSubScreen.SECURITY_ALERTS -> {
+      SecurityAlertsScreen(
+        alerts = securityAlerts,
+        onOpenManageDevices = { activeSubScreen = SettingsSubScreen.MANAGE_DEVICES },
+        onBack = { activeSubScreen = SettingsSubScreen.NONE },
+      )
+      return
+    }
+
+    SettingsSubScreen.NONE -> Unit
+  }
+
   BackHandler(enabled = activeDialog == SettingsDialogType.NONE, onBack = onBack)
 
   when (activeDialog) {
     SettingsDialogType.ACCOUNT ->
       AccountSettingsDialog(
         profile = currentProfile,
-        accountEmail = accountEmail,
+        privateAccount = privateAccount,
+        accountEmail = resolvedEmail,
+        accountPhone = liveAccountPhone,
         isSendingPasswordReset = isSendingPasswordReset,
+        isBusyAccountAction = isBusyAccountAction,
         accountActionMessage = accountActionMessage,
         accountActionIsError = accountActionIsError,
+        phoneVerificationState = phoneVerificationState,
         onSendPasswordReset = settingsViewModel::sendPasswordResetEmail,
+        onRequestEmailChange = settingsViewModel::requestEmailChangeVerification,
+        onRefreshEmailVerification = settingsViewModel::refreshAfterEmailVerification,
+        onChangePassword = settingsViewModel::changePassword,
+        onUploadAvatar = settingsViewModel::uploadAndSaveAvatar,
+        onRemoveAvatar = settingsViewModel::removeAvatar,
+        onUpdateDob = settingsViewModel::updateDateOfBirth,
+        onStartPhoneOtp = settingsViewModel::startPhoneVerification,
+        onSubmitPhoneOtp = settingsViewModel::submitPhoneOtpCode,
+        onResetPhoneOtp = settingsViewModel::resetPhoneVerificationState,
+        onClearMessage = settingsViewModel::clearAccountMessage,
         onDismiss = {
           settingsViewModel.clearAccountMessage()
           activeDialog = SettingsDialogType.NONE
@@ -161,6 +321,20 @@ fun SettingsScreen(
     SettingsDialogType.PRIVACY_SECURITY ->
       PrivacySecurityDialog(onDismiss = { activeDialog = SettingsDialogType.NONE })
 
+    SettingsDialogType.PRIVACY_VISIBILITY ->
+      PrivacyVisibilityDialog(
+        privateAccount = currentProfile?.privateAccount ?: false,
+        blockedCount = blockedUsers.size,
+        isBusy = isPrivacyBusy,
+        statusMessage = privacyActionMessage,
+        onTogglePrivateAccount = settingsViewModel::setPrivateAccount,
+        onOpenBlockedAccounts = { activeSubScreen = SettingsSubScreen.BLOCKED_ACCOUNTS },
+        onDismiss = {
+          settingsViewModel.clearPrivacyMessage()
+          activeDialog = SettingsDialogType.NONE
+        },
+      )
+
     SettingsDialogType.APP_PREFERENCES ->
       AppPreferencesDialog(
         preferences = preferences,
@@ -174,6 +348,7 @@ fun SettingsScreen(
       PushNotificationPreferencesDialog(
         preferences = preferences,
         onUpdatePreferences = settingsViewModel::updatePushNotificationPreferences,
+        onUpdateExpandedPreferences = settingsViewModel::updateExpandedPushNotificationPreferences,
         onDismiss = { activeDialog = SettingsDialogType.NONE },
       )
 
@@ -199,10 +374,39 @@ fun SettingsScreen(
         onDismiss = { activeDialog = SettingsDialogType.NONE },
       )
 
+    SettingsDialogType.REPORT_PROBLEM ->
+      ReportProblemDialog(
+        versionName = currentAppVersionName,
+        versionCode = currentAppVersionCode,
+        onDismiss = { activeDialog = SettingsDialogType.NONE },
+      )
+
+    SettingsDialogType.CONTACT_US ->
+      ContactUsDialog(onDismiss = { activeDialog = SettingsDialogType.NONE })
+
+    SettingsDialogType.LEGAL ->
+      LegalDocumentsDialog(onDismiss = { activeDialog = SettingsDialogType.NONE })
+
     SettingsDialogType.ABOUT ->
       AboutVynozaDialog(
         versionName = currentAppVersionName,
         versionCode = currentAppVersionCode,
+        onDismiss = { activeDialog = SettingsDialogType.NONE },
+      )
+
+    SettingsDialogType.SWITCH_ACCOUNT ->
+      SwitchAccountDialog(
+        savedAccounts = preferences.savedAccounts,
+        currentUserId = currentProfile?.userId,
+        onSelectSavedAccount = { saved ->
+          activeDialog = SettingsDialogType.NONE
+          settingsViewModel.prepareSwitchAccount(saved.email, onSignOut)
+        },
+        onRemoveSavedAccount = settingsViewModel::removeSavedAccount,
+        onSignInWithAnotherAccount = {
+          activeDialog = SettingsDialogType.NONE
+          settingsViewModel.prepareSwitchAccount(null, onSignOut)
+        },
         onDismiss = { activeDialog = SettingsDialogType.NONE },
       )
 
@@ -238,242 +442,428 @@ fun SettingsScreen(
     appUpdateState is AppUpdateUiState.UpdateAvailable ||
       appUpdateState is AppUpdateUiState.ReadyToInstall
 
-  Column(
+  val settingsLaunchErrorText = stringResource(R.string.settings_open_android_settings_error)
+
+  Box(
     modifier =
       modifier
         .fillMaxSize()
-        .background(VynozaObsidian)
+        .background(VynozaSettingsCanvas)
         .statusBarsPadding()
         .navigationBarsPadding()
-        .padding(horizontal = 20.dp)
         .testTag("settings_screen"),
-    horizontalAlignment = Alignment.CenterHorizontally,
+    contentAlignment = Alignment.TopCenter,
   ) {
-    Row(
-      modifier =
-        Modifier
-          .fillMaxWidth()
-          .widthIn(max = 640.dp)
-          .padding(top = 8.dp, bottom = 8.dp)
-          .testTag("settings_top_bar"),
-      verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(8.dp),
+    Column(
+      modifier = Modifier.fillMaxSize().widthIn(max = 600.dp),
     ) {
-      IconButton(
-        onClick = onBack,
-        modifier = Modifier.size(48.dp).testTag("settings_back_button"),
+      Row(
+        modifier =
+          Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 8.dp, vertical = 6.dp)
+            .testTag("settings_top_bar"),
+        verticalAlignment = Alignment.CenterVertically,
       ) {
-        Icon(
-          imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-          contentDescription = stringResource(R.string.settings_back),
-          tint = MaterialTheme.colorScheme.onBackground,
-        )
-      }
-      Column(modifier = Modifier.weight(1f)) {
-        Text(
-          text = stringResource(R.string.settings_title),
-          style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
-          color = MaterialTheme.colorScheme.onBackground,
-        )
-        currentProfile?.username?.takeIf { it.isNotBlank() }?.let { handle ->
-          Text(
-            text = "@$handle",
-            style = MaterialTheme.typography.labelMedium,
-            color = VynozaLavenderSoft,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+        IconButton(
+          onClick = onBack,
+          modifier = Modifier.size(48.dp).testTag("settings_back_button"),
+        ) {
+          Icon(
+            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+            contentDescription = stringResource(R.string.settings_back),
+            tint = VynozaSettingsLabel,
           )
         }
-      }
-    }
-
-    LazyColumn(
-      modifier = Modifier.fillMaxSize().widthIn(max = 640.dp).testTag("settings_list"),
-      contentPadding = PaddingValues(top = 6.dp, bottom = 28.dp),
-      verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-      item {
-        SettingsGroupHeader(stringResource(R.string.settings_group_account_profile))
-      }
-      item {
-        SettingsRowCard(
-          icon = Icons.Rounded.Person,
-          title = stringResource(R.string.settings_account_title),
-          subtitle =
-            accountEmail?.takeIf { it.isNotBlank() }
-              ?: stringResource(R.string.settings_account_subtitle),
-          onClick = { activeDialog = SettingsDialogType.ACCOUNT },
-          testTag = "settings_item_account",
-        )
-      }
-      item {
-        SettingsRowCard(
-          icon = Icons.Rounded.Edit,
-          title = stringResource(R.string.settings_edit_profile_title),
-          subtitle = stringResource(R.string.settings_edit_profile_subtitle),
-          enabled = currentProfile != null,
-          onClick = { activeDialog = SettingsDialogType.EDIT_PROFILE },
-          testTag = "settings_item_edit_profile",
-        )
-      }
-      item {
-        SettingsRowCard(
-          icon = Icons.Rounded.Security,
-          title = stringResource(R.string.settings_privacy_title),
-          subtitle = stringResource(R.string.settings_privacy_subtitle),
-          onClick = { activeDialog = SettingsDialogType.PRIVACY_SECURITY },
-          testTag = "settings_item_privacy_security",
+        Text(
+          text = stringResource(R.string.settings_title),
+          style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+          color = VynozaSettingsLabel,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+          modifier = Modifier.weight(1f).padding(start = 4.dp, end = 12.dp),
         )
       }
 
-      item {
-        Spacer(modifier = Modifier.height(4.dp))
-        SettingsGroupHeader(stringResource(R.string.settings_group_activity_app))
-      }
-      item {
-        SettingsRowCard(
-          icon = Icons.Rounded.Notifications,
-          title = stringResource(R.string.settings_notifications_title),
-          subtitle = stringResource(R.string.settings_notifications_subtitle),
-          onClick = onOpenNotifications,
-          testTag = "settings_item_notifications",
-        )
-      }
-      item {
-        SettingsRowCard(
-          icon = Icons.Rounded.Tune,
-          title = stringResource(R.string.settings_preferences_title),
-          subtitle = stringResource(R.string.settings_preferences_subtitle),
-          onClick = { activeDialog = SettingsDialogType.APP_PREFERENCES },
-          testTag = "settings_item_app_preferences",
-        )
-      }
-      item {
-        SettingsRowCard(
-          icon = Icons.Rounded.Storage,
-          title = stringResource(R.string.settings_data_storage_title),
-          subtitle =
-            "${SettingsViewModel.formatStorageBytes(storageSummary.cacheBytes)} cache • ${storageSummary.draftsCount} drafts",
-          onClick = {
-            settingsViewModel.refreshStorageSummary(context, preserveUpdatesCache = preserveUpdatesCache)
-            activeDialog = SettingsDialogType.DATA_STORAGE
-          },
-          testTag = "settings_item_data_storage",
+      if (!systemActionFeedback.isNullOrBlank()) {
+        Text(
+          text = systemActionFeedback!!,
+          style = MaterialTheme.typography.bodySmall,
+          color = VynozaSettingsSecondaryText,
+          modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
         )
       }
 
-      item {
-        Spacer(modifier = Modifier.height(4.dp))
-        SettingsGroupHeader(stringResource(R.string.settings_group_updates_info))
-      }
-      item {
-        SettingsRowCard(
-          icon = Icons.Rounded.SystemUpdate,
-          title = stringResource(R.string.settings_check_updates_title),
-          subtitle = updateSubtitle,
-          accentColor = if (updateStatusHighlight) VynozaSuccess else VynozaLavenderSoft,
-          onClick = {
-            when (appUpdateState) {
-              is AppUpdateUiState.UpdateAvailable,
-              is AppUpdateUiState.Downloading,
-              is AppUpdateUiState.Verifying,
-              is AppUpdateUiState.NeedsInstallPermission,
-              is AppUpdateUiState.ReadyToInstall -> onOpenUpdateDialog()
-              else -> onCheckForUpdates()
+      LazyColumn(
+        modifier = Modifier.fillMaxSize().testTag("settings_list"),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+      ) {
+        // 1. Activity
+        item(key = "section_activity") {
+          SettingsSectionHeading(stringResource(R.string.settings_group_activity))
+          SettingsMenuGroup {
+            SettingsMenuRow(
+              icon = Icons.Outlined.VideoLibrary,
+              title = stringResource(R.string.settings_manage_posts_title),
+              trailingText = ownVideos.size.takeIf { it > 0 }?.toString(),
+              onClick = { activeSubScreen = SettingsSubScreen.MANAGE_POSTS },
+              testTag = "settings_item_manage_posts",
+            )
+            SettingsRowDivider()
+            SettingsMenuRow(
+              icon = Icons.Outlined.Notifications,
+              title = stringResource(R.string.settings_notifications_title),
+              onClick = onOpenNotifications,
+              testTag = "settings_item_notifications",
+            )
+            SettingsRowDivider()
+            SettingsMenuRow(
+              icon = Icons.Outlined.NotificationsActive,
+              title = stringResource(R.string.settings_push_alerts_title),
+              trailingText =
+                if (preferences.pushEnabled) {
+                  stringResource(R.string.settings_push_alerts_on)
+                } else {
+                  stringResource(R.string.settings_push_alerts_off)
+                },
+              onClick = { activeDialog = SettingsDialogType.PUSH_PREFERENCES },
+              testTag = "settings_item_push_alerts",
+            )
+          }
+        }
+
+        // 2. Account
+        item(key = "section_account") {
+          SettingsSectionHeading(stringResource(R.string.settings_group_account))
+          SettingsMenuGroup {
+            SettingsMenuRow(
+              icon = Icons.Outlined.Person,
+              title = stringResource(R.string.settings_account_title),
+              trailingText = resolvedEmail?.takeIf { it.isNotBlank() },
+              onClick = { activeDialog = SettingsDialogType.ACCOUNT },
+              testTag = "settings_item_account",
+            )
+            SettingsRowDivider()
+            SettingsMenuRow(
+              icon = Icons.Outlined.Edit,
+              title = stringResource(R.string.settings_edit_profile_title),
+              enabled = currentProfile != null,
+              onClick = { activeDialog = SettingsDialogType.EDIT_PROFILE },
+              testTag = "settings_item_edit_profile",
+            )
+            SettingsRowDivider()
+            SettingsMenuRow(
+              icon = Icons.Outlined.Share,
+              title = stringResource(R.string.settings_share_profile_title),
+              enabled = currentProfile != null,
+              onClick = {
+                currentProfile?.let { profile ->
+                  launchProfileShareSheet(context, profile)
+                }
+              },
+              testTag = "settings_item_share_profile",
+            )
+          }
+        }
+
+        // 3. Security & Permissions
+        item(key = "section_security_permissions") {
+          SettingsSectionHeading(stringResource(R.string.settings_group_security_permissions))
+          SettingsMenuGroup {
+            SettingsMenuRow(
+              icon = Icons.Outlined.Security,
+              title = stringResource(R.string.settings_privacy_title),
+              onClick = { activeDialog = SettingsDialogType.PRIVACY_SECURITY },
+              testTag = "settings_item_privacy_security",
+            )
+            SettingsRowDivider()
+            SettingsMenuRow(
+              icon = Icons.Outlined.Visibility,
+              title = stringResource(R.string.settings_visibility_privacy_title),
+              trailingText = if (currentProfile?.privateAccount == true) "Private" else "Public",
+              onClick = { activeDialog = SettingsDialogType.PRIVACY_VISIBILITY },
+              testTag = "settings_item_privacy_visibility",
+            )
+            SettingsRowDivider()
+            SettingsMenuRow(
+              icon = Icons.Outlined.Block,
+              title = stringResource(R.string.settings_blocked_accounts_title),
+              trailingText = blockedUsers.size.takeIf { it > 0 }?.toString(),
+              onClick = { activeSubScreen = SettingsSubScreen.BLOCKED_ACCOUNTS },
+              testTag = "settings_item_blocked_accounts",
+            )
+            SettingsRowDivider()
+            SettingsMenuRow(
+              icon = Icons.Outlined.Devices,
+              title = stringResource(R.string.settings_manage_devices_title),
+              trailingText = deviceSessions.count { !it.revoked }.takeIf { it > 0 }?.toString(),
+              onClick = { activeSubScreen = SettingsSubScreen.MANAGE_DEVICES },
+              testTag = "settings_item_manage_devices",
+            )
+            SettingsRowDivider()
+            SettingsMenuRow(
+              icon = Icons.Outlined.Shield,
+              title = stringResource(R.string.settings_security_alerts_title),
+              trailingText = securityAlerts.size.takeIf { it > 0 }?.toString() ?: "On",
+              onClick = { activeSubScreen = SettingsSubScreen.SECURITY_ALERTS },
+              testTag = "settings_item_security_alerts",
+            )
+            SettingsRowDivider()
+            SettingsMenuRow(
+              icon = Icons.Outlined.Lock,
+              title = stringResource(R.string.settings_app_permissions_title),
+              onClick = {
+                systemActionFeedback = null
+                val intent =
+                  Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                    data = Uri.fromParts("package", context.packageName, null)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  }
+                val opened = runCatching { context.startActivity(intent) }.isSuccess
+                if (!opened) {
+                  systemActionFeedback = settingsLaunchErrorText
+                  activeDialog = SettingsDialogType.PRIVACY_SECURITY
+                }
+              },
+              testTag = "settings_item_app_permissions",
+            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+              SettingsRowDivider()
+              SettingsMenuRow(
+                icon = Icons.Outlined.VerifiedUser,
+                title = stringResource(R.string.settings_install_sources_title),
+                onClick = {
+                  systemActionFeedback = null
+                  val intent =
+                    Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
+                      data = Uri.parse("package:${context.packageName}")
+                      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                  val opened = runCatching { context.startActivity(intent) }.isSuccess
+                  if (!opened) {
+                    systemActionFeedback = settingsLaunchErrorText
+                    activeDialog = SettingsDialogType.PRIVACY_SECURITY
+                  }
+                },
+                testTag = "settings_item_install_sources",
+              )
             }
-          },
-          testTag = "settings_item_check_updates",
-        )
-      }
-      item {
-        SettingsRowCard(
-          icon = Icons.AutoMirrored.Rounded.HelpOutline,
-          title = stringResource(R.string.settings_help_support_title),
-          subtitle = stringResource(R.string.settings_help_support_subtitle),
-          onClick = { activeDialog = SettingsDialogType.HELP_SUPPORT },
-          testTag = "settings_item_help_support",
-        )
-      }
-      item {
-        SettingsRowCard(
-          icon = Icons.Rounded.Info,
-          title = stringResource(R.string.settings_about_title),
-          subtitle = "v$currentAppVersionName (Build $currentAppVersionCode) • ${BuildConfig.APPLICATION_ID}",
-          onClick = { activeDialog = SettingsDialogType.ABOUT },
-          testTag = "settings_item_about",
-        )
-      }
+          }
+        }
 
-      item {
-        Spacer(modifier = Modifier.height(8.dp))
-        SettingsRowCard(
-          icon = Icons.AutoMirrored.Rounded.Logout,
-          title = stringResource(R.string.settings_logout_title),
-          subtitle = stringResource(R.string.settings_logout_subtitle),
-          containerColor = VynozaErrorContainer.copy(alpha = 0.55f),
-          borderColor = VynozaError.copy(alpha = 0.45f),
-          iconContainerColor = VynozaError.copy(alpha = 0.2f),
-          accentColor = VynozaError,
-          titleColor = VynozaError,
-          onClick = { activeDialog = SettingsDialogType.LOGOUT },
-          testTag = "settings_item_logout",
-        )
+        // 4. Content & Display
+        item(key = "section_content_display") {
+          SettingsSectionHeading(stringResource(R.string.settings_group_content_display))
+          SettingsMenuGroup {
+            SettingsMenuRow(
+              icon = Icons.Outlined.Tune,
+              title = stringResource(R.string.settings_preferences_title),
+              onClick = { activeDialog = SettingsDialogType.APP_PREFERENCES },
+              testTag = "settings_item_app_preferences",
+            )
+            SettingsRowDivider()
+            SettingsMenuRow(
+              icon = Icons.Outlined.NotificationsNone,
+              title = stringResource(R.string.settings_system_notifications_title),
+              onClick = {
+                systemActionFeedback = null
+                val opened = VynozaNotificationDisplayHelper.openAppNotificationSettings(context)
+                if (!opened) {
+                  systemActionFeedback = settingsLaunchErrorText
+                  activeDialog = SettingsDialogType.PUSH_PREFERENCES
+                }
+              },
+              testTag = "settings_item_system_notifications",
+            )
+          }
+        }
+
+        // 5. Cache & Cellular
+        item(key = "section_cache_cellular") {
+          SettingsSectionHeading(stringResource(R.string.settings_group_cache_cellular))
+          SettingsMenuGroup {
+            SettingsMenuRow(
+              icon = Icons.Outlined.DeleteOutline,
+              title = stringResource(R.string.settings_data_storage_title),
+              trailingText = SettingsViewModel.formatStorageBytes(storageSummary.cacheBytes),
+              onClick = {
+                settingsViewModel.refreshStorageSummary(context, preserveUpdatesCache = preserveUpdatesCache)
+                activeDialog = SettingsDialogType.DATA_STORAGE
+              },
+              testTag = "settings_item_data_storage",
+            )
+          }
+        }
+
+        // 6. Support & About
+        item(key = "section_support_about") {
+          SettingsSectionHeading(stringResource(R.string.settings_group_support_about))
+          SettingsMenuGroup {
+            SettingsMenuRow(
+              icon = Icons.Outlined.SystemUpdate,
+              title = stringResource(R.string.settings_check_updates_title),
+              subtitle = updateSubtitle,
+              subtitleColor =
+                if (updateStatusHighlight) VynozaSettingsUpdateHighlight else VynozaSettingsSecondaryText,
+              onClick = {
+                when (appUpdateState) {
+                  is AppUpdateUiState.UpdateAvailable,
+                  is AppUpdateUiState.Downloading,
+                  is AppUpdateUiState.Verifying,
+                  is AppUpdateUiState.NeedsInstallPermission,
+                  is AppUpdateUiState.ReadyToInstall -> onOpenUpdateDialog()
+                  else -> onCheckForUpdates()
+                }
+              },
+              testTag = "settings_item_check_updates",
+            )
+            SettingsRowDivider()
+            SettingsMenuRow(
+              icon = Icons.AutoMirrored.Outlined.HelpOutline,
+              title = stringResource(R.string.settings_help_support_title),
+              onClick = { activeDialog = SettingsDialogType.HELP_SUPPORT },
+              testTag = "settings_item_help_support",
+            )
+            SettingsRowDivider()
+            SettingsMenuRow(
+              icon = Icons.Outlined.BugReport,
+              title = stringResource(R.string.settings_report_problem_title),
+              onClick = { activeDialog = SettingsDialogType.REPORT_PROBLEM },
+              testTag = "settings_item_report_problem",
+            )
+            SettingsRowDivider()
+            SettingsMenuRow(
+              icon = Icons.AutoMirrored.Outlined.ContactSupport,
+              title = stringResource(R.string.settings_contact_us_title),
+              onClick = { activeDialog = SettingsDialogType.CONTACT_US },
+              testTag = "settings_item_contact_us",
+            )
+            SettingsRowDivider()
+            SettingsMenuRow(
+              icon = Icons.Outlined.Gavel,
+              title = stringResource(R.string.settings_legal_title),
+              onClick = { activeDialog = SettingsDialogType.LEGAL },
+              testTag = "settings_item_legal",
+            )
+            SettingsRowDivider()
+            SettingsMenuRow(
+              icon = Icons.Outlined.Info,
+              title = stringResource(R.string.settings_about_title),
+              trailingText = "v$currentAppVersionName",
+              onClick = { activeDialog = SettingsDialogType.ABOUT },
+              testTag = "settings_item_about",
+            )
+          }
+        }
+
+        // 7. Login
+        item(key = "section_login") {
+          SettingsSectionHeading(stringResource(R.string.settings_group_login))
+          SettingsMenuGroup {
+            SettingsMenuRow(
+              icon = Icons.Outlined.SwitchAccount,
+              title = stringResource(R.string.settings_switch_account_title),
+              trailingText =
+                preferences.savedAccounts.size.takeIf { it > 1 }?.let { "$it saved" },
+              onClick = { activeDialog = SettingsDialogType.SWITCH_ACCOUNT },
+              testTag = "settings_item_switch_account",
+            )
+            SettingsRowDivider()
+            SettingsMenuRow(
+              icon = Icons.AutoMirrored.Outlined.Logout,
+              title = stringResource(R.string.settings_logout_title),
+              trailingText =
+                currentProfile?.username?.takeIf { it.isNotBlank() }?.let { "@$it" }
+                  ?: resolvedEmail?.takeIf { it.isNotBlank() },
+              onClick = { activeDialog = SettingsDialogType.LOGOUT },
+              testTag = "settings_item_logout",
+            )
+          }
+        }
+
+        item(key = "settings_footer") {
+          Spacer(modifier = Modifier.height(16.dp))
+          Text(
+            text = "${stringResource(R.string.app_name)} • v$currentAppVersionName (Build $currentAppVersionCode)",
+            style = MaterialTheme.typography.labelMedium,
+            color = VynozaSettingsSectionHeader,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp).testTag("settings_brand_footer"),
+          )
+        }
       }
     }
   }
 }
 
 @Composable
-private fun SettingsGroupHeader(title: String) {
+private fun SettingsSectionHeading(title: String) {
   Text(
-    text = title.uppercase(),
-    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-    color = VynozaLavenderSoft,
-    modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+    text = title,
+    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+    color = VynozaSettingsSectionHeader,
+    modifier = Modifier.padding(start = 6.dp, end = 6.dp, top = 14.dp, bottom = 6.dp),
   )
 }
 
 @Composable
-private fun SettingsRowCard(
+private fun SettingsMenuGroup(content: @Composable ColumnScope.() -> Unit) {
+  Surface(
+    shape = RoundedCornerShape(14.dp),
+    color = VynozaSettingsPanel,
+    shadowElevation = 0.dp,
+    tonalElevation = 0.dp,
+    modifier = Modifier.fillMaxWidth(),
+  ) {
+    Column(
+      modifier = Modifier.fillMaxWidth(),
+      content = content,
+    )
+  }
+}
+
+@Composable
+private fun SettingsRowDivider() {
+  HorizontalDivider(
+    thickness = 0.75.dp,
+    color = VynozaSettingsDivider,
+    modifier = Modifier.padding(start = 52.dp, end = 16.dp),
+  )
+}
+
+@Composable
+private fun SettingsMenuRow(
   icon: ImageVector,
   title: String,
-  subtitle: String,
   onClick: () -> Unit,
   testTag: String,
   enabled: Boolean = true,
-  containerColor: Color = VynozaSurfaceElevated,
-  borderColor: Color = VynozaBorderSubtle,
-  iconContainerColor: Color = VynozaVioletContainer,
-  accentColor: Color = VynozaLavenderSoft,
-  titleColor: Color = MaterialTheme.colorScheme.onSurface,
+  subtitle: String? = null,
+  subtitleColor: Color = VynozaSettingsSecondaryText,
+  trailingText: String? = null,
 ) {
   Surface(
     onClick = onClick,
     enabled = enabled,
-    shape = RoundedCornerShape(18.dp),
-    color = if (enabled) containerColor else VynozaSurfaceDeep,
-    border = BorderStroke(1.dp, borderColor),
-    modifier = Modifier.fillMaxWidth().testTag(testTag),
+    color = Color.Transparent,
+    modifier =
+      Modifier
+        .fillMaxWidth()
+        .defaultMinSize(minHeight = 52.dp)
+        .testTag(testTag),
   ) {
     Row(
-      modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 14.dp),
+      modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
       horizontalArrangement = Arrangement.spacedBy(14.dp),
       verticalAlignment = Alignment.CenterVertically,
     ) {
-      Box(
-        modifier =
-          Modifier
-            .size(44.dp)
-            .background(iconContainerColor, RoundedCornerShape(12.dp)),
-        contentAlignment = Alignment.Center,
-      ) {
-        Icon(
-          imageVector = icon,
-          contentDescription = null,
-          tint = accentColor,
-          modifier = Modifier.size(22.dp),
-        )
-      }
+      Icon(
+        imageVector = icon,
+        contentDescription = null,
+        tint = if (enabled) VynozaSettingsIconTint else VynozaSettingsChevron,
+        modifier = Modifier.size(22.dp),
+      )
 
       Column(
         modifier = Modifier.weight(1f),
@@ -481,26 +871,46 @@ private fun SettingsRowCard(
       ) {
         Text(
           text = title,
-          style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-          color = if (enabled) titleColor else MaterialTheme.colorScheme.onSurfaceVariant,
+          style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+          color = if (enabled) VynozaSettingsLabel else VynozaSettingsSecondaryText,
           maxLines = 1,
           overflow = TextOverflow.Ellipsis,
         )
+        if (!subtitle.isNullOrBlank()) {
+          Text(
+            text = subtitle,
+            style = MaterialTheme.typography.bodySmall,
+            color = subtitleColor,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+      }
+
+      if (!trailingText.isNullOrBlank()) {
         Text(
-          text = subtitle,
+          text = trailingText,
           style = MaterialTheme.typography.bodySmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-          maxLines = 2,
+          color = VynozaSettingsSecondaryText,
+          maxLines = 1,
           overflow = TextOverflow.Ellipsis,
+          modifier = Modifier.widthIn(max = 140.dp),
         )
       }
 
       Icon(
         imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
         contentDescription = null,
-        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        tint = VynozaSettingsChevron,
         modifier = Modifier.size(20.dp),
       )
     }
   }
 }
+
+private tailrec fun Context.findHostActivity(): Activity? =
+  when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findHostActivity()
+    else -> null
+  }

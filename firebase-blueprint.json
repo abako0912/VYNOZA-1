@@ -13,6 +13,14 @@
           "type": "string",
           "description": "Optional authenticated user email address."
         },
+        "dateOfBirth": {
+          "type": "string",
+          "description": "Optional ISO date of birth (YYYY-MM-DD)."
+        },
+        "phoneNumber": {
+          "type": "string",
+          "description": "Optional verified E.164 phone number."
+        },
         "accountTier": {
           "type": "string",
           "enum": ["standard"],
@@ -60,6 +68,10 @@
           "type": "boolean",
           "description": "Whether the profile appears in Discover queries."
         },
+        "privateAccount": {
+          "type": "boolean",
+          "description": "Whether profile visibility is restricted as a private account."
+        },
         "followersCount": {
           "type": "integer",
           "description": "Total follower count."
@@ -98,7 +110,7 @@
     },
     "VideoPost": {
       "title": "VideoPost",
-      "description": "Short-video metadata document prepared for Firebase Storage media URLs.",
+      "description": "Short-video metadata document prepared for cloud media URLs.",
       "type": "object",
       "properties": {
         "authorId": {
@@ -115,7 +127,7 @@
         },
         "visibility": {
           "type": "string",
-          "enum": ["public", "private"],
+          "enum": ["public", "followers", "private"],
           "description": "Visibility scope of the video post."
         },
         "status": {
@@ -125,7 +137,7 @@
         },
         "storagePath": {
           "type": "string",
-          "description": "Optional Firebase Storage object path."
+          "description": "Optional cloud media public ID / storage object path."
         },
         "playbackUrl": {
           "type": "string",
@@ -177,7 +189,7 @@
     },
     "VynozaNotification": {
       "title": "VynozaNotification",
-      "description": "User-scoped activity notification for likes, comments, followers, and system notices.",
+      "description": "User-scoped activity notification for likes, comments, replies, mentions, followers, security alerts, announcements, and system notices.",
       "type": "object",
       "properties": {
         "recipientId": {
@@ -194,7 +206,7 @@
         },
         "type": {
           "type": "string",
-          "enum": ["like", "comment", "follow", "system"],
+          "enum": ["like", "comment", "reply", "mention", "follow", "security_alert", "announcement", "system"],
           "description": "Notification category."
         },
         "targetVideoId": {
@@ -203,7 +215,19 @@
         },
         "targetCommentId": {
           "type": "string",
-          "description": "Optional related comment document ID for comment notifications."
+          "description": "Optional related comment document ID for comment/reply/mention notifications."
+        },
+        "deviceName": {
+          "type": "string",
+          "description": "Optional device model name for security alerts."
+        },
+        "approximateLocation": {
+          "type": "string",
+          "description": "Optional coarse location string (city/region/country) for security alerts."
+        },
+        "sessionId": {
+          "type": "string",
+          "description": "Optional installation/session ID for security alerts."
         },
         "message": {
           "type": "string",
@@ -256,7 +280,7 @@
     },
     "FollowerEdge": {
       "title": "FollowerEdge",
-      "description": "Zero-PII reciprocal follower record stored under the followed creator's followers subcollection and kept atomically in sync with /users/{followerId}/following/{targetUserId} and followersCount.",
+      "description": "Zero-PII reciprocal follower record stored under the followed creator's followers subcollection.",
       "type": "object",
       "properties": {
         "followerId": {
@@ -278,6 +302,78 @@
         }
       },
       "required": ["followerId", "targetUserId", "followerUsername", "createdAt"]
+    },
+    "BlockedAccount": {
+      "title": "BlockedAccount",
+      "description": "Owner-scoped blocked user entry preventing social interactions and excluding content.",
+      "type": "object",
+      "properties": {
+        "blockedUserId": {
+          "type": "string",
+          "description": "Blocked user's UID matching document ID."
+        },
+        "blockedUsername": {
+          "type": "string",
+          "description": "Blocked user's handle at time of blocking."
+        },
+        "blockedDisplayName": {
+          "type": "string",
+          "description": "Blocked user's display name."
+        },
+        "blockedAvatarUrl": {
+          "type": "string",
+          "description": "Optional blocked user avatar URL."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when user was blocked."
+        }
+      },
+      "required": ["blockedUserId", "blockedUsername", "blockedDisplayName", "createdAt"]
+    },
+    "DeviceSession": {
+      "title": "DeviceSession",
+      "description": "Owner-scoped logged-in device installation session metadata without raw IP addresses.",
+      "type": "object",
+      "properties": {
+        "installationId": {
+          "type": "string",
+          "description": "App installation identifier matching document ID."
+        },
+        "deviceName": {
+          "type": "string",
+          "description": "Device manufacturer and model label."
+        },
+        "platform": {
+          "type": "string",
+          "enum": ["android"],
+          "description": "Device platform."
+        },
+        "appVersion": {
+          "type": "string",
+          "description": "Installed application version."
+        },
+        "approximateLocation": {
+          "type": "string",
+          "description": "Optional coarse city/region/country label."
+        },
+        "revoked": {
+          "type": "boolean",
+          "description": "Whether session access has been remotely revoked."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "First sign-in timestamp."
+        },
+        "lastActiveAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Latest session activity timestamp."
+        }
+      },
+      "required": ["installationId", "deviceName", "platform", "appVersion", "revoked", "createdAt", "lastActiveAt"]
     },
     "VideoLike": {
       "title": "VideoLike",
@@ -302,7 +398,7 @@
     },
     "VideoComment": {
       "title": "VideoComment",
-      "description": "User-authored comment on a video post, stored under /videos/{videoId}/comments/{commentId} and synchronized atomically with commentsCount.",
+      "description": "User-authored comment or reply on a video post.",
       "type": "object",
       "properties": {
         "videoId": {
@@ -324,6 +420,18 @@
         "authorAvatarUrl": {
           "type": "string",
           "description": "Optional commenter profile picture URL."
+        },
+        "parentCommentId": {
+          "type": "string",
+          "description": "Optional parent comment ID when this comment is a reply."
+        },
+        "replyToUserId": {
+          "type": "string",
+          "description": "Optional target author UID when this comment is a reply."
+        },
+        "replyToUsername": {
+          "type": "string",
+          "description": "Optional target author username when this comment is a reply."
         },
         "text": {
           "type": "string",
@@ -411,15 +519,31 @@
         },
         "likesEnabled": {
           "type": "boolean",
-          "description": "Whether like push notifications are enabled."
+          "description": "Whether like notifications are enabled."
         },
         "commentsEnabled": {
           "type": "boolean",
-          "description": "Whether comment push notifications are enabled."
+          "description": "Whether comment notifications are enabled."
+        },
+        "repliesEnabled": {
+          "type": "boolean",
+          "description": "Whether comment reply notifications are enabled."
         },
         "followsEnabled": {
           "type": "boolean",
-          "description": "Whether new follower push notifications are enabled."
+          "description": "Whether new follower notifications are enabled."
+        },
+        "mentionsEnabled": {
+          "type": "boolean",
+          "description": "Whether @mention notifications are enabled."
+        },
+        "announcementsEnabled": {
+          "type": "boolean",
+          "description": "Whether VYNOZA announcements and updates notifications are enabled."
+        },
+        "securityAlertsEnabled": {
+          "type": "boolean",
+          "description": "Mandatory security alert notifications (always true)."
         },
         "updatedAt": {
           "type": "string",
@@ -449,11 +573,11 @@
     },
     "/videos/{videoId}/comments/{commentId}": {
       "schema": { "$ref": "#/entities/VideoComment" },
-      "description": "Per-video comments with strict author ownership and atomic commentsCount coupling."
+      "description": "Per-video comments and replies with strict author ownership and atomic commentsCount coupling."
     },
     "/users/{userId}/notifications/{notificationId}": {
       "schema": { "$ref": "#/entities/VynozaNotification" },
-      "description": "Owner-scoped notifications for likes, comments, and followers."
+      "description": "Owner-scoped notifications for activity, security alerts, and announcements."
     },
     "/users/{userId}/fcm_tokens/{installationId}": {
       "schema": { "$ref": "#/entities/UserFcmToken" },
@@ -462,6 +586,14 @@
     "/users/{userId}/preferences/{prefId}": {
       "schema": { "$ref": "#/entities/NotificationPreferences" },
       "description": "Owner-only notification preferences document (prefId = 'notifications')."
+    },
+    "/users/{userId}/blocked/{blockedUserId}": {
+      "schema": { "$ref": "#/entities/BlockedAccount" },
+      "description": "Owner-only blocked accounts subcollection."
+    },
+    "/users/{userId}/sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/DeviceSession" },
+      "description": "Owner-only active/revoked device login session metadata."
     },
     "/users/{userId}/following/{targetUserId}": {
       "schema": { "$ref": "#/entities/FollowEdge" },

@@ -48,6 +48,21 @@ class AuthViewModel(
     _uiState.update { it.copy(email = email, errorMessage = null, infoMessage = null) }
   }
 
+  fun prefillEmail(email: String) {
+    val cleanEmail = email.trim()
+    if (cleanEmail.isEmpty()) return
+    _uiState.update {
+      it.copy(
+        mode = AuthMode.SIGN_IN,
+        email = cleanEmail,
+        password = "",
+        confirmPassword = "",
+        errorMessage = null,
+        infoMessage = "Enter your password to sign in as $cleanEmail.",
+      )
+    }
+  }
+
   fun onPasswordChanged(password: String) {
     _uiState.update { it.copy(password = password, errorMessage = null) }
   }

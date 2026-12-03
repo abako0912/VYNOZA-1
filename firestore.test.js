@@ -140,6 +140,7 @@ test("Public profile (/users_public/{uid}): creation, partial update, Discover q
       displayName: "Alice Vynoza",
       bio: "Short video creator",
       discoverable: true,
+      privateAccount: false,
       followersCount: 0,
       followingCount: 0,
       videosCount: 0,
@@ -173,11 +174,86 @@ test("Public profile (/users_public/{uid}): creation, partial update, Discover q
     })
   );
 
-  // Bob's aligned Discover query succeeds; unfiltered query fails
-  await assertSucceeds(
+  // Unpinned collection scans, unfiltered queries, and queries omitting privateAccount==false fail;
+  // pinned aligned Discover query succeeds when privateAccount==false and unblocked, and blocks private/blocked profiles
+  await assertFails(
     bobDb.collection("users_public").where("discoverable", "==", true).get()
   );
   await assertFails(bobDb.collection("users_public").get());
+  await assertFails(
+    bobDb
+      .collection("users_public")
+      .where("userId", "==", ALICE_UID)
+      .where("discoverable", "==", true)
+      .get()
+  );
+  await assertSucceeds(
+    bobDb
+      .collection("users_public")
+      .where("userId", "==", ALICE_UID)
+      .where("discoverable", "==", true)
+      .where("privateAccount", "==", false)
+      .get()
+  );
+
+  // Setting privateAccount=true hides Alice's profile from aligned Discover queries and blocks unaligned ones
+  await assertSucceeds(
+    aliceDb.collection("users_public").doc(ALICE_UID).update({
+      privateAccount: true,
+      updatedAt: new Date(Date.now() - 250),
+    })
+  );
+  const privateDiscoverSnap = await assertSucceeds(
+    bobDb
+      .collection("users_public")
+      .where("userId", "==", ALICE_UID)
+      .where("discoverable", "==", true)
+      .where("privateAccount", "==", false)
+      .get()
+  );
+  if (!privateDiscoverSnap.empty) {
+    throw new Error("Expected privateAccount=true profile to be excluded from Discover query");
+  }
+  await assertFails(
+    bobDb
+      .collection("users_public")
+      .where("userId", "==", ALICE_UID)
+      .where("discoverable", "==", true)
+      .get()
+  );
+
+  // Restoring privateAccount=false re-enables aligned Discover query, unless blocked
+  await assertSucceeds(
+    aliceDb.collection("users_public").doc(ALICE_UID).update({
+      privateAccount: false,
+      updatedAt: new Date(Date.now() - 100),
+    })
+  );
+  await assertSucceeds(
+    bobDb
+      .collection("users_public")
+      .where("userId", "==", ALICE_UID)
+      .where("discoverable", "==", true)
+      .where("privateAccount", "==", false)
+      .get()
+  );
+
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("blocked").doc(BOB_UID).set({
+      blockedUserId: BOB_UID,
+      blockedUsername: "bob_v",
+      blockedDisplayName: "Bob",
+      createdAt: new Date(Date.now() - 50),
+    })
+  );
+  await assertFails(
+    bobDb
+      .collection("users_public")
+      .where("userId", "==", ALICE_UID)
+      .where("discoverable", "==", true)
+      .where("privateAccount", "==", false)
+      .get()
+  );
 });
 
 test("Videos (/videos/{videoId}): owner creation, visibility query alignment, and negative checks", async () => {
@@ -271,14 +347,20 @@ test("Videos (/videos/{videoId}): owner creation, visibility query alignment, an
   });
   await assertSucceeds(batch.commit());
 
-  // Bob can query public videos and sees Alice's published Cloudinary post
+  // Bob can query Alice's public videos (scoped by authorId) and sees Alice's published Cloudinary post,
+  // while unscoped collection-wide list queries are rejected so privateAccount/blocking cannot be bypassed
   const bobFeedSnap = await assertSucceeds(
-    bobDb.collection("videos").where("visibility", "==", "public").get()
+    bobDb
+      .collection("videos")
+      .where("authorId", "==", ALICE_UID)
+      .where("visibility", "==", "public")
+      .get()
   );
   const publicIds = bobFeedSnap.docs.map((d) => d.id);
   if (!publicIds.includes("vid_cloudinary_001")) {
     throw new Error("Expected second authenticated user to see published public video");
   }
+  await assertFails(bobDb.collection("videos").where("visibility", "==", "public").get());
 
   // Bob cannot read Alice's private draft, cannot run unfiltered list
   await assertFails(bobDb.collection("videos").doc("vid_priv").get());
@@ -1612,10 +1694,749 @@ test("Atomic social notifications: like/comment/follow transactions, anti-forger
       updatedAt: new Date(Date.now() - 50),
     })
   );
+
+  // Expanded preferences allow valid values while rejecting securityAlertsEnabled: false
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("preferences").doc("notifications").set({
+      pushEnabled: true,
+      likesEnabled: true,
+      commentsEnabled: true,
+      repliesEnabled: true,
+      followsEnabled: true,
+      mentionsEnabled: false,
+      announcementsEnabled: false,
+      securityAlertsEnabled: true,
+      updatedAt: new Date(Date.now() - 25),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("preferences").doc("notifications").set({
+      pushEnabled: true,
+      likesEnabled: true,
+      commentsEnabled: true,
+      repliesEnabled: true,
+      followsEnabled: true,
+      mentionsEnabled: true,
+      announcementsEnabled: true,
+      securityAlertsEnabled: false,
+      updatedAt: new Date(Date.now() - 10),
+    })
+  );
 });
 
+test("Settings & Privacy rules: 3-tier visibility, blocking & edge cleanup, privateAccount, DOB/phone, device sessions, reply/mention notifications, and video delete cleanup", async () => {
+  const CARA_UID = "cara_uid_789";
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const now = new Date(Date.now() - 15000);
+    for (const [uid, uname, name] of [
+      [ALICE_UID, "alice_v", "Alice"],
+      [BOB_UID, "bob_v", "Bob"],
+      [CARA_UID, "cara_k", "Cara"],
+    ]) {
+      await ctx.firestore().collection("users").doc(uid).set({
+        userId: uid,
+        email: `${uname}@vynoza.app`,
+        accountTier: "standard",
+        createdAt: now,
+        updatedAt: now,
+      });
+      await ctx.firestore().collection("users_public").doc(uid).set({
+        userId: uid,
+        username: uname,
+        displayName: name,
+        bio: "",
+        discoverable: true,
+        privateAccount: false,
+        followersCount: uid === ALICE_UID ? 1 : 0,
+        followingCount: uid === BOB_UID ? 1 : 0,
+        videosCount: uid === ALICE_UID ? 2 : 0,
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+    // Bob follows Alice
+    await ctx.firestore().collection("users").doc(BOB_UID).collection("following").doc(ALICE_UID).set({
+      followerId: BOB_UID,
+      targetUserId: ALICE_UID,
+      targetUsername: "alice_v",
+      createdAt: now,
+    });
+    await ctx.firestore().collection("users").doc(ALICE_UID).collection("followers").doc(BOB_UID).set({
+      followerId: BOB_UID,
+      targetUserId: ALICE_UID,
+      followerUsername: "bob_v",
+      createdAt: now,
+    });
+    // Alice has 1 followers-only video and 1 public video with comments/likes
+    await ctx.firestore().collection("videos").doc("vid_followers_only").set({
+      authorId: ALICE_UID,
+      authorUsername: "alice_v",
+      caption: "Followers exclusive",
+      visibility: "followers",
+      status: "ready",
+      likesCount: 0,
+      commentsCount: 0,
+      sharesCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await ctx.firestore().collection("videos").doc("vid_alice_delete").set({
+      authorId: ALICE_UID,
+      authorUsername: "alice_v",
+      caption: "To be deleted",
+      visibility: "public",
+      status: "ready",
+      likesCount: 1,
+      commentsCount: 1,
+      sharesCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await ctx.firestore().collection("videos").doc("vid_alice_delete").collection("likes").doc(BOB_UID).set({
+      videoId: "vid_alice_delete",
+      userId: BOB_UID,
+      createdAt: now,
+    });
+    await ctx.firestore().collection("videos").doc("vid_alice_delete").collection("comments").doc("cmt_b1").set({
+      videoId: "vid_alice_delete",
+      authorId: BOB_UID,
+      authorUsername: "bob_v",
+      authorDisplayName: "Bob",
+      text: "Great clip",
+      createdAt: now,
+    });
+    // Seed a Worker-created device session for Alice
+    await ctx.firestore().collection("users").doc(ALICE_UID).collection("sessions").doc("inst_pixel_9").set({
+      installationId: "inst_pixel_9",
+      deviceName: "Google Pixel 9",
+      platform: "android",
+      appVersion: "1.0.10",
+      approximateLocation: "Lagos, NG",
+      revoked: false,
+      createdAt: now,
+      lastActiveAt: now,
+    });
+  });
 
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const caraDb = testEnv.authenticatedContext(CARA_UID).firestore();
 
+  // 1. Private PII validation: valid DOB + E.164 phone succeed; invalid formats fail
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).update({
+      dateOfBirth: "1998-05-14",
+      phoneNumber: "+14155552671",
+      updatedAt: new Date(Date.now() - 100),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).update({
+      dateOfBirth: "05/14/1998",
+      updatedAt: new Date(Date.now() - 100),
+    })
+  );
 
+  // 2. Followers-only video is readable by follower Bob, DENIED to non-follower Cara
+  await assertSucceeds(bobDb.collection("videos").doc("vid_followers_only").get());
+  await assertSucceeds(
+    bobDb
+      .collection("videos")
+      .where("authorId", "==", ALICE_UID)
+      .where("visibility", "==", "followers")
+      .get()
+  );
+  await assertFails(caraDb.collection("videos").doc("vid_followers_only").get());
 
+  // 3. Reply comment on followers-only video succeeds with reply notif, while mentioning non-follower Cara FAILS
+  await assertFails(
+    bobDb.runTransaction(async (tx) => {
+      const videoRef = bobDb.collection("videos").doc("vid_followers_only");
+      const commentRef = videoRef.collection("comments").doc("cmt_reply_nonfollower");
+      const mentionNotifRef = bobDb.collection("users").doc(CARA_UID).collection("notifications").doc("mention_cmt_reply_nonfollower");
+      const videoSnap = await tx.get(videoRef);
+      const now = new Date(Date.now() - 95);
+      tx.set(commentRef, {
+        videoId: "vid_followers_only",
+        authorId: BOB_UID,
+        authorUsername: "bob_v",
+        authorDisplayName: "Bob",
+        parentCommentId: "cmt_root",
+        replyToUserId: ALICE_UID,
+        replyToUsername: "alice_v",
+        mentionedUserIds: [CARA_UID],
+        text: "Thanks @cara_k!",
+        createdAt: now,
+      });
+      tx.update(videoRef, {
+        commentsCount: videoSnap.data().commentsCount + 1,
+        lastCommentId: "cmt_reply_nonfollower",
+        updatedAt: now,
+      });
+      tx.set(mentionNotifRef, {
+        recipientId: CARA_UID,
+        actorId: BOB_UID,
+        actorUsername: "bob_v",
+        type: "mention",
+        targetVideoId: "vid_followers_only",
+        targetCommentId: "cmt_reply_nonfollower",
+        message: "@bob_v mentioned you in a comment",
+        read: false,
+        createdAt: now,
+      });
+    })
+  );
 
+  // Reply comment + canonical reply notification on followers-only video SUCCEEDS when replyToUserId (Alice) can view video
+  await assertSucceeds(
+    bobDb.runTransaction(async (tx) => {
+      const videoRef = bobDb.collection("videos").doc("vid_followers_only");
+      const commentRef = videoRef.collection("comments").doc("cmt_reply_1");
+      const replyNotifRef = bobDb.collection("users").doc(ALICE_UID).collection("notifications").doc("notif_reply_1");
+      const videoSnap = await tx.get(videoRef);
+      const now = new Date(Date.now() - 90);
+      tx.set(commentRef, {
+        videoId: "vid_followers_only",
+        authorId: BOB_UID,
+        authorUsername: "bob_v",
+        authorDisplayName: "Bob",
+        parentCommentId: "cmt_root",
+        replyToUserId: ALICE_UID,
+        replyToUsername: "alice_v",
+        text: "Thanks @alice_v!",
+        createdAt: now,
+      });
+      tx.update(videoRef, {
+        commentsCount: videoSnap.data().commentsCount + 1,
+        lastCommentId: "cmt_reply_1",
+        updatedAt: now,
+      });
+      tx.set(replyNotifRef, {
+        recipientId: ALICE_UID,
+        actorId: BOB_UID,
+        actorUsername: "bob_v",
+        type: "reply",
+        targetVideoId: "vid_followers_only",
+        targetCommentId: "cmt_reply_1",
+        message: "@bob_v replied to your comment",
+        read: false,
+        createdAt: now,
+      });
+    })
+  );
+
+  // Clients CANNOT forge security_alert or announcement notifications
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("notifications").doc("forged_sec").set({
+      recipientId: ALICE_UID,
+      actorId: BOB_UID,
+      actorUsername: "bob_v",
+      type: "security_alert",
+      message: "Fake alert",
+      read: false,
+      createdAt: new Date(Date.now() - 50),
+    })
+  );
+
+  // 4. Device sessions: Alice can read & revoke her session, cannot inject raw IP, cannot delete or un-revoke; Bob cannot read/touch
+  await assertSucceeds(aliceDb.collection("users").doc(ALICE_UID).collection("sessions").get());
+  await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("sessions").get());
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("sessions").doc("inst_client_ip").set({
+      installationId: "inst_client_ip",
+      deviceName: "Spoof",
+      platform: "android",
+      appVersion: "1.0.10",
+      ipAddress: "1.2.3.4",
+      revoked: false,
+      createdAt: new Date(Date.now() - 50),
+      lastActiveAt: new Date(Date.now() - 50),
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("sessions").doc("inst_pixel_9").update({
+      revoked: true,
+      lastActiveAt: new Date(Date.now() - 40),
+    })
+  );
+  // Owner CANNOT un-revoke a revoked session or delete it from Firestore
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("sessions").doc("inst_pixel_9").update({
+      revoked: false,
+      lastActiveAt: new Date(Date.now() - 35),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("sessions").doc("inst_pixel_9").delete()
+  );
+
+  // 5. Alice deletes her own video atomically with child comment & like + videosCount - 1; Bob cannot
+  await assertFails(bobDb.collection("videos").doc("vid_alice_delete").delete());
+  await assertSucceeds(
+    aliceDb.runTransaction(async (tx) => {
+      const videoRef = aliceDb.collection("videos").doc("vid_alice_delete");
+      const aliceRef = aliceDb.collection("users_public").doc(ALICE_UID);
+      const aliceSnap = await tx.get(aliceRef);
+      tx.delete(videoRef.collection("likes").doc(BOB_UID));
+      tx.delete(videoRef.collection("comments").doc("cmt_b1"));
+      tx.delete(videoRef);
+      tx.update(aliceRef, {
+        videosCount: aliceSnap.data().videosCount - 1,
+        updatedAt: new Date(Date.now() - 30),
+      });
+    })
+  );
+
+  // 6. Blocking clears Bob -> Alice follower edge atomically and blocks Bob from reading/liking/following Alice
+  await assertSucceeds(
+    aliceDb.runTransaction(async (tx) => {
+      const blockRef = aliceDb.collection("users").doc(ALICE_UID).collection("blocked").doc(BOB_UID);
+      const aliceFollowerRef = aliceDb.collection("users").doc(ALICE_UID).collection("followers").doc(BOB_UID);
+      const bobFollowingRef = aliceDb.collection("users").doc(BOB_UID).collection("following").doc(ALICE_UID);
+      const aliceRef = aliceDb.collection("users_public").doc(ALICE_UID);
+      const bobRef = aliceDb.collection("users_public").doc(BOB_UID);
+      const aliceSnap = await tx.get(aliceRef);
+      const bobSnap = await tx.get(bobRef);
+      const now = new Date(Date.now() - 20);
+      tx.set(blockRef, {
+        blockedUserId: BOB_UID,
+        blockedUsername: "bob_v",
+        blockedDisplayName: "Bob",
+        createdAt: now,
+      });
+      tx.delete(aliceFollowerRef);
+      tx.delete(bobFollowingRef);
+      tx.update(aliceRef, { followersCount: aliceSnap.data().followersCount - 1, updatedAt: now });
+      tx.update(bobRef, { followingCount: bobSnap.data().followingCount - 1, updatedAt: now });
+    })
+  );
+
+  await assertFails(bobDb.collection("users_public").doc(ALICE_UID).get());
+  await assertFails(bobDb.collection("videos").doc("vid_followers_only").get());
+
+  // Private account toggles cleanly for owner
+  await assertSucceeds(
+    aliceDb.collection("users_public").doc(ALICE_UID).update({
+      privateAccount: true,
+      updatedAt: new Date(Date.now() - 10),
+    })
+  );
+  await assertFails(caraDb.collection("users").doc(ALICE_UID).collection("followers").get());
+
+  // Unblock succeeds
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("blocked").doc(BOB_UID).delete()
+  );
+
+  // 7. Mutual follow block cleanup: Alice and Cara follow each other, then Alice blocks Cara
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const now = new Date(Date.now() - 5000);
+    await ctx.firestore().collection("users_public").doc(ALICE_UID).update({
+      followersCount: 1,
+      followingCount: 1,
+      updatedAt: now,
+    });
+    await ctx.firestore().collection("users_public").doc(CARA_UID).update({
+      followersCount: 1,
+      followingCount: 1,
+      updatedAt: now,
+    });
+    await ctx.firestore().collection("users").doc(ALICE_UID).collection("following").doc(CARA_UID).set({
+      followerId: ALICE_UID,
+      targetUserId: CARA_UID,
+      targetUsername: "cara_k",
+      createdAt: now,
+    });
+    await ctx.firestore().collection("users").doc(CARA_UID).collection("followers").doc(ALICE_UID).set({
+      followerId: ALICE_UID,
+      targetUserId: CARA_UID,
+      followerUsername: "alice_v",
+      createdAt: now,
+    });
+    await ctx.firestore().collection("users").doc(CARA_UID).collection("following").doc(ALICE_UID).set({
+      followerId: CARA_UID,
+      targetUserId: ALICE_UID,
+      targetUsername: "alice_v",
+      createdAt: now,
+    });
+    await ctx.firestore().collection("users").doc(ALICE_UID).collection("followers").doc(CARA_UID).set({
+      followerId: CARA_UID,
+      targetUserId: ALICE_UID,
+      followerUsername: "cara_k",
+      createdAt: now,
+    });
+  });
+
+  await assertSucceeds(
+    aliceDb.runTransaction(async (tx) => {
+      const blockRef = aliceDb.collection("users").doc(ALICE_UID).collection("blocked").doc(CARA_UID);
+      const aliceRef = aliceDb.collection("users_public").doc(ALICE_UID);
+      const caraRef = aliceDb.collection("users_public").doc(CARA_UID);
+      const aliceSnap = await tx.get(aliceRef);
+      const caraSnap = await tx.get(caraRef);
+      const now = new Date(Date.now() - 5);
+      tx.set(blockRef, {
+        blockedUserId: CARA_UID,
+        blockedUsername: "cara_k",
+        blockedDisplayName: "Cara",
+        createdAt: now,
+      });
+      tx.delete(aliceDb.collection("users").doc(ALICE_UID).collection("following").doc(CARA_UID));
+      tx.delete(aliceDb.collection("users").doc(CARA_UID).collection("followers").doc(ALICE_UID));
+      tx.delete(aliceDb.collection("users").doc(CARA_UID).collection("following").doc(ALICE_UID));
+      tx.delete(aliceDb.collection("users").doc(ALICE_UID).collection("followers").doc(CARA_UID));
+      tx.update(aliceRef, {
+        followersCount: aliceSnap.data().followersCount - 1,
+        followingCount: aliceSnap.data().followingCount - 1,
+        updatedAt: now,
+      });
+      tx.update(caraRef, {
+        followersCount: caraSnap.data().followersCount - 1,
+        followingCount: caraSnap.data().followingCount - 1,
+        updatedAt: now,
+      });
+    })
+  );
+});
+
+test("P0 Security Remediation: mention forgery prevention, dot-escaped usernames, privateAccount & blocking isolation", async () => {
+  const CARA_UID = "cara_uid_p0";
+  const DAVE_UID = "dave_uid_p0";
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const now = new Date(Date.now() - 20000);
+    for (const [uid, uname, name, isPriv] of [
+      [ALICE_UID, "alice.v", "Alice", true],
+      [BOB_UID, "bob_v", "Bob", false],
+      [CARA_UID, "cara_k", "Cara", false],
+      [DAVE_UID, "dave_m", "Dave", false],
+    ]) {
+      await ctx.firestore().collection("users").doc(uid).set({
+        userId: uid,
+        email: `${uid}@vynoza.app`,
+        accountTier: "standard",
+        createdAt: now,
+        updatedAt: now,
+      });
+      await ctx.firestore().collection("users_public").doc(uid).set({
+        userId: uid,
+        username: uname,
+        displayName: name,
+        bio: "",
+        discoverable: true,
+        privateAccount: isPriv,
+        followersCount: uid === ALICE_UID ? 1 : 0,
+        followingCount: uid === BOB_UID ? 1 : 0,
+        videosCount: 1,
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+    // Bob follows private Alice; Cara does NOT follow Alice
+    await ctx.firestore().collection("users").doc(BOB_UID).collection("following").doc(ALICE_UID).set({
+      followerId: BOB_UID,
+      targetUserId: ALICE_UID,
+      targetUsername: "alice.v",
+      createdAt: now,
+    });
+    await ctx.firestore().collection("users").doc(ALICE_UID).collection("followers").doc(BOB_UID).set({
+      followerId: BOB_UID,
+      targetUserId: ALICE_UID,
+      followerUsername: "bob_v",
+      createdAt: now,
+    });
+    // Alice has a "public" visibility post (must still be hidden from non-follower Cara due to privateAccount: true)
+    // and a "private" (Only me) post (hidden even from follower Bob!)
+    await ctx.firestore().collection("videos").doc("vid_alice_privacct").set({
+      authorId: ALICE_UID,
+      authorUsername: "alice.v",
+      caption: "Public-tagged on private account",
+      visibility: "public",
+      status: "ready",
+      likesCount: 0,
+      commentsCount: 0,
+      sharesCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await ctx.firestore().collection("videos").doc("vid_alice_onlyme").set({
+      authorId: ALICE_UID,
+      authorUsername: "alice.v",
+      caption: "Only me draft",
+      visibility: "private",
+      status: "ready",
+      likesCount: 0,
+      commentsCount: 0,
+      sharesCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await ctx.firestore().collection("videos").doc("vid_cara_public").set({
+      authorId: CARA_UID,
+      authorUsername: "cara_k",
+      caption: "Cara open post",
+      visibility: "public",
+      status: "ready",
+      likesCount: 0,
+      commentsCount: 0,
+      sharesCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
+    // Alice blocks Dave
+    await ctx.firestore().collection("users").doc(ALICE_UID).collection("blocked").doc(DAVE_UID).set({
+      blockedUserId: DAVE_UID,
+      blockedUsername: "dave_m",
+      blockedDisplayName: "Dave",
+      createdAt: now,
+    });
+  });
+
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const caraDb = testEnv.authenticatedContext(CARA_UID).firestore();
+  const daveDb = testEnv.authenticatedContext(DAVE_UID).firestore();
+
+  // FIX 3: Private account backend enforcement
+  // Owner & Follower (Bob) can read Alice's public-visibility post & list Alice's public posts & followers
+  await assertSucceeds(aliceDb.collection("videos").doc("vid_alice_privacct").get());
+  await assertSucceeds(bobDb.collection("videos").doc("vid_alice_privacct").get());
+  await assertSucceeds(bobDb.collection("videos").where("authorId", "==", ALICE_UID).where("visibility", "==", "public").get());
+  await assertSucceeds(bobDb.collection("users").doc(ALICE_UID).collection("followers").get());
+
+  // Non-follower Cara CANNOT read/list Alice's video (even visibility: "public") or followers
+  await assertFails(caraDb.collection("videos").doc("vid_alice_privacct").get());
+  await assertFails(caraDb.collection("videos").where("authorId", "==", ALICE_UID).get());
+  await assertFails(caraDb.collection("users").doc(ALICE_UID).collection("followers").get());
+  await assertFails(caraDb.collection("users").doc(ALICE_UID).collection("followers").doc(BOB_UID).get());
+
+  // Non-follower Cara CANNOT like, comment, or bookmark Alice's private-account post
+  await assertFails(
+    caraDb.runTransaction(async (tx) => {
+      const videoRef = caraDb.collection("videos").doc("vid_alice_privacct");
+      const snap = await tx.get(videoRef);
+      const now = new Date(Date.now() - 100);
+      tx.set(videoRef.collection("likes").doc(CARA_UID), { videoId: "vid_alice_privacct", userId: CARA_UID, createdAt: now });
+      tx.set(caraDb.collection("users").doc(CARA_UID).collection("liked_videos").doc("vid_alice_privacct"), { videoId: "vid_alice_privacct", userId: CARA_UID, createdAt: now });
+      tx.update(videoRef, { likesCount: snap.data().likesCount + 1, updatedAt: now });
+    })
+  );
+  await assertFails(
+    caraDb.collection("users").doc(CARA_UID).collection("saved_videos").doc("vid_alice_privacct").set({
+      videoId: "vid_alice_privacct",
+      userId: CARA_UID,
+      createdAt: new Date(Date.now() - 100),
+    })
+  );
+
+  // Follower Bob CANNOT view/like/save Alice's "private" (Only me) video, whereas Alice can
+  await assertSucceeds(aliceDb.collection("videos").doc("vid_alice_onlyme").get());
+  await assertFails(bobDb.collection("videos").doc("vid_alice_onlyme").get());
+  await assertFails(
+    bobDb.collection("users").doc(BOB_UID).collection("saved_videos").doc("vid_alice_onlyme").set({
+      videoId: "vid_alice_onlyme",
+      userId: BOB_UID,
+      createdAt: new Date(Date.now() - 100),
+    })
+  );
+
+  // Blocked Dave CANNOT read Alice's profile, videos, followers (even own doc), or query videos
+  await assertFails(daveDb.collection("users_public").doc(ALICE_UID).get());
+  await assertFails(daveDb.collection("videos").doc("vid_alice_privacct").get());
+  await assertFails(daveDb.collection("users").doc(ALICE_UID).collection("followers").doc(DAVE_UID).get());
+
+  // FIX 1: Mention notification forgery & verification
+  // 1a. Legitimate mention of "@alice.v" (dot in username!) and "@bob_v" on Cara's public video SUCCEEDS with 2 mentions in 1 tx
+  await assertSucceeds(
+    caraDb.runTransaction(async (tx) => {
+      const videoRef = caraDb.collection("videos").doc("vid_cara_public");
+      const commentRef = videoRef.collection("comments").doc("cmt_mention_ok");
+      const snap = await tx.get(videoRef);
+      const now = new Date(Date.now() - 90);
+      tx.set(commentRef, {
+        videoId: "vid_cara_public",
+        authorId: CARA_UID,
+        authorUsername: "cara_k",
+        authorDisplayName: "Cara",
+        mentionedUserIds: [ALICE_UID, BOB_UID],
+        text: "Shoutout\n@ALICE.V and @bob_v!",
+        createdAt: now,
+      });
+      tx.update(videoRef, {
+        commentsCount: snap.data().commentsCount + 1,
+        lastCommentId: "cmt_mention_ok",
+        updatedAt: now,
+      });
+      tx.set(caraDb.collection("users").doc(ALICE_UID).collection("notifications").doc("mention_cmt_mention_ok"), {
+        recipientId: ALICE_UID,
+        actorId: CARA_UID,
+        actorUsername: "cara_k",
+        type: "mention",
+        targetVideoId: "vid_cara_public",
+        targetCommentId: "cmt_mention_ok",
+        message: "@cara_k mentioned you in a comment",
+        read: false,
+        createdAt: now,
+      });
+      tx.set(caraDb.collection("users").doc(BOB_UID).collection("notifications").doc("mention_cmt_mention_ok"), {
+        recipientId: BOB_UID,
+        actorId: CARA_UID,
+        actorUsername: "cara_k",
+        type: "mention",
+        targetVideoId: "vid_cara_public",
+        targetCommentId: "cmt_mention_ok",
+        message: "@cara_k mentioned you in a comment",
+        read: false,
+        createdAt: now,
+      });
+    })
+  );
+
+  // 1b. Dot-escaping check: "@aliceXv" MUST NOT satisfy mention regex for "alice.v"
+  await assertFails(
+    caraDb.runTransaction(async (tx) => {
+      const videoRef = caraDb.collection("videos").doc("vid_cara_public");
+      const commentRef = videoRef.collection("comments").doc("cmt_dot_spoof");
+      const snap = await tx.get(videoRef);
+      const now = new Date(Date.now() - 80);
+      tx.set(commentRef, {
+        videoId: "vid_cara_public",
+        authorId: CARA_UID,
+        authorUsername: "cara_k",
+        authorDisplayName: "Cara",
+        mentionedUserIds: [ALICE_UID],
+        text: "Testing @aliceXv regex dot",
+        createdAt: now,
+      });
+      tx.update(videoRef, { commentsCount: snap.data().commentsCount + 1, lastCommentId: "cmt_dot_spoof", updatedAt: now });
+      tx.set(caraDb.collection("users").doc(ALICE_UID).collection("notifications").doc("mention_cmt_dot_spoof"), {
+        recipientId: ALICE_UID,
+        actorId: CARA_UID,
+        actorUsername: "cara_k",
+        type: "mention",
+        targetVideoId: "vid_cara_public",
+        targetCommentId: "cmt_dot_spoof",
+        message: "@cara_k mentioned you in a comment",
+        read: false,
+        createdAt: now,
+      });
+    })
+  );
+
+  // 1c. Forging mention without @username in text OR without recipient in mentionedUserIds FAILS
+  await assertFails(
+    caraDb.runTransaction(async (tx) => {
+      const videoRef = caraDb.collection("videos").doc("vid_cara_public");
+      const commentRef = videoRef.collection("comments").doc("cmt_no_text_mention");
+      const snap = await tx.get(videoRef);
+      const now = new Date(Date.now() - 70);
+      tx.set(commentRef, {
+        videoId: "vid_cara_public",
+        authorId: CARA_UID,
+        authorUsername: "cara_k",
+        authorDisplayName: "Cara",
+        mentionedUserIds: [BOB_UID],
+        text: "No actual mention here",
+        createdAt: now,
+      });
+      tx.update(videoRef, { commentsCount: snap.data().commentsCount + 1, lastCommentId: "cmt_no_text_mention", updatedAt: now });
+      tx.set(caraDb.collection("users").doc(BOB_UID).collection("notifications").doc("mention_cmt_no_text_mention"), {
+        recipientId: BOB_UID,
+        actorId: CARA_UID,
+        actorUsername: "cara_k",
+        type: "mention",
+        targetVideoId: "vid_cara_public",
+        targetCommentId: "cmt_no_text_mention",
+        message: "@cara_k mentioned you in a comment",
+        read: false,
+        createdAt: now,
+      });
+    })
+  );
+
+  // 1d. Replaying a second mention notification after comment already exists (wrong doc ID or replay) FAILS
+  await assertFails(
+    caraDb.collection("users").doc(ALICE_UID).collection("notifications").doc("mention_cmt_mention_ok_2").set({
+      recipientId: ALICE_UID,
+      actorId: CARA_UID,
+      actorUsername: "cara_k",
+      type: "mention",
+      targetVideoId: "vid_cara_public",
+      targetCommentId: "cmt_mention_ok",
+      message: "@cara_k mentioned you in a comment",
+      read: false,
+      createdAt: new Date(Date.now() - 60),
+    })
+  );
+  await assertFails(
+    caraDb.collection("users").doc(DAVE_UID).collection("notifications").doc("mention_cmt_mention_ok").set({
+      recipientId: DAVE_UID,
+      actorId: CARA_UID,
+      actorUsername: "cara_k",
+      type: "mention",
+      targetVideoId: "vid_cara_public",
+      targetCommentId: "cmt_mention_ok",
+      message: "@cara_k mentioned you in a comment",
+      read: false,
+      createdAt: new Date(Date.now() - 60),
+    })
+  );
+});
+
+test("Authenticated Cloudinary media rules forbid storing playbackUrl when deliveryType is authenticated", async () => {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const now = new Date(Date.now() - 10000);
+    await ctx.firestore().collection("users_public").doc(ALICE_UID).set({
+      userId: ALICE_UID,
+      username: "alice_v",
+      displayName: "Alice",
+      bio: "",
+      discoverable: true,
+      privateAccount: false,
+      followersCount: 0,
+      followingCount: 0,
+      videosCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
+  });
+
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const now = new Date(Date.now() - 1000);
+
+  // Reject storing a public playbackUrl on an authenticated video
+  await assertFails(
+    aliceDb.collection("videos").doc("vid_auth_bad").set({
+      authorId: ALICE_UID,
+      authorUsername: "alice_v",
+      caption: "Protected clip",
+      visibility: "followers",
+      status: "ready",
+      deliveryType: "authenticated",
+      storagePath: "vynoza/videos/auth_1",
+      playbackUrl: "https://res.cloudinary.com/idkq3e9l/video/upload/v1/auth_1.mp4",
+      likesCount: 0,
+      commentsCount: 0,
+      sharesCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Allow authenticated video metadata without playbackUrl
+  await assertSucceeds(
+    aliceDb.collection("videos").doc("vid_auth_ok").set({
+      authorId: ALICE_UID,
+      authorUsername: "alice_v",
+      caption: "Protected clip",
+      visibility: "followers",
+      status: "ready",
+      deliveryType: "authenticated",
+      storagePath: "vynoza/videos/auth_1",
+      likesCount: 0,
+      commentsCount: 0,
+      sharesCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+});

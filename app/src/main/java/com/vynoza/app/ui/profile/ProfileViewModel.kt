@@ -9,6 +9,7 @@ import com.vynoza.app.core.model.VideoComment
 import com.vynoza.app.core.model.VideoPost
 import com.vynoza.app.data.repository.VynozaUserSource
 import com.vynoza.app.data.repository.VynozaVideoSource
+import com.vynoza.app.data.service.ProtectedPlaybackMedia
 import com.vynoza.app.ui.components.VideoCommentsDelegate
 import com.vynoza.app.ui.components.VideoCommentsUiState
 import com.google.firebase.firestore.FirebaseFirestoreException
@@ -89,8 +90,9 @@ class ProfileViewModel(
             userRepository.observePublicProfile(currentUserId),
             userRepository.observeFollowers(currentUserId),
             userRepository.observeFollowing(currentUserId),
-          ) { profile, followers, following ->
-            Triple(profile, followers, following)
+            userRepository.observeBlockedUsers(currentUserId),
+          ) { profile, followers, following, blocked ->
+            listOf(profile, followers, following, blocked.mapTo(mutableSetOf()) { it.blockedUserId }.toSet())
           },
           videoRepository.observeUserVideos(currentUserId),
           videoRepository.observePublicFeed(),
@@ -98,18 +100,28 @@ class ProfileViewModel(
           combine(videoRepository.observeSavedVideoIds(currentUserId), extraSavedVideos) { ids, extras ->
             ids to extras
           },
-        ) { (profile, followers, following), videos, publicVideos, likedVideoIds, (savedVideoIds, extras) ->
+        ) { profileBundle, videos, publicVideos, likedVideoIds, (savedVideoIds, extras) ->
+          val profile = profileBundle[0] as UserPublicProfile?
+          @Suppress("UNCHECKED_CAST")
+          val followers = profileBundle[1] as List<com.vynoza.app.core.model.FollowerEdge>
+          @Suppress("UNCHECKED_CAST")
+          val following = profileBundle[2] as List<com.vynoza.app.core.model.FollowEdge>
+          @Suppress("UNCHECKED_CAST")
+          val blockedIds = profileBundle[3] as Set<String>
+
           val knownById = LinkedHashMap<String, VideoPost>()
-          publicVideos.forEach { knownById[it.id] = it }
+          publicVideos.filterNot { it.authorId in blockedIds }.forEach { knownById[it.id] = it }
           videos.forEach { knownById[it.id] = it }
-          extras.forEach { (id, post) -> if (id !in knownById) knownById[id] = post }
+          extras.forEach { (id, post) ->
+            if (id !in knownById && post.authorId !in blockedIds) knownById[id] = post
+          }
 
           val missingIds = savedVideoIds.filter { it !in knownById && it !in attemptedExtraLookups }
           if (missingIds.isNotEmpty()) {
             fetchMissingSavedVideos(missingIds)
           }
 
-          val resolvedSavedVideos = savedVideoIds.mapNotNull { knownById[it] }
+          val resolvedSavedVideos = savedVideoIds.mapNotNull { knownById[it] }.filterNot { it.authorId in blockedIds }
           val effectiveFollowersCount = maxOf(profile?.followersCount ?: 0L, followers.size.toLong())
           val effectiveFollowingCount = maxOf(profile?.followingCount ?: 0L, following.size.toLong())
           UiState.Success(
@@ -249,6 +261,9 @@ class ProfileViewModel(
     }
   }
 
+  suspend fun resolveVideoPlaybackMedia(video: VideoPost): ProtectedPlaybackMedia? =
+    videoRepository.resolveVideoPlaybackMedia(video).getOrNull()
+
   fun openComments(videoId: String) = commentsDelegate.openComments(videoId)
 
   fun closeComments() = commentsDelegate.closeComments()
@@ -256,6 +271,10 @@ class ProfileViewModel(
   fun retryLoadComments() = commentsDelegate.retryLoad()
 
   fun onCommentDraftChanged(text: String) = commentsDelegate.onDraftChanged(text)
+
+  fun startReplyToComment(comment: VideoComment) = commentsDelegate.startReply(comment)
+
+  fun cancelCommentReply() = commentsDelegate.cancelReply()
 
   fun submitComment() = commentsDelegate.submitComment()
 

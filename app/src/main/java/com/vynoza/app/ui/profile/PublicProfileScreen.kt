@@ -24,18 +24,25 @@ import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -65,6 +72,7 @@ import com.vynoza.app.ui.components.VynozaVideoThumbnailTile
 import com.vynoza.app.ui.components.launchProfileShareSheet
 import com.vynoza.app.ui.components.launchVideoShareSheet
 import com.vynoza.app.ui.theme.VynozaBorderSubtle
+import com.vynoza.app.ui.theme.VynozaError
 import com.vynoza.app.ui.theme.VynozaLavenderSoft
 import com.vynoza.app.ui.theme.VynozaObsidian
 import com.vynoza.app.ui.theme.VynozaPurplePrimary
@@ -82,11 +90,14 @@ fun PublicProfileScreen(
   val context = LocalContext.current
   val profileState by viewModel.publicProfileState.collectAsStateWithLifecycle()
   val isFollowInFlight by viewModel.isFollowInFlight.collectAsStateWithLifecycle()
+  val isBlockInFlight by viewModel.isBlockInFlight.collectAsStateWithLifecycle()
   val likingVideoIds by viewModel.likingVideoIds.collectAsStateWithLifecycle()
   val savingVideoIds by viewModel.savingVideoIds.collectAsStateWithLifecycle()
   val actionError by viewModel.actionError.collectAsStateWithLifecycle()
   val commentsState by viewModel.commentsState.collectAsStateWithLifecycle()
   var selectedVideoId by remember { mutableStateOf<String?>(null) }
+  var showOptionsMenu by remember { mutableStateOf(false) }
+  var showBlockConfirmDialog by remember { mutableStateOf(false) }
 
   val shareProfileUnavailableMsg = stringResource(R.string.share_profile_unavailable)
   val shareVideoUnavailableMsg = stringResource(R.string.share_unavailable)
@@ -97,6 +108,45 @@ fun PublicProfileScreen(
     enabled = commentsState.activeVideoId == null && selectedVideo == null,
     onBack = onBack,
   )
+
+  if (showBlockConfirmDialog && successData != null) {
+    AlertDialog(
+      onDismissRequest = { if (!isBlockInFlight) showBlockConfirmDialog = false },
+      containerColor = VynozaSurfaceElevated,
+      modifier = Modifier.testTag("public_profile_block_confirm_dialog"),
+      title = {
+        Text(
+          text = stringResource(R.string.public_profile_block_confirm_title, successData.profile.username),
+          style = MaterialTheme.typography.titleLarge,
+        )
+      },
+      text = {
+        Text(
+          text = stringResource(R.string.public_profile_block_confirm_body),
+          style = MaterialTheme.typography.bodyMedium,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            showBlockConfirmDialog = false
+            viewModel.blockTargetUser()
+          },
+          enabled = !isBlockInFlight,
+          colors = ButtonDefaults.buttonColors(containerColor = VynozaError),
+          modifier = Modifier.testTag("public_profile_block_confirm_button"),
+        ) {
+          Text(stringResource(R.string.public_profile_block_user))
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { showBlockConfirmDialog = false }, enabled = !isBlockInFlight) {
+          Text(stringResource(R.string.profile_cancel))
+        }
+      },
+    )
+  }
 
   Column(
     modifier =
@@ -139,20 +189,63 @@ fun PublicProfileScreen(
       )
 
       val currentProfile = successData?.profile
-      if (currentProfile != null) {
-        IconButton(
-          onClick = {
-            if (!launchProfileShareSheet(context, currentProfile)) {
-              viewModel.showActionError(shareProfileUnavailableMsg)
+      if (currentProfile != null && successData != null) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+          if (!successData.isBlocked) {
+            IconButton(
+              onClick = {
+                if (!launchProfileShareSheet(context, currentProfile)) {
+                  viewModel.showActionError(shareProfileUnavailableMsg)
+                }
+              },
+              modifier = Modifier.size(48.dp).testTag("public_profile_share_button"),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.Share,
+                contentDescription = stringResource(R.string.share_profile),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
             }
-          },
-          modifier = Modifier.size(48.dp).testTag("public_profile_share_button"),
-        ) {
-          Icon(
-            imageVector = Icons.Rounded.Share,
-            contentDescription = stringResource(R.string.share_profile),
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-          )
+          }
+          if (!successData.isOwnProfile) {
+            Box {
+              IconButton(
+                onClick = { showOptionsMenu = true },
+                modifier = Modifier.size(48.dp).testTag("public_profile_more_button"),
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.MoreVert,
+                  contentDescription = stringResource(R.string.public_profile_more_options),
+                  tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+              }
+              DropdownMenu(
+                expanded = showOptionsMenu,
+                onDismissRequest = { showOptionsMenu = false },
+              ) {
+                DropdownMenuItem(
+                  text = {
+                    Text(
+                      if (successData.isBlocked) {
+                        stringResource(R.string.public_profile_unblock_user)
+                      } else {
+                        stringResource(R.string.public_profile_block_user)
+                      }
+                    )
+                  },
+                  onClick = {
+                    showOptionsMenu = false
+                    if (successData.isBlocked) {
+                      viewModel.unblockTargetUser()
+                    } else {
+                      showBlockConfirmDialog = true
+                    }
+                  },
+                  modifier = Modifier.testTag("public_profile_block_menu_item"),
+                )
+              }
+            }
+          }
         }
       } else {
         Spacer(modifier = Modifier.size(48.dp))
@@ -248,6 +341,8 @@ fun PublicProfileScreen(
             onSubmitComment = viewModel::submitComment,
             onDeleteComment = viewModel::deleteComment,
             onClearError = viewModel::clearCommentError,
+            onStartReply = viewModel::startReplyToComment,
+            onCancelReply = viewModel::cancelCommentReply,
             onOpenCreatorProfile = { authorId ->
               if (authorId.isNotBlank() && authorId != viewModel.targetUserId) {
                 viewModel.closeComments()
@@ -276,99 +371,128 @@ fun PublicProfileScreen(
                 viewModel.showActionError(shareVideoUnavailableMsg)
               }
             },
+            onResolvePlaybackMedia = viewModel::resolveVideoPlaybackMedia,
           )
         }
 
-        LazyVerticalGrid(
-          state = gridState,
-          columns = GridCells.Fixed(3),
-          modifier =
-            Modifier
-              .fillMaxSize()
-              .widthIn(max = 640.dp)
-              .testTag("public_profile_grid"),
-          contentPadding = PaddingValues(bottom = 24.dp),
-          horizontalArrangement = Arrangement.spacedBy(8.dp),
-          verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-          item(span = { GridItemSpan(maxLineSpan) }) {
-            PublicProfileHeaderCard(
-              data = data,
-              isFollowInFlight = isFollowInFlight,
-              onToggleFollow = viewModel::toggleFollow,
-              onShareProfile = {
-                if (!launchProfileShareSheet(context, profile)) {
-                  viewModel.showActionError(shareProfileUnavailableMsg)
-                }
-              },
+        if (data.isBlocked) {
+          Box(
+            modifier = Modifier.fillMaxSize().widthIn(max = 640.dp).testTag("public_profile_blocked_card"),
+            contentAlignment = Alignment.Center,
+          ) {
+            VynozaEmptyStateCard(
+              icon = Icons.Rounded.Block,
+              title = stringResource(R.string.public_profile_blocked_title, profile.username),
+              subtitle = stringResource(R.string.public_profile_blocked_body),
+              actionLabel = stringResource(R.string.public_profile_unblock_user),
+              onActionClick = viewModel::unblockTargetUser,
             )
           }
-
-          item(span = { GridItemSpan(maxLineSpan) }) {
-            Text(
-              text = stringResource(R.string.public_profile_videos_section),
-              style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-              color = VynozaLavenderSoft,
-              modifier = Modifier.padding(vertical = 6.dp),
-            )
-          }
-
-          if (videos.isEmpty()) {
+        } else {
+          LazyVerticalGrid(
+            state = gridState,
+            columns = GridCells.Fixed(3),
+            modifier =
+              Modifier
+                .fillMaxSize()
+                .widthIn(max = 640.dp)
+                .testTag("public_profile_grid"),
+            contentPadding = PaddingValues(bottom = 24.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
             item(span = { GridItemSpan(maxLineSpan) }) {
-              Box(modifier = Modifier.padding(top = 8.dp).testTag("public_profile_empty_videos")) {
-                VynozaEmptyStateCard(
-                  icon = Icons.Rounded.Videocam,
-                  title = stringResource(R.string.public_profile_empty_videos_title),
-                  subtitle =
-                    stringResource(
-                      R.string.public_profile_empty_videos_subtitle,
-                      profile.username,
-                    ),
-                )
-              }
-            }
-          } else {
-            items(videos, key = { "pub_${it.id}" }) { video ->
-              VynozaVideoThumbnailTile(
-                video = video,
-                isLiked = video.id in data.likedVideoIds,
-                onClick = {
-                  if (!video.playbackUrl.isNullOrBlank()) {
-                    selectedVideoId = video.id
+              PublicProfileHeaderCard(
+                data = data,
+                isFollowInFlight = isFollowInFlight,
+                onToggleFollow = viewModel::toggleFollow,
+                onShareProfile = {
+                  if (!launchProfileShareSheet(context, profile)) {
+                    viewModel.showActionError(shareProfileUnavailableMsg)
                   }
                 },
-                tileTag = "public_profile_video_tile_${video.id}",
-                commentCountTag = "public_profile_tile_comment_count_${video.id}",
-                likeCountTag = "public_profile_tile_like_count_${video.id}",
-                viewsCountTag = "public_profile_tile_views_count_${video.id}",
               )
             }
-          }
 
-          if (data.canLoadMore) {
-            item(span = { GridItemSpan(maxLineSpan) }) {
-              Box(
-                modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
-                contentAlignment = Alignment.Center,
-              ) {
-                OutlinedButton(
-                  onClick = viewModel::loadMoreVideos,
-                  enabled = !data.isLoadingMore,
-                  shape = RoundedCornerShape(14.dp),
-                  border = BorderStroke(1.dp, VynozaPurplePrimary.copy(alpha = 0.7f)),
-                  modifier = Modifier.height(48.dp).testTag("public_profile_load_more_button"),
-                ) {
-                  if (data.isLoadingMore) {
-                    CircularProgressIndicator(
-                      modifier = Modifier.size(18.dp),
-                      strokeWidth = 2.dp,
-                      color = VynozaLavenderSoft,
+            if (data.isPrivateRestricted) {
+              item(span = { GridItemSpan(maxLineSpan) }) {
+                Box(modifier = Modifier.padding(top = 8.dp).testTag("public_profile_private_card")) {
+                  VynozaEmptyStateCard(
+                    icon = Icons.Rounded.Lock,
+                    title = stringResource(R.string.public_profile_private_title),
+                    subtitle = stringResource(R.string.public_profile_private_body, profile.username),
+                  )
+                }
+              }
+            } else {
+              item(span = { GridItemSpan(maxLineSpan) }) {
+                Text(
+                  text = stringResource(R.string.public_profile_videos_section),
+                  style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                  color = VynozaLavenderSoft,
+                  modifier = Modifier.padding(vertical = 6.dp),
+                )
+              }
+
+              if (videos.isEmpty()) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                  Box(modifier = Modifier.padding(top = 8.dp).testTag("public_profile_empty_videos")) {
+                    VynozaEmptyStateCard(
+                      icon = Icons.Rounded.Videocam,
+                      title = stringResource(R.string.public_profile_empty_videos_title),
+                      subtitle =
+                        stringResource(
+                          R.string.public_profile_empty_videos_subtitle,
+                          profile.username,
+                        ),
                     )
-                  } else {
-                    Text(
-                      text = stringResource(R.string.public_profile_load_more),
-                      color = VynozaLavenderSoft,
-                    )
+                  }
+                }
+              } else {
+                items(videos, key = { "pub_${it.id}" }) { video ->
+                  VynozaVideoThumbnailTile(
+                    video = video,
+                    isLiked = video.id in data.likedVideoIds,
+                    onClick = {
+                      if (video.canAttemptPlayback()) {
+                        selectedVideoId = video.id
+                      }
+                    },
+                    tileTag = "public_profile_video_tile_${video.id}",
+                    commentCountTag = "public_profile_tile_comment_count_${video.id}",
+                    likeCountTag = "public_profile_tile_like_count_${video.id}",
+                    viewsCountTag = "public_profile_tile_views_count_${video.id}",
+                    onResolvePlaybackMedia = viewModel::resolveVideoPlaybackMedia,
+                  )
+                }
+              }
+
+              if (data.canLoadMore) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                  Box(
+                    modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                    contentAlignment = Alignment.Center,
+                  ) {
+                    OutlinedButton(
+                      onClick = viewModel::loadMoreVideos,
+                      enabled = !data.isLoadingMore,
+                      shape = RoundedCornerShape(14.dp),
+                      border = BorderStroke(1.dp, VynozaPurplePrimary.copy(alpha = 0.7f)),
+                      modifier = Modifier.height(48.dp).testTag("public_profile_load_more_button"),
+                    ) {
+                      if (data.isLoadingMore) {
+                        CircularProgressIndicator(
+                          modifier = Modifier.size(18.dp),
+                          strokeWidth = 2.dp,
+                          color = VynozaLavenderSoft,
+                        )
+                      } else {
+                        Text(
+                          text = stringResource(R.string.public_profile_load_more),
+                          color = VynozaLavenderSoft,
+                        )
+                      }
+                    }
                   }
                 }
               }

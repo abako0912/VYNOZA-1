@@ -1,15 +1,6 @@
 package com.vynoza.app.data.repository
 
 import android.content.Context
-import com.vynoza.app.R
-import com.vynoza.app.core.error.OperationType
-import com.vynoza.app.core.error.handleFirestoreError
-import com.vynoza.app.core.model.VideoComment
-import com.vynoza.app.core.model.VideoPost
-import com.vynoza.app.push.NoOpPushDispatchScheduler
-import com.vynoza.app.push.PushDispatchScheduler
-import com.vynoza.app.push.PushNotificationDispatchRequest
-import com.vynoza.app.push.WorkManagerPushDispatchScheduler
 import com.google.firebase.Firebase
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
@@ -20,11 +11,33 @@ import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.snapshots
+import com.vynoza.app.BuildConfig
+import com.vynoza.app.R
+import com.vynoza.app.core.error.OperationType
+import com.vynoza.app.core.error.handleFirestoreError
+import com.vynoza.app.core.model.PostVisibility
+import com.vynoza.app.core.model.VideoComment
+import com.vynoza.app.core.model.VideoPost
+import com.vynoza.app.data.preferences.VynozaPreferencesProvider
+import com.vynoza.app.data.service.CloudinaryMediaStorageService
+import com.vynoza.app.data.service.MediaStorageService
+import com.vynoza.app.push.NoOpPushDispatchScheduler
+import com.vynoza.app.push.PushDispatchClient
+import com.vynoza.app.push.PushDispatchScheduler
+import com.vynoza.app.push.PushNotificationDispatchRequest
+import com.vynoza.app.push.WorkManagerPushDispatchScheduler
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 import java.util.UUID
@@ -33,6 +46,13 @@ interface VynozaVideoSource {
   fun observePublicFeed(): Flow<List<VideoPost>>
   fun observeUserVideos(userId: String): Flow<List<VideoPost>>
   fun observeUserPublicVideos(userId: String, limit: Long = 24L): Flow<List<VideoPost>>
+  fun observeUserVisibleVideos(
+    userId: String,
+    includeFollowers: Boolean,
+    limit: Long = 24L,
+  ): Flow<List<VideoPost>> =
+    observeUserPublicVideos(userId, limit)
+
   fun observeLikedVideoIds(userId: String): Flow<Set<String>>
   suspend fun toggleVideoLike(
     userId: String,
@@ -40,30 +60,76 @@ interface VynozaVideoSource {
     expectedCurrentlyLiked: Boolean? = null,
     actorUsername: String? = null,
   ): Result<Boolean>
+
   fun observeVideoComments(videoId: String): Flow<List<VideoComment>>
   suspend fun addComment(
     userId: String,
     videoId: String,
     text: String,
   ): Result<VideoComment>
+
+  suspend fun addCommentReply(
+    userId: String,
+    videoId: String,
+    text: String,
+    parentComment: VideoComment? = null,
+  ): Result<VideoComment> = addComment(userId, videoId, text)
+
   suspend fun deleteComment(
     userId: String,
     videoId: String,
     commentId: String,
   ): Result<Unit>
+
   fun observeSavedVideoIds(userId: String): Flow<List<String>>
   suspend fun toggleVideoSave(
     userId: String,
     videoId: String,
     expectedCurrentlySaved: Boolean? = null,
   ): Result<Boolean>
+
   suspend fun getVideoById(videoId: String): Result<VideoPost?>
+
+  suspend fun updateVideoPost(
+    userId: String,
+    videoId: String,
+    caption: String,
+    visibility: String,
+  ): Result<Unit> = Result.success(Unit)
+
+  suspend fun deleteVideoPostWithCleanup(
+    userId: String,
+    videoId: String,
+    workerBaseUrl: String = BuildConfig.VYNOZA_PUSH_WORKER_URL,
+  ): Result<Unit> = Result.success(Unit)
+
+  suspend fun fetchFollowedUsersExclusivePosts(followedUserIds: Set<String>): List<VideoPost> =
+    emptyList()
+
+  suspend fun resolveVideoPlaybackMedia(
+    video: VideoPost,
+  ): Result<com.vynoza.app.data.service.ProtectedPlaybackMedia> {
+    val url =
+      video.playbackUrl?.trim()?.takeIf { it.isNotBlank() }
+        ?: return Result.failure(IllegalStateException("Video playback URL unavailable."))
+    return Result.success(
+      com.vynoza.app.data.service.ProtectedPlaybackMedia(
+        playbackUrl = url,
+        thumbnailUrl = null,
+        deliveryType = video.deliveryType,
+      )
+    )
+  }
 }
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class VideoRepository(
   private val db: FirebaseFirestore,
   private val auth: FirebaseAuth = Firebase.auth,
   private val pushDispatchScheduler: PushDispatchScheduler = NoOpPushDispatchScheduler,
+  private val mediaStorageService: MediaStorageService = CloudinaryMediaStorageService(),
+  private val installationIdProvider: suspend () -> String? = { null },
+  private val pushDispatchClient: PushDispatchClient = PushDispatchClient(),
 ) : VynozaVideoSource {
   constructor(context: Context) : this(
     db =
@@ -71,7 +137,12 @@ class VideoRepository(
         context.applicationContext.getString(R.string.firestore_database_id)
       ),
     pushDispatchScheduler = WorkManagerPushDispatchScheduler(context.applicationContext),
+    installationIdProvider = {
+      VynozaPreferencesProvider.get(context.applicationContext).getOrCreateInstallationId()
+    },
   )
+
+  private val playbackMediaCache = java.util.concurrent.ConcurrentHashMap<String, com.vynoza.app.data.service.ProtectedPlaybackMedia>()
 
   private fun requireUserId(): String =
     auth.currentUser?.uid
@@ -79,32 +150,137 @@ class VideoRepository(
 
   override fun observePublicFeed(): Flow<List<VideoPost>> = flow {
     val uid = requireUserId()
-    val path = "videos"
-    emitAll(
-      db.collection("videos")
-        .whereEqualTo("visibility", "public")
-        .limit(30)
-        .snapshots()
-        .map { snapshot ->
-          snapshot
-            .toObjects(
-              VideoPost::class.java,
-              DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
-            )
-            .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
+    val discoverableCreatorsFlow =
+      flow {
+        val workerFirst = fetchWorkerDiscoverCreatorIds(uid)
+        if (workerFirst != null) {
+          emit(workerFirst)
+          return@flow
         }
+        emitAll(
+          db.collection("users_public")
+            .whereEqualTo("discoverable", true)
+            .whereEqualTo("privateAccount", false)
+            .limit(30)
+            .snapshots()
+            .map { snapshot ->
+              snapshot.documents.mapNotNull { doc ->
+                val authorId = doc.getString("userId")?.takeIf { it.isNotBlank() } ?: doc.id
+                val isPrivate = doc.getBoolean("privateAccount") == true
+                if (authorId.isBlank() || isPrivate) null else authorId
+              }
+            }
+            .catch { error ->
+              val firestoreError =
+                generateSequence(error) { it.cause }
+                  .filterIsInstance<FirebaseFirestoreException>()
+                  .firstOrNull()
+              if (firestoreError == null && error is CancellationException) throw error
+              val workerCreators = fetchWorkerDiscoverCreatorIds(uid)
+              if (workerCreators != null) {
+                emit(workerCreators)
+              } else {
+                if (firestoreError?.code != FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                  val exceptionToLog = firestoreError ?: (error as? Exception)
+                  if (exceptionToLog != null && auth.currentUser?.uid == uid) {
+                    handleFirestoreError(exceptionToLog, OperationType.LIST, "users_public")
+                  }
+                }
+                emit(emptyList())
+              }
+            }
+        )
+      }
+
+    val followingIdsFlow =
+      db.collection("users")
+        .document(uid)
+        .collection("following")
+        .snapshots()
+        .map { snap -> snap.documents.mapTo(mutableSetOf()) { it.id }.toSet() }
         .catch { error ->
           val firestoreError =
             generateSequence(error) { it.cause }
               .filterIsInstance<FirebaseFirestoreException>()
               .firstOrNull()
           if (firestoreError == null && error is CancellationException) throw error
-          val exceptionToLog = firestoreError ?: (error as? Exception)
-          if (exceptionToLog != null && auth.currentUser?.uid == uid) {
-            handleFirestoreError(exceptionToLog, OperationType.LIST, path)
-          }
-          throw error
+          emit(emptySet())
         }
+
+    val blockedIdsFlow =
+      db.collection("users")
+        .document(uid)
+        .collection("blocked")
+        .snapshots()
+        .map { snap -> snap.documents.mapTo(mutableSetOf()) { it.id }.toSet() }
+        .catch { error ->
+          val firestoreError =
+            generateSequence(error) { it.cause }
+              .filterIsInstance<FirebaseFirestoreException>()
+              .firstOrNull()
+          if (firestoreError == null && error is CancellationException) throw error
+          emit(emptySet())
+        }
+
+    emitAll(
+      combine(discoverableCreatorsFlow, followingIdsFlow, blockedIdsFlow) { discoverableIds, followedIds, blockedIds ->
+        val eligibleAuthors = LinkedHashSet<String>()
+        eligibleAuthors.add(uid)
+        followedIds
+          .filter { it.isNotBlank() && it !in blockedIds }
+          .take(10)
+          .forEach { eligibleAuthors.add(it) }
+        discoverableIds
+          .filter { it.isNotBlank() && it !in blockedIds }
+          .forEach { authorId ->
+            if (eligibleAuthors.size < 25) {
+              eligibleAuthors.add(authorId)
+            }
+          }
+        eligibleAuthors.toList()
+      }.flatMapLatest { authorIds ->
+        if (authorIds.isEmpty()) {
+          flowOf(emptyList())
+        } else {
+          val perAuthorFlows =
+            authorIds.map { authorId ->
+              db.collection("videos")
+                .whereEqualTo("authorId", authorId)
+                .whereEqualTo("visibility", "public")
+                .limit(10)
+                .snapshots()
+                .map { snapshot ->
+                  snapshot.toObjects(
+                    VideoPost::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+                  )
+                }
+                .catch { error ->
+                  val firestoreError =
+                    generateSequence(error) { it.cause }
+                      .filterIsInstance<FirebaseFirestoreException>()
+                      .firstOrNull()
+                  if (firestoreError == null && error is CancellationException) throw error
+                  if (firestoreError?.code != FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                    val exceptionToLog = firestoreError ?: (error as? Exception)
+                    if (exceptionToLog != null && auth.currentUser?.uid == uid) {
+                      handleFirestoreError(exceptionToLog, OperationType.LIST, "videos")
+                    }
+                  }
+                  emit(emptyList())
+                }
+            }
+          combine(perAuthorFlows) { creatorLists ->
+            creatorLists
+              .asSequence()
+              .flatMap { it.asSequence() }
+              .distinctBy { it.id }
+              .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
+              .take(30)
+              .toList()
+          }
+        }
+      }
     )
   }
 
@@ -114,7 +290,7 @@ class VideoRepository(
     emitAll(
       db.collection("videos")
         .whereEqualTo("authorId", userId)
-        .limit(30)
+        .limit(50)
         .snapshots()
         .map { snapshot ->
           snapshot
@@ -139,15 +315,27 @@ class VideoRepository(
     )
   }
 
-  override fun observeUserPublicVideos(userId: String, limit: Long): Flow<List<VideoPost>> = flow {
+  override fun observeUserPublicVideos(userId: String, limit: Long): Flow<List<VideoPost>> =
+    observeUserVisibleVideos(userId = userId, includeFollowers = false, limit = limit)
+
+  override fun observeUserVisibleVideos(
+    userId: String,
+    includeFollowers: Boolean,
+    limit: Long,
+  ): Flow<List<VideoPost>> = flow {
     val uid = requireUserId()
     require(userId.isNotBlank()) { "User ID must not be blank." }
     val safeLimit = limit.coerceIn(1L, 120L)
     val path = "videos"
+    val baseQuery = db.collection("videos").whereEqualTo("authorId", userId)
+    val filteredQuery =
+      if (includeFollowers) {
+        baseQuery.whereIn("visibility", listOf("public", "followers"))
+      } else {
+        baseQuery.whereEqualTo("visibility", "public")
+      }
     emitAll(
-      db.collection("videos")
-        .whereEqualTo("authorId", userId)
-        .whereEqualTo("visibility", "public")
+      filteredQuery
         .limit(safeLimit)
         .snapshots()
         .map { snapshot ->
@@ -171,6 +359,34 @@ class VideoRepository(
           throw error
         }
     )
+  }
+
+  override suspend fun fetchFollowedUsersExclusivePosts(followedUserIds: Set<String>): List<VideoPost> {
+    if (followedUserIds.isEmpty()) return emptyList()
+    val uid = auth.currentUser?.uid ?: return emptyList()
+    return coroutineScope {
+      followedUserIds
+        .filter { it.isNotBlank() && it != uid }
+        .take(25)
+        .map { authorId ->
+          async {
+            runCatching {
+              db.collection("videos")
+                .whereEqualTo("authorId", authorId)
+                .whereEqualTo("visibility", "followers")
+                .limit(10)
+                .get()
+                .await()
+                .toObjects(
+                  VideoPost::class.java,
+                  DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+                )
+            }.getOrDefault(emptyList())
+          }
+        }
+        .awaitAll()
+        .flatten()
+    }
   }
 
   override fun observeLikedVideoIds(userId: String): Flow<Set<String>> = flow {
@@ -395,6 +611,14 @@ class VideoRepository(
     userId: String,
     videoId: String,
     text: String,
+  ): Result<VideoComment> =
+    addCommentReply(userId = userId, videoId = videoId, text = text, parentComment = null)
+
+  override suspend fun addCommentReply(
+    userId: String,
+    videoId: String,
+    text: String,
+    parentComment: VideoComment?,
   ): Result<VideoComment> {
     val commentId = "cmt_${UUID.randomUUID().toString().replace("-", "").take(24)}"
     val path = "videos/$videoId/comments/$commentId"
@@ -431,11 +655,92 @@ class VideoRepository(
           ?.trim()
           ?.takeIf { it.isNotEmpty() && it.length <= 500 }
 
+      val validParentId = parentComment?.id?.trim()?.takeIf { VALID_ID_REGEX.matches(it) }
+      val validReplyToUserId =
+        parentComment?.authorId?.trim()?.takeIf {
+          validParentId != null && VALID_ID_REGEX.matches(it) && it != uid
+        }
+      val validReplyToUsername =
+        parentComment?.authorUsername
+          ?.trim()
+          ?.lowercase()
+          ?.takeIf { validReplyToUserId != null && it.length in 3..30 && USERNAME_REGEX.matches(it) }
+
       val videoRef = db.collection("videos").document(videoId)
       val commentRef = videoRef.collection("comments").document(commentId)
+      val videoPreSnap = videoRef.get().await()
+      check(videoPreSnap.exists()) { "Video post was not found." }
+      val preAuthorId = videoPreSnap.getString("authorId").orEmpty()
+      val preVisibility = videoPreSnap.getString("visibility").orEmpty()
+      val preAuthorPrivate =
+        if (preAuthorId.isNotBlank() && preAuthorId != uid) {
+          runCatching {
+            db.collection("users_public").document(preAuthorId).get().await().getBoolean("privateAccount") == true
+          }.getOrDefault(false)
+        } else {
+          false
+        }
 
-      val outcome =
-        db.runTransaction { tx ->
+      suspend fun canRecipientViewVideoPreCheck(targetId: String): Boolean {
+        if (targetId.isBlank() || preAuthorId.isBlank()) return false
+        if (targetId == preAuthorId) return true
+        if (preVisibility == PostVisibility.ONLY_ME.wireValue) return false
+        val profileAccessible =
+          runCatching {
+            db.collection("users_public").document(targetId).get().await().exists()
+          }.getOrDefault(false)
+        if (!profileAccessible) return false
+        if (preVisibility == PostVisibility.FOLLOWERS.wireValue || preAuthorPrivate) {
+          return runCatching {
+            db.collection("users")
+              .document(preAuthorId)
+              .collection("followers")
+              .document(targetId)
+              .get()
+              .await()
+              .exists()
+          }.getOrDefault(false)
+        }
+        return true
+      }
+
+      val includeReplyNotification =
+        validReplyToUserId != null &&
+          validReplyToUserId != preAuthorId &&
+          canRecipientViewVideoPreCheck(validReplyToUserId)
+
+      // Firestore limits a transaction's security rule evaluation to 20 unique document reads:
+      // third-party reply + 1 mention = ~18 reads; no third-party reply + 2 mentions = ~18 reads.
+      val maxMentionsAllowed = if (includeReplyNotification) 1 else 2
+
+      val mentionUsernames = extractMentionUsernames(cleanText, authorUsername, validReplyToUsername)
+
+      val mentionTargets =
+        buildList {
+          val seenIds = mutableSetOf<String>()
+          for (handle in mentionUsernames) {
+            if (size >= maxMentionsAllowed) break
+            val targetId = resolveDiscoverableMentionUserId(handle) ?: continue
+            if (targetId == uid ||
+              targetId == validReplyToUserId ||
+              targetId == preAuthorId ||
+              targetId in seenIds
+            ) {
+              continue
+            }
+            if (canRecipientViewVideoPreCheck(targetId)) {
+              seenIds.add(targetId)
+              add(targetId to handle)
+            }
+          }
+        }
+
+      suspend fun runCommentTransaction(
+        withReplyNotification: Boolean,
+        verifiedMentions: List<Pair<String, String>>,
+      ): List<PushNotificationDispatchRequest> {
+        val mentionIds = verifiedMentions.map { it.first }
+        return db.runTransaction { tx ->
           // Firestore transactions require all reads before any writes.
           val videoSnap = tx.get(videoRef)
           check(videoSnap.exists()) { "Video post was not found." }
@@ -449,6 +754,10 @@ class VideoRepository(
               "authorUsername" to authorUsername,
               "authorDisplayName" to authorDisplayName,
               "authorAvatarUrl" to authorAvatarUrl,
+              "parentCommentId" to validParentId,
+              "replyToUserId" to validReplyToUserId,
+              "replyToUsername" to validReplyToUsername,
+              "mentionedUserIds" to mentionIds.takeIf { it.isNotEmpty() },
               "text" to cleanText,
               "createdAt" to FieldValue.serverTimestamp(),
             ).filterValues { it != null }
@@ -463,46 +772,134 @@ class VideoRepository(
             ),
           )
 
-          val createdNotifId =
-            if (authorId.isNotBlank() && authorId != uid) {
-              val notifRef =
-                db.collection("users")
-                  .document(authorId)
-                  .collection("notifications")
-                  .document()
-              tx.set(
-                notifRef,
-                mapOf(
-                  "recipientId" to authorId,
-                  "actorId" to uid,
-                  "actorUsername" to authorUsername,
-                  "type" to "comment",
-                  "targetVideoId" to videoId,
-                  "targetCommentId" to commentId,
-                  "message" to "@$authorUsername commented: ${cleanText.take(80)}".take(240),
-                  "read" to false,
-                  "createdAt" to FieldValue.serverTimestamp(),
-                ),
-              )
-              notifRef.id
-            } else {
-              null
-            }
-          authorId to createdNotifId
-        }.await()
+          val dispatches = mutableListOf<PushNotificationDispatchRequest>()
 
-      val videoAuthorId = outcome.first
-      val notificationId = outcome.second
-      if (notificationId != null && videoAuthorId.isNotBlank()) {
-        pushDispatchScheduler.schedule(
-          PushNotificationDispatchRequest(
-            notificationId = notificationId,
-            type = "comment",
-            recipientId = videoAuthorId,
-            targetVideoId = videoId,
-            targetCommentId = commentId,
+          if (authorId.isNotBlank() && authorId != uid) {
+            val notifRef =
+              db.collection("users")
+                .document(authorId)
+                .collection("notifications")
+                .document()
+            tx.set(
+              notifRef,
+              mapOf(
+                "recipientId" to authorId,
+                "actorId" to uid,
+                "actorUsername" to authorUsername,
+                "type" to "comment",
+                "targetVideoId" to videoId,
+                "targetCommentId" to commentId,
+                "message" to "@$authorUsername commented: ${cleanText.take(80)}".take(240),
+                "read" to false,
+                "createdAt" to FieldValue.serverTimestamp(),
+              ),
+            )
+            dispatches.add(
+              PushNotificationDispatchRequest(
+                notificationId = notifRef.id,
+                type = "comment",
+                recipientId = authorId,
+                targetVideoId = videoId,
+                targetCommentId = commentId,
+              )
+            )
+          }
+
+          if (withReplyNotification && validReplyToUserId != null && validReplyToUserId != authorId) {
+            val replyNotifRef =
+              db.collection("users")
+                .document(validReplyToUserId)
+                .collection("notifications")
+                .document()
+            tx.set(
+              replyNotifRef,
+              mapOf(
+                "recipientId" to validReplyToUserId,
+                "actorId" to uid,
+                "actorUsername" to authorUsername,
+                "type" to "reply",
+                "targetVideoId" to videoId,
+                "targetCommentId" to commentId,
+                "message" to "@$authorUsername replied: ${cleanText.take(80)}".take(240),
+                "read" to false,
+                "createdAt" to FieldValue.serverTimestamp(),
+              ),
+            )
+            dispatches.add(
+              PushNotificationDispatchRequest(
+                notificationId = replyNotifRef.id,
+                type = "reply",
+                recipientId = validReplyToUserId,
+                targetVideoId = videoId,
+                targetCommentId = commentId,
+              )
+            )
+          }
+
+          if (authorId == preAuthorId) {
+            val mentionNotifId = "mention_$commentId"
+            verifiedMentions
+              .filter { (targetId, _) -> targetId != authorId }
+              .forEach { (targetId, _) ->
+                val mentionNotifRef =
+                  db.collection("users")
+                    .document(targetId)
+                    .collection("notifications")
+                    .document(mentionNotifId)
+                tx.set(
+                  mentionNotifRef,
+                  mapOf(
+                    "recipientId" to targetId,
+                    "actorId" to uid,
+                    "actorUsername" to authorUsername,
+                    "type" to "mention",
+                    "targetVideoId" to videoId,
+                    "targetCommentId" to commentId,
+                    "message" to "@$authorUsername mentioned you: ${cleanText.take(80)}".take(240),
+                    "read" to false,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                  ),
+                )
+                dispatches.add(
+                  PushNotificationDispatchRequest(
+                    notificationId = mentionNotifId,
+                    type = "mention",
+                    recipientId = targetId,
+                    targetVideoId = videoId,
+                    targetCommentId = commentId,
+                  )
+                )
+              }
+          }
+
+          dispatches
+        }.await()
+      }
+
+      var persistedMentionIds = mentionTargets.map { it.first }
+      val scheduledDispatches =
+        try {
+          runCommentTransaction(
+            withReplyNotification = includeReplyNotification,
+            verifiedMentions = mentionTargets,
           )
-        )
+        } catch (err: FirebaseFirestoreException) {
+          if (err.code == FirebaseFirestoreException.Code.PERMISSION_DENIED &&
+            (includeReplyNotification || mentionTargets.isNotEmpty())
+          ) {
+            // If an author-side block made an optional reply/mention recipient ineligible, preserve the comment itself.
+            persistedMentionIds = emptyList()
+            runCommentTransaction(
+              withReplyNotification = false,
+              verifiedMentions = emptyList(),
+            )
+          } else {
+            throw err
+          }
+        }
+
+      scheduledDispatches.forEach { dispatchRequest ->
+        pushDispatchScheduler.schedule(dispatchRequest)
       }
 
       Result.success(
@@ -513,6 +910,10 @@ class VideoRepository(
           authorUsername = authorUsername,
           authorDisplayName = authorDisplayName,
           authorAvatarUrl = authorAvatarUrl,
+          parentCommentId = validParentId,
+          replyToUserId = validReplyToUserId,
+          replyToUsername = validReplyToUsername,
+          mentionedUserIds = persistedMentionIds,
           text = cleanText,
           createdAt = Timestamp.now(),
         )
@@ -703,6 +1104,238 @@ class VideoRepository(
     }
   }
 
+  override suspend fun updateVideoPost(
+    userId: String,
+    videoId: String,
+    caption: String,
+    visibility: String,
+  ): Result<Unit> {
+    val path = "videos/$videoId"
+    return try {
+      val uid = requireUserId()
+      check(uid == userId) { "You can only edit your own posts." }
+      require(videoId.length in 1..128 && VALID_ID_REGEX.matches(videoId)) {
+        "Invalid video ID."
+      }
+      val cleanCaption = caption.trim()
+      val cleanVisibility = PostVisibility.fromWire(visibility.trim().lowercase()).wireValue
+      require(cleanCaption.length <= 300) {
+        "Caption and hashtags must be 300 characters or fewer."
+      }
+
+      val videoRef = db.collection("videos").document(videoId)
+      db.runTransaction { tx ->
+        val snap = tx.get(videoRef)
+        check(snap.exists()) { "Post was not found." }
+        check(snap.getString("authorId") == uid) { "You can only edit your own posts." }
+        tx.update(
+          videoRef,
+          mapOf(
+            "caption" to cleanCaption,
+            "visibility" to cleanVisibility,
+            "updatedAt" to FieldValue.serverTimestamp(),
+          ),
+        )
+      }.await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, path)
+      Result.failure(e)
+    }
+  }
+
+  override suspend fun deleteVideoPostWithCleanup(
+    userId: String,
+    videoId: String,
+    workerBaseUrl: String,
+  ): Result<Unit> {
+    val path = "videos/$videoId"
+    return try {
+      val uid = requireUserId()
+      check(uid == userId) { "Cannot delete another creator's video." }
+      require(videoId.length in 1..128 && VALID_ID_REGEX.matches(videoId)) {
+        "Invalid video ID."
+      }
+
+      val videoRef = db.collection("videos").document(videoId)
+      val videoSnap = videoRef.get().await()
+      check(videoSnap.exists()) { "Post was not found." }
+      check(videoSnap.getString("authorId") == uid) { "Cannot delete another creator's video." }
+
+      val storagePath = videoSnap.getString("storagePath")?.trim().orEmpty()
+      if (storagePath.isNotBlank()) {
+        runCatching {
+          val idToken = auth.currentUser?.getIdToken(false)?.await()?.token?.trim().orEmpty()
+          val installationId = runCatching { installationIdProvider() }.getOrNull()
+          if (idToken.isNotBlank()) {
+            mediaStorageService.deleteRemoteVideoMedia(
+              workerBaseUrl = workerBaseUrl,
+              firebaseIdToken = idToken,
+              videoId = videoId,
+              publicId = storagePath,
+              installationId = installationId,
+            )
+          }
+        }
+      }
+
+      val likesDocs = videoRef.collection("likes").limit(200).get().await().documents
+      val commentsDocs = videoRef.collection("comments").limit(250).get().await().documents
+      val profileRef = db.collection("users_public").document(uid)
+      val userLikedRef = db.collection("users").document(uid).collection("liked_videos").document(videoId)
+      val userSavedRef = db.collection("users").document(uid).collection("saved_videos").document(videoId)
+
+      db.runTransaction { tx ->
+        val profileSnap = tx.get(profileRef)
+        val userLikedSnap = tx.get(userLikedRef)
+        val userSavedSnap = tx.get(userSavedRef)
+
+        likesDocs.forEach { doc -> tx.delete(doc.reference) }
+        commentsDocs.forEach { doc -> tx.delete(doc.reference) }
+        if (userLikedSnap.exists()) tx.delete(userLikedRef)
+        if (userSavedSnap.exists()) tx.delete(userSavedRef)
+        tx.delete(videoRef)
+
+        if (profileSnap.exists()) {
+          val currentCount = (profileSnap.getLong("videosCount") ?: 0L).coerceAtLeast(0L)
+          if (currentCount > 0L) {
+            tx.update(
+              profileRef,
+              mapOf(
+                "videosCount" to (currentCount - 1L),
+                "updatedAt" to FieldValue.serverTimestamp(),
+              ),
+            )
+          }
+        }
+      }.await()
+
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.DELETE, path)
+      Result.failure(e)
+    }
+  }
+
+  override suspend fun resolveVideoPlaybackMedia(
+    video: VideoPost,
+  ): Result<com.vynoza.app.data.service.ProtectedPlaybackMedia> {
+    val uid = auth.currentUser?.uid.orEmpty()
+    val directUrl = video.playbackUrl?.trim()?.takeIf { it.isNotBlank() }
+    if (directUrl != null && video.deliveryType != "authenticated") {
+      return Result.success(
+        com.vynoza.app.data.service.ProtectedPlaybackMedia(
+          playbackUrl = directUrl,
+          thumbnailUrl = null,
+          deliveryType = video.deliveryType,
+        )
+      )
+    }
+    if (uid.isBlank() || video.id.isBlank()) {
+      return Result.failure(IllegalStateException("Video playback URL unavailable."))
+    }
+    val cacheKey = "$uid:${video.id}:${video.deliveryType}"
+    playbackMediaCache[cacheKey]?.let { return Result.success(it) }
+
+    return try {
+      val idToken = auth.currentUser?.getIdToken(false)?.await()?.token?.trim().orEmpty()
+      val installationId = runCatching { installationIdProvider() }.getOrNull()
+      val result =
+        mediaStorageService.resolveProtectedPlaybackMedia(
+          workerBaseUrl = BuildConfig.VYNOZA_PUSH_WORKER_URL,
+          firebaseIdToken = idToken,
+          videoId = video.id,
+          installationId = installationId,
+        )
+      result.onSuccess { media ->
+        playbackMediaCache[cacheKey] = media
+      }
+      result
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      Result.failure(e)
+    }
+  }
+
+  internal suspend fun resolveDiscoverableMentionUserId(
+    handle: String,
+    workerBaseUrl: String = BuildConfig.VYNOZA_PUSH_WORKER_URL,
+    idTokenOverride: String? = null,
+  ): String? {
+    val clean = handle.trim().removePrefix("@").lowercase()
+    if (clean.length !in 3..30 || !USERNAME_REGEX.matches(clean)) return null
+    val workerUrl = PushDispatchClient.resolveConfiguredWorkerUrl(workerBaseUrl)
+    if (workerUrl != null) {
+      val idToken =
+        idTokenOverride?.trim()
+          ?: runCatching { auth.currentUser?.getIdToken(false)?.await()?.token?.trim().orEmpty() }.getOrDefault("")
+      val installationId = runCatching { installationIdProvider() }.getOrNull()
+      val rawBody =
+        if (idToken.isNotBlank()) {
+          kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            pushDispatchClient.lookupDiscoverableUsername(
+              workerBaseUrl = workerUrl,
+              firebaseIdToken = idToken,
+              username = clean,
+              installationId = installationId,
+            )
+          }
+        } else {
+          null
+        }
+      if (rawBody != null) {
+        val creator = runCatching { org.json.JSONObject(rawBody).optJSONObject("creator") }.getOrNull()
+        return creator?.optString("userId", "")?.trim()?.takeIf { it.isNotBlank() }
+      }
+    }
+
+    return runCatching<String?> {
+      val snap =
+        db.collection("users_public")
+          .whereEqualTo("discoverable", true)
+          .whereEqualTo("privateAccount", false)
+          .whereEqualTo("username", clean)
+          .limit(1)
+          .get()
+          .await()
+      val doc = snap.documents.firstOrNull() ?: return@runCatching null
+      doc.getString("userId")?.takeIf { it.isNotBlank() } ?: doc.id
+    }.getOrNull()
+  }
+
+  private suspend fun fetchWorkerDiscoverCreatorIds(uid: String): List<String>? {
+    if (auth.currentUser?.uid != uid) return null
+    val workerUrl = PushDispatchClient.resolveConfiguredWorkerUrl(BuildConfig.VYNOZA_PUSH_WORKER_URL)
+      ?: return null
+    return runCatching<List<String>?> {
+      val idToken = auth.currentUser?.getIdToken(false)?.await()?.token?.trim().orEmpty()
+      val installationId = runCatching { installationIdProvider() }.getOrNull()
+      val body =
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+          pushDispatchClient.fetchDiscoverCreators(
+            workerBaseUrl = workerUrl,
+            firebaseIdToken = idToken,
+            installationId = installationId,
+          )
+        } ?: return@runCatching null
+      val json = org.json.JSONObject(body)
+      val arr = json.optJSONArray("creators") ?: return@runCatching emptyList<String>()
+      buildList {
+        for (i in 0 until arr.length()) {
+          val obj = arr.optJSONObject(i) ?: continue
+          val creatorId = obj.optString("userId", "").trim()
+          val isPrivate = obj.optBoolean("privateAccount", false)
+          if (creatorId.isNotBlank() && !isPrivate) add(creatorId)
+        }
+      }
+    }.getOrNull()
+  }
+
   suspend fun publishVideoPost(
     userId: String,
     caption: String,
@@ -710,6 +1343,7 @@ class VideoRepository(
     secureUrl: String,
     publicId: String,
     userRepository: UserRepository? = null,
+    deliveryType: String = "upload",
   ): Result<String> {
     val videoId = "vid_${UUID.randomUUID().toString().replace("-", "").take(24)}"
     val path = "videos/$videoId"
@@ -721,13 +1355,20 @@ class VideoRepository(
       val cleanVisibility = visibility.trim().lowercase()
       val cleanUrl = secureUrl.trim()
       val cleanPublicId = publicId.trim()
+      val cleanDeliveryType = if (deliveryType == "authenticated") "authenticated" else "upload"
 
       require(cleanCaption.length <= 300) { "Caption must be 300 characters or fewer." }
-      require(cleanVisibility == "public" || cleanVisibility == "private") {
-        "Visibility must be public or private."
+      require(
+        cleanVisibility == PostVisibility.EVERYONE.wireValue ||
+          cleanVisibility == PostVisibility.FOLLOWERS.wireValue ||
+          cleanVisibility == PostVisibility.ONLY_ME.wireValue
+      ) {
+        "Visibility must be public, followers, or private."
       }
-      require(cleanUrl.startsWith("https://") && cleanUrl.length in 1..500) {
-        "Invalid Cloudinary secure_url."
+      if (cleanDeliveryType != "authenticated") {
+        require(cleanUrl.startsWith("https://") && cleanUrl.length in 1..500) {
+          "Invalid Cloudinary secure_url."
+        }
       }
       require(cleanPublicId.isNotEmpty() && cleanPublicId.length <= 500) {
         "Invalid Cloudinary public_id."
@@ -753,20 +1394,23 @@ class VideoRepository(
 
       val videoRef = db.collection("videos").document(videoId)
       val videoPayload =
-        mapOf(
-          "authorId" to uid,
-          "authorUsername" to authorUsername,
-          "caption" to cleanCaption,
-          "visibility" to cleanVisibility,
-          "status" to "ready",
-          "storagePath" to cleanPublicId,
-          "playbackUrl" to cleanUrl,
-          "likesCount" to 0L,
-          "commentsCount" to 0L,
-          "sharesCount" to 0L,
-          "createdAt" to FieldValue.serverTimestamp(),
-          "updatedAt" to FieldValue.serverTimestamp(),
-        )
+        buildMap<String, Any> {
+          put("authorId", uid)
+          put("authorUsername", authorUsername)
+          put("caption", cleanCaption)
+          put("visibility", cleanVisibility)
+          put("status", "ready")
+          put("deliveryType", cleanDeliveryType)
+          put("storagePath", cleanPublicId)
+          if (cleanDeliveryType != "authenticated") {
+            put("playbackUrl", cleanUrl)
+          }
+          put("likesCount", 0L)
+          put("commentsCount", 0L)
+          put("sharesCount", 0L)
+          put("createdAt", FieldValue.serverTimestamp())
+          put("updatedAt", FieldValue.serverTimestamp())
+        }
 
       val batch = db.batch()
       batch.set(videoRef, videoPayload)
@@ -787,25 +1431,26 @@ class VideoRepository(
     }
   }
 
-  suspend fun deleteVideoPost(userId: String, videoId: String): Result<Unit> {
-    val path = "videos/$videoId"
-    return try {
-      val uid = requireUserId()
-      check(uid == userId) { "Cannot delete another creator's video." }
-      require(videoId.isNotBlank()) { "Video ID must not be blank." }
-      db.collection("videos").document(videoId).delete().await()
-      Result.success(Unit)
-    } catch (e: CancellationException) {
-      throw e
-    } catch (e: Exception) {
-      handleFirestoreError(e, OperationType.DELETE, path)
-      Result.failure(e)
-    }
-  }
+  suspend fun deleteVideoPost(userId: String, videoId: String): Result<Unit> =
+    deleteVideoPostWithCleanup(userId = userId, videoId = videoId)
 
-  private companion object {
+  internal companion object {
     const val MAX_COMMENT_LENGTH = 500
     val VALID_ID_REGEX = Regex("^[a-zA-Z0-9_\\-]+$")
     val USERNAME_REGEX = Regex("^[a-z0-9_.]+$")
+    val MENTION_REGEX = Regex("(?:^|[^a-z0-9_.])@([a-z0-9_.]{3,30})", RegexOption.IGNORE_CASE)
+
+    internal fun extractMentionUsernames(
+      text: String,
+      authorUsername: String = "",
+      replyToUsername: String? = null,
+    ): List<String> =
+      MENTION_REGEX.findAll(text)
+        .map { it.groupValues[1].lowercase().trimEnd('.') }
+        .filter { it.length >= 3 && USERNAME_REGEX.matches(it) }
+        .filter { it != authorUsername && it != replyToUsername }
+        .distinct()
+        .take(3)
+        .toList()
   }
 }

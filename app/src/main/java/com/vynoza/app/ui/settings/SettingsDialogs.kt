@@ -25,12 +25,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.DeleteSweep
-import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Security
-import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
@@ -60,10 +57,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.vynoza.app.BuildConfig
 import com.vynoza.app.R
-import com.vynoza.app.core.model.UserPublicProfile
 import com.vynoza.app.data.preferences.VynozaAppPreferences
 import com.vynoza.app.data.update.GitHubAppUpdateRepository
-import com.vynoza.app.ui.components.launchProfileShareSheet
 import com.vynoza.app.ui.theme.VynozaBorderSubtle
 import com.vynoza.app.ui.theme.VynozaError
 import com.vynoza.app.ui.theme.VynozaLavenderSoft
@@ -72,91 +67,6 @@ import com.vynoza.app.ui.theme.VynozaSuccess
 import com.vynoza.app.ui.theme.VynozaSurfaceDeep
 import com.vynoza.app.ui.theme.VynozaSurfaceElevated
 import com.vynoza.app.ui.theme.VynozaVioletContainer
-
-@Composable
-internal fun AccountSettingsDialog(
-  profile: UserPublicProfile?,
-  accountEmail: String?,
-  isSendingPasswordReset: Boolean,
-  accountActionMessage: String?,
-  accountActionIsError: Boolean,
-  onSendPasswordReset: (String?) -> Unit,
-  onDismiss: () -> Unit,
-) {
-  val context = LocalContext.current
-  val emailDisplay = accountEmail?.takeIf { it.isNotBlank() } ?: "Signed-in Firebase Account"
-  val handleDisplay = profile?.username?.takeIf { it.isNotBlank() }?.let { "@$it" } ?: "@vynoza"
-
-  AlertDialog(
-    onDismissRequest = onDismiss,
-    containerColor = VynozaSurfaceElevated,
-    modifier = Modifier.testTag("settings_account_dialog"),
-    icon = { DialogHeaderIcon(Icons.Rounded.Person) },
-    title = {
-      Text(
-        text = stringResource(R.string.settings_account_title),
-        style = MaterialTheme.typography.titleLarge,
-        color = MaterialTheme.colorScheme.onSurface,
-      )
-    },
-    text = {
-      Column(
-        modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-      ) {
-        InfoDetailRow(label = "Display Name", value = profile?.displayName ?: "Vynoza Creator")
-        InfoDetailRow(label = "Handle", value = handleDisplay)
-        InfoDetailRow(label = "Email", value = emailDisplay)
-        InfoDetailRow(label = "Authentication", value = "Firebase Email & Password")
-
-        if (profile != null) {
-          OutlinedButton(
-            onClick = { launchProfileShareSheet(context, profile) },
-            shape = RoundedCornerShape(14.dp),
-            border = BorderStroke(1.dp, VynozaBorderSubtle),
-            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("settings_share_profile_button"),
-          ) {
-            Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(modifier = Modifier.size(8.dp))
-            Text(stringResource(R.string.share_profile))
-          }
-        }
-
-        if (!accountEmail.isNullOrBlank()) {
-          Button(
-            onClick = { onSendPasswordReset(accountEmail) },
-            enabled = !isSendingPasswordReset,
-            shape = RoundedCornerShape(14.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = VynozaPurplePrimary),
-            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("settings_password_reset_button"),
-          ) {
-            if (isSendingPasswordReset) {
-              CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-            } else {
-              Icon(Icons.Rounded.Email, contentDescription = null, modifier = Modifier.size(18.dp))
-              Spacer(modifier = Modifier.size(8.dp))
-              Text("Send Password Reset Email")
-            }
-          }
-        }
-
-        if (!accountActionMessage.isNullOrBlank()) {
-          Text(
-            text = accountActionMessage,
-            style = MaterialTheme.typography.bodySmall,
-            color = if (accountActionIsError) VynozaError else VynozaSuccess,
-            modifier = Modifier.testTag("settings_account_status_message"),
-          )
-        }
-      }
-    },
-    confirmButton = {
-      TextButton(onClick = onDismiss, modifier = Modifier.testTag("settings_dialog_close_button")) {
-        Text(stringResource(R.string.dismiss))
-      }
-    },
-  )
-}
 
 @Composable
 internal fun PrivacySecurityDialog(
@@ -194,7 +104,7 @@ internal fun PrivacySecurityDialog(
         )
         InfoDetailRow(
           label = "Post Visibility",
-          value = "Choose Public or Private in Video Editor before publishing any post.",
+          value = "Choose Everyone, Followers, or Only me in Video Editor or Manage Posts.",
         )
         InfoDetailRow(
           label = "Music Licensing Safety",

@@ -11,6 +11,7 @@ import com.vynoza.app.core.model.VideoPost
 import com.vynoza.app.data.repository.UserRepository
 import com.vynoza.app.data.repository.VynozaUserSource
 import com.vynoza.app.data.repository.VynozaVideoSource
+import com.vynoza.app.data.service.ProtectedPlaybackMedia
 import com.vynoza.app.ui.components.VideoCommentsDelegate
 import com.vynoza.app.ui.components.VideoCommentsUiState
 import kotlinx.coroutines.CancellationException
@@ -21,7 +22,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -33,6 +36,8 @@ data class PublicProfileUiData(
   val publicVideosCount: Long = 0L,
   val isFollowing: Boolean = false,
   val isOwnProfile: Boolean = false,
+  val isPrivateRestricted: Boolean = false,
+  val isBlocked: Boolean = false,
   val likedVideoIds: Set<String> = emptySet(),
   val savedVideoIds: Set<String> = emptySet(),
   val currentUsername: String? = null,
@@ -54,6 +59,9 @@ class PublicProfileViewModel(
 
   private val _isFollowInFlight = MutableStateFlow(false)
   val isFollowInFlight: StateFlow<Boolean> = _isFollowInFlight.asStateFlow()
+
+  private val _isBlockInFlight = MutableStateFlow(false)
+  val isBlockInFlight: StateFlow<Boolean> = _isBlockInFlight.asStateFlow()
 
   private val _optimisticFollowOverride = MutableStateFlow<Boolean?>(null)
 
@@ -79,32 +87,112 @@ class PublicProfileViewModel(
     )
   val commentsState: StateFlow<VideoCommentsUiState> = commentsDelegate.uiState
 
-  private val paginatedPublicVideos =
-    combine(_videoLimit, _refreshCounter) { limit, _ -> limit }
-      .flatMapLatest { limit ->
-        videoRepository
-          .observeUserPublicVideos(userId = targetUserId, limit = limit)
-          .map { videos ->
-            _isLoadingMore.value = false
-            videos to limit
+  private val observedProfile =
+    _refreshCounter.flatMapLatest {
+      userRepository
+        .observePublicProfile(targetUserId)
+        .catch { error ->
+          val firestoreError =
+            generateSequence(error) { it.cause }
+              .filterIsInstance<FirebaseFirestoreException>()
+              .firstOrNull()
+          if (firestoreError == null && error is CancellationException) throw error
+          if (firestoreError?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+            emit(null)
+          } else {
+            throw error
           }
+        }
+    }
+
+  private val observedAccessState =
+    combine(
+      observedProfile,
+      userRepository.observeFollowing(currentUserId),
+      userRepository.observeBlockedUsers(currentUserId),
+    ) { profile, followingEdges, blockedUsers ->
+      val isOwn = targetUserId == currentUserId
+      val isBlocked = !isOwn && blockedUsers.any { it.blockedUserId == targetUserId }
+      val persistedFollowing = !isBlocked && followingEdges.any { it.targetUserId == targetUserId }
+      val isPrivateRestricted =
+        profile != null && !isOwn && !isBlocked && profile.privateAccount && !persistedFollowing
+      val canReadDetails = profile != null && !isBlocked && !isPrivateRestricted
+      Triple(profile, canReadDetails, isOwn || persistedFollowing)
+    }.distinctUntilChanged()
+
+  private val paginatedVisibleVideos =
+    combine(
+      _videoLimit,
+      _refreshCounter,
+      observedAccessState,
+    ) { limit, _, (_, canReadDetails, includeFollowers) ->
+      Triple(limit, canReadDetails, includeFollowers)
+    }
+      .flatMapLatest { (limit, canReadDetails, includeFollowers) ->
+        if (!canReadDetails) {
+          flowOf(emptyList<VideoPost>() to limit)
+        } else {
+          videoRepository
+            .observeUserVisibleVideos(
+              userId = targetUserId,
+              includeFollowers = includeFollowers,
+              limit = limit,
+            )
+            .map { videos ->
+              _isLoadingMore.value = false
+              videos to limit
+            }
+            .catch { error ->
+              val firestoreError =
+                generateSequence(error) { it.cause }
+                  .filterIsInstance<FirebaseFirestoreException>()
+                  .firstOrNull()
+              if (firestoreError == null && error is CancellationException) throw error
+              if (firestoreError?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+                _isLoadingMore.value = false
+                emit(emptyList<VideoPost>() to limit)
+              } else {
+                throw error
+              }
+            }
+        }
       }
 
-  private val observedProfileAndFollowers =
-    _refreshCounter.flatMapLatest {
-      combine(
-        userRepository.observePublicProfile(targetUserId),
-        userRepository.observeFollowers(targetUserId),
-      ) { profile, followers ->
-        profile to followers
+  private val observedFollowers =
+    observedAccessState.flatMapLatest { (_, canReadDetails, _) ->
+      if (!canReadDetails) {
+        flowOf(emptyList())
+      } else {
+        userRepository
+          .observeFollowers(targetUserId)
+          .catch { error ->
+            val firestoreError =
+              generateSequence(error) { it.cause }
+                .filterIsInstance<FirebaseFirestoreException>()
+                .firstOrNull()
+            if (firestoreError == null && error is CancellationException) throw error
+            if (firestoreError?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+              emit(emptyList())
+            } else {
+              throw error
+            }
+          }
       }
+    }
+
+  private val observedProfileAndFollowers =
+    combine(
+      observedProfile,
+      observedFollowers,
+    ) { profile, followers ->
+      profile to followers
     }
 
   val publicProfileState: StateFlow<UiState<PublicProfileUiData>> =
     combine(
       combine(
         observedProfileAndFollowers,
-        paginatedPublicVideos,
+        paginatedVisibleVideos,
         _isLoadingMore,
       ) { profileAndFollowers, videosAndLimit, isLoadingMore ->
         Triple(profileAndFollowers, videosAndLimit, isLoadingMore)
@@ -113,8 +201,9 @@ class PublicProfileViewModel(
         userRepository.observeFollowing(currentUserId),
         _optimisticFollowOverride,
         userRepository.observePublicProfile(currentUserId),
-      ) { followingEdges, followOverride, myProfile ->
-        Triple(followingEdges, followOverride, myProfile)
+        userRepository.observeBlockedUsers(currentUserId),
+      ) { followingEdges, followOverride, myProfile, blockedUsers ->
+        listOf(followingEdges, followOverride, myProfile, blockedUsers)
       },
       combine(
         videoRepository.observeLikedVideoIds(currentUserId),
@@ -127,21 +216,31 @@ class PublicProfileViewModel(
         }
         likedIds to effectiveSaved.toSet()
       },
-    ) { (profileAndFollowers, videosAndLimit, isLoadingMore), (followingEdges, followOverride, myProfile), (likedIds, savedIds) ->
+    ) { (profileAndFollowers, videosAndLimit, isLoadingMore), socialBundle, (likedIds, savedIds) ->
+      @Suppress("UNCHECKED_CAST")
+      val followingEdges = socialBundle[0] as List<com.vynoza.app.core.model.FollowEdge>
+      val followOverride = socialBundle[1] as Boolean?
+      val myProfile = socialBundle[2] as UserPublicProfile?
+      @Suppress("UNCHECKED_CAST")
+      val blockedUsers = socialBundle[3] as List<com.vynoza.app.core.model.BlockedAccount>
+
       val (profile, followers) = profileAndFollowers
       if (profile == null) {
         UiState.Error("This creator profile is unavailable.")
       } else {
         val (videos, activeLimit) = videosAndLimit
         val isOwnProfile = targetUserId == currentUserId
-        val persistedFollowing = followingEdges.any { it.targetUserId == targetUserId }
-        val effectiveFollowing = if (isOwnProfile) false else (followOverride ?: persistedFollowing)
-        val canLoadMore = videos.size.toLong() >= activeLimit && activeLimit < MAX_VIDEO_LIMIT
+        val isBlocked = !isOwnProfile && blockedUsers.any { it.blockedUserId == targetUserId }
+        val persistedFollowing = !isBlocked && followingEdges.any { it.targetUserId == targetUserId }
+        val effectiveFollowing = if (isOwnProfile || isBlocked) false else (followOverride ?: persistedFollowing)
+        val isPrivateRestricted = !isOwnProfile && !isBlocked && profile.privateAccount && !persistedFollowing
+        val visibleVideos = if (isBlocked || isPrivateRestricted) emptyList() else videos
+        val canLoadMore = !isBlocked && !isPrivateRestricted && visibleVideos.size.toLong() >= activeLimit && activeLimit < MAX_VIDEO_LIMIT
         val publicVideosCount =
           if (!canLoadMore) {
-            videos.size.toLong()
+            visibleVideos.size.toLong()
           } else {
-            profile.videosCount.coerceAtLeast(videos.size.toLong())
+            profile.videosCount.coerceAtLeast(visibleVideos.size.toLong())
           }
         val effectiveFollowersCount = maxOf(profile.followersCount, followers.size.toLong())
 
@@ -149,10 +248,12 @@ class PublicProfileViewModel(
           PublicProfileUiData(
             profile = profile,
             followersCount = effectiveFollowersCount,
-            videos = videos,
+            videos = visibleVideos,
             publicVideosCount = publicVideosCount,
             isFollowing = effectiveFollowing,
             isOwnProfile = isOwnProfile,
+            isPrivateRestricted = isPrivateRestricted,
+            isBlocked = isBlocked,
             likedVideoIds = likedIds,
             savedVideoIds = savedIds,
             currentUsername = myProfile?.username,
@@ -286,6 +387,40 @@ class PublicProfileViewModel(
     }
   }
 
+  fun blockTargetUser() {
+    val currentData = (publicProfileState.value as? UiState.Success)?.data ?: return
+    if (currentData.isOwnProfile || _isBlockInFlight.value) return
+    _isBlockInFlight.value = true
+    _actionError.value = null
+    viewModelScope.launch {
+      try {
+        userRepository.blockUser(currentUserId = currentUserId, target = currentData.profile)
+          .onFailure { err ->
+            _actionError.value = err.localizedMessage ?: "Unable to block user right now."
+          }
+      } finally {
+        _isBlockInFlight.value = false
+      }
+    }
+  }
+
+  fun unblockTargetUser() {
+    val currentData = (publicProfileState.value as? UiState.Success)?.data ?: return
+    if (currentData.isOwnProfile || _isBlockInFlight.value) return
+    _isBlockInFlight.value = true
+    _actionError.value = null
+    viewModelScope.launch {
+      try {
+        userRepository.unblockUser(currentUserId = currentUserId, targetUserId = currentData.profile.userId)
+          .onFailure { err ->
+            _actionError.value = err.localizedMessage ?: "Unable to unblock user right now."
+          }
+      } finally {
+        _isBlockInFlight.value = false
+      }
+    }
+  }
+
   fun clearActionError() {
     _actionError.value = null
   }
@@ -294,6 +429,9 @@ class PublicProfileViewModel(
     _actionError.value = message
   }
 
+  suspend fun resolveVideoPlaybackMedia(video: VideoPost): ProtectedPlaybackMedia? =
+    videoRepository.resolveVideoPlaybackMedia(video).getOrNull()
+
   fun openComments(videoId: String) = commentsDelegate.openComments(videoId)
 
   fun closeComments() = commentsDelegate.closeComments()
@@ -301,6 +439,10 @@ class PublicProfileViewModel(
   fun retryLoadComments() = commentsDelegate.retryLoad()
 
   fun onCommentDraftChanged(text: String) = commentsDelegate.onDraftChanged(text)
+
+  fun startReplyToComment(comment: VideoComment) = commentsDelegate.startReply(comment)
+
+  fun cancelCommentReply() = commentsDelegate.cancelReply()
 
   fun submitComment() = commentsDelegate.submitComment()
 

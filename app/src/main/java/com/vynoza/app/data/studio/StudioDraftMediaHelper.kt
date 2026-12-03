@@ -51,9 +51,10 @@ object StudioDraftMediaHelper {
   suspend fun materializeDraftMedia(
     context: Context,
     draft: CreateStudioDraft,
+    userId: String? = null,
   ): CreateStudioDraft =
     withContext(Dispatchers.IO) {
-      val draftFolder = StudioFilePaths.draftDir(context, draft.id)
+      val draftFolder = StudioFilePaths.draftDir(context, draft.id, userId)
       val materializedClips =
         draft.clips.mapIndexed { index, clip ->
           val uri = runCatching { Uri.parse(clip.uriString) }.getOrNull() ?: return@mapIndexed clip
@@ -87,12 +88,13 @@ object StudioDraftMediaHelper {
     clips: List<EditorMediaClip>,
     coverTimestampMs: Long,
     draftId: String,
+    userId: String? = null,
   ): Result<Uri> =
     withContext(Dispatchers.IO) {
       runCatching {
         require(clips.isNotEmpty()) { "Add at least one clip before extracting a cover frame." }
 
-        val targetFile = StudioFilePaths.createDraftCoverFile(context, draftId)
+        val targetFile = StudioFilePaths.createDraftCoverFile(context, draftId, userId)
         val clampedGlobalMs = coverTimestampMs.coerceAtLeast(0L)
 
         var elapsedMs = 0L

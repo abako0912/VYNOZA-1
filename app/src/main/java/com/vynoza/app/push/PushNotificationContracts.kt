@@ -49,10 +49,13 @@ object PushDeepLinkIntents {
     val cleanVideoId = payload.targetVideoId?.trim()?.takeIf { it.isNotEmpty() }
     val cleanCommentId = payload.targetCommentId?.trim()?.takeIf { it.isNotEmpty() }
     val cleanActorId = payload.actorId?.trim()?.takeIf { it.isNotEmpty() }
-    val cleanType = NotificationType.fromWire(payload.type).wireValue
+    val resolvedType = NotificationType.fromWire(payload.type)
+    val cleanType = resolvedType.wireValue
 
     val uri: Uri? =
       when {
+        resolvedType == NotificationType.SECURITY_ALERT -> Uri.parse("vynoza://security_alerts")
+        resolvedType == NotificationType.ANNOUNCEMENT -> Uri.parse("vynoza://notifications")
         cleanType == NotificationType.FOLLOW.wireValue && cleanActorId != null ->
           Uri.parse("vynoza://user/$cleanActorId")
         cleanVideoId != null -> {
@@ -113,6 +116,8 @@ object PushDeepLinkIntents {
     val resolvedType =
       rawType?.takeIf { it.isNotBlank() }
         ?: when {
+          uri?.scheme == "vynoza" && uriHost == "security_alerts" -> NotificationType.SECURITY_ALERT.wireValue
+          uri?.scheme == "vynoza" && uriHost == "notifications" -> NotificationType.ANNOUNCEMENT.wireValue
           uri?.scheme == "vynoza" && uriHost == "user" -> NotificationType.FOLLOW.wireValue
           commentId != null -> NotificationType.COMMENT.wireValue
           videoId != null -> NotificationType.LIKE.wireValue
@@ -120,7 +125,10 @@ object PushDeepLinkIntents {
         }
         ?: return null
 
-    if (videoId.isNullOrBlank() && actorId.isNullOrBlank()) {
+    val isSystemRoute =
+      resolvedType == NotificationType.SECURITY_ALERT.wireValue ||
+        resolvedType == NotificationType.ANNOUNCEMENT.wireValue
+    if (!isSystemRoute && videoId.isNullOrBlank() && actorId.isNullOrBlank()) {
       return null
     }
 

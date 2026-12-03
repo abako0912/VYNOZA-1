@@ -544,15 +544,14 @@ class MusicStudioTest {
       assertTrue(previewController.state.value.isPlaying)
 
       composeTestRule.onNodeWithTag("music_favorite_button_t_aurora").performClick()
-      val deadline = System.currentTimeMillis() + 5_000L
-      while (System.currentTimeMillis() < deadline) {
-        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
-        composeTestRule.waitForIdle()
+      waitUntilCondition(
+        failureMessage = {
+          val state = vm.uiState.value
+          "Expected t_aurora in favoriteIds (${state.favoriteIds}) and first in recentTracks (${state.recentTracks.map { it.id }})"
+        },
+      ) {
         val state = vm.uiState.value
-        if ("t_aurora" in state.favoriteIds && state.recentTracks.firstOrNull()?.id == "t_aurora") {
-          break
-        }
-        Thread.sleep(20L)
+        "t_aurora" in state.favoriteIds && state.recentTracks.firstOrNull()?.id == "t_aurora"
       }
       val afterFavState = vm.uiState.value
       assertTrue(
@@ -599,14 +598,27 @@ class MusicStudioTest {
       // Restricted verification blocks selection cleanly with banner
       allowVerify = false
       composeTestRule.onNodeWithTag("music_confirm_trim_button").performScrollTo().performClick()
-      composeTestRule.waitForIdle()
+      waitUntilCondition(
+        failureMessage = {
+          "Expected trim verification error to surface, state=${vm.uiState.value}"
+        },
+      ) {
+        val state = vm.uiState.value
+        !state.isVerifyingSelection && state.selectionError != null
+      }
       composeTestRule.onNodeWithTag("music_trim_error_banner").performScrollTo().assertIsDisplayed()
       assertEquals(null, confirmedSelection)
 
-      // Allowed verification confirms selection with waveform & trim window
+      // Allowed verification confirms selection with waveform & trim window after DataStore IO completes
       allowVerify = true
       composeTestRule.onNodeWithTag("music_confirm_trim_button").performScrollTo().performClick()
-      composeTestRule.waitForIdle()
+      waitUntilCondition(
+        failureMessage = {
+          "Expected confirmedSelection after DataStore recordRecentlyPlayed, isVerifying=${vm.uiState.value.isVerifyingSelection}, error=${vm.uiState.value.selectionError}"
+        },
+      ) {
+        confirmedSelection != null && !vm.uiState.value.isVerifyingSelection
+      }
       assertNotNull(confirmedSelection)
       assertEquals("t_aurora", confirmedSelection?.track?.id)
       assertEquals(12_000L, confirmedSelection?.clampedStartMs)
@@ -615,12 +627,37 @@ class MusicStudioTest {
 
       // 6. Recently Played tab reflects played/trimmed track
       composeTestRule.onNodeWithTag("music_tab_recent").performClick()
-      composeTestRule.waitForIdle()
+      waitUntilCondition(
+        failureMessage = {
+          "Expected RECENTLY_PLAYED section with t_aurora, actual section=${vm.uiState.value.activeSection}, recent=${vm.uiState.value.recentTracks.map { it.id }}"
+        },
+      ) {
+        val state = vm.uiState.value
+        state.activeSection == MusicDiscoverySection.RECENTLY_PLAYED &&
+          state.recentTracks.any { it.id == "t_aurora" }
+      }
       assertEquals(MusicDiscoverySection.RECENTLY_PLAYED, vm.uiState.value.activeSection)
       composeTestRule.onNodeWithTag("music_track_card_t_aurora").assertIsDisplayed()
     } finally {
       scope.cancel()
     }
+  }
+
+  private fun waitUntilCondition(
+    timeoutMs: Long = 5_000L,
+    failureMessage: () -> String,
+    predicate: () -> Boolean,
+  ) {
+    val deadline = System.currentTimeMillis() + timeoutMs
+    while (System.currentTimeMillis() < deadline) {
+      org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+      composeTestRule.waitForIdle()
+      if (predicate()) return
+      Thread.sleep(15L)
+    }
+    org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+    composeTestRule.waitForIdle()
+    assertTrue(failureMessage(), predicate())
   }
 
   @Test

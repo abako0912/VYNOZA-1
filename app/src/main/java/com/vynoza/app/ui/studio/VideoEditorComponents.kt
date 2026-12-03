@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MusicNote
@@ -1129,7 +1130,12 @@ fun VideoEditorCoverAndPublishSection(
               onClick = { onSelectPrivacy(option) },
               leadingIcon = {
                 Icon(
-                  imageVector = if (option == DraftPrivacy.PUBLIC) Icons.Rounded.Public else Icons.Rounded.Lock,
+                  imageVector =
+                    when (option) {
+                      DraftPrivacy.PUBLIC -> Icons.Rounded.Public
+                      DraftPrivacy.FOLLOWERS -> Icons.Rounded.Group
+                      DraftPrivacy.PRIVATE -> Icons.Rounded.Lock
+                    },
                   contentDescription = null,
                   modifier = Modifier.size(16.dp),
                 )

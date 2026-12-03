@@ -1,48 +1,88 @@
 package com.vynoza.app.data.repository
 
 import android.content.Context
-import com.vynoza.app.R
-import com.vynoza.app.core.error.OperationType
-import com.vynoza.app.core.error.handleFirestoreError
-import com.vynoza.app.core.model.FollowEdge
-import com.vynoza.app.core.model.FollowerEdge
-import com.vynoza.app.core.model.UserPublicProfile
-import com.vynoza.app.push.NoOpPushDispatchScheduler
-import com.vynoza.app.push.PushDispatchScheduler
-import com.vynoza.app.push.PushNotificationDispatchRequest
-import com.vynoza.app.push.WorkManagerPushDispatchScheduler
 import com.google.firebase.Firebase
+import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
+import com.google.firebase.auth.userProfileChangeRequest
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.snapshots
+import com.vynoza.app.R
+import com.vynoza.app.core.error.OperationType
+import com.vynoza.app.core.error.handleFirestoreError
+import com.vynoza.app.core.model.BlockedAccount
+import com.vynoza.app.core.model.DeviceSession
+import com.vynoza.app.core.model.FollowEdge
+import com.vynoza.app.core.model.FollowerEdge
+import com.vynoza.app.core.model.UserPrivateAccount
+import com.vynoza.app.core.model.UserPublicProfile
+import com.vynoza.app.push.NoOpPushDispatchScheduler
+import com.vynoza.app.push.PushDispatchScheduler
+import com.vynoza.app.push.PushNotificationDispatchRequest
+import com.vynoza.app.push.WorkManagerPushDispatchScheduler
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 
 interface VynozaUserSource {
   fun observePublicProfile(userId: String): Flow<UserPublicProfile?>
+  fun observePrivateAccount(userId: String): Flow<UserPrivateAccount?> = flowOf(null)
   fun observeDiscoverCreators(): Flow<List<UserPublicProfile>>
   fun observeFollowing(userId: String): Flow<List<FollowEdge>>
   fun observeFollowers(userId: String): Flow<List<FollowerEdge>>
+  fun observeBlockedUsers(userId: String): Flow<List<BlockedAccount>> = flowOf(emptyList())
+  fun observeDeviceSessions(userId: String): Flow<List<DeviceSession>> = flowOf(emptyList())
+  fun observeCurrentSessionRevoked(userId: String, installationId: String): Flow<Boolean> =
+    flowOf(false)
+
   suspend fun updatePublicProfile(
     userId: String,
     displayName: String,
     username: String,
     bio: String,
   ): Result<Unit>
+
+  suspend fun updateAvatarUrl(userId: String, avatarUrl: String?): Result<Unit> =
+    Result.success(Unit)
+
+  suspend fun updateDateOfBirth(userId: String, dateOfBirth: String): Result<Unit> =
+    Result.success(Unit)
+
+  suspend fun syncEmailAfterVerification(userId: String, verifiedEmail: String): Result<Unit> =
+    Result.success(Unit)
+
+  suspend fun updatePhoneNumberRecord(userId: String, phoneNumberE164: String): Result<Unit> =
+    Result.success(Unit)
+
+  suspend fun updatePrivateAccount(userId: String, privateAccount: Boolean): Result<Unit> =
+    Result.success(Unit)
+
+  suspend fun blockUser(currentUserId: String, target: UserPublicProfile): Result<Unit> =
+    Result.success(Unit)
+
+  suspend fun unblockUser(currentUserId: String, targetUserId: String): Result<Unit> =
+    Result.success(Unit)
+
+  suspend fun findDiscoverableUserByUsername(username: String): Result<UserPublicProfile?> =
+    Result.success(null)
+
+  suspend fun canInteractWithUser(targetUserId: String): Boolean = true
+
   suspend fun followCreator(
     currentUserId: String,
     currentUsername: String,
     target: UserPublicProfile,
   ): Result<Unit>
+
   suspend fun unfollowCreator(currentUserId: String, targetUserId: String): Result<Unit>
 }
 
@@ -50,6 +90,7 @@ class UserRepository(
   private val db: FirebaseFirestore,
   private val auth: FirebaseAuth = Firebase.auth,
   private val pushDispatchScheduler: PushDispatchScheduler = NoOpPushDispatchScheduler,
+  private val installationIdProvider: suspend () -> String? = { null },
 ) : VynozaUserSource {
   constructor(context: Context) : this(
     db =
@@ -57,6 +98,9 @@ class UserRepository(
         context.applicationContext.getString(R.string.firestore_database_id)
       ),
     pushDispatchScheduler = WorkManagerPushDispatchScheduler(context.applicationContext),
+    installationIdProvider = {
+      com.vynoza.app.data.preferences.VynozaPreferencesProvider.get(context.applicationContext).getOrCreateInstallationId()
+    },
   )
 
   private fun requireUserId(): String =
@@ -85,6 +129,19 @@ class UserRepository(
             "updatedAt" to FieldValue.serverTimestamp(),
           ).filterValues { it != null }
         privateRef.set(privatePayload).await()
+      } else {
+        val currentEmail = email?.trim()?.takeIf { it.length in 3..254 }
+        val storedEmail = privateSnap.getString("email")
+        if (currentEmail != null && !currentEmail.equals(storedEmail, ignoreCase = false)) {
+          runCatching {
+            privateRef.update(
+              mapOf(
+                "email" to currentEmail,
+                "updatedAt" to FieldValue.serverTimestamp(),
+              )
+            ).await()
+          }
+        }
       }
 
       val publicRef = db.collection("users_public").document(uid)
@@ -101,6 +158,7 @@ class UserRepository(
             "bio" to "",
             "avatarUrl" to avatarUrl?.trim()?.takeIf { it.isNotEmpty() && it.length <= 500 },
             "discoverable" to true,
+            "privateAccount" to false,
             "followersCount" to 0L,
             "followingCount" to 0L,
             "videosCount" to 0L,
@@ -142,12 +200,43 @@ class UserRepository(
     )
   }
 
+  override fun observePrivateAccount(userId: String): Flow<UserPrivateAccount?> = flow {
+    val uid = requireUserId()
+    check(uid == userId) { "Cannot observe another user's private account record." }
+    val path = "users/$userId"
+    emitAll(
+      db.collection("users")
+        .document(userId)
+        .snapshots()
+        .map { snapshot ->
+          if (snapshot.exists()) {
+            snapshot.toObject(
+              UserPrivateAccount::class.java,
+              DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+            )
+          } else {
+            null
+          }
+        }
+        .catch { error ->
+          logAndRethrowIfNeeded(error, OperationType.GET, path, uid)
+          throw error
+        }
+    )
+  }
+
   override fun observeDiscoverCreators(): Flow<List<UserPublicProfile>> = flow {
     val uid = requireUserId()
     val path = "users_public"
+    val workerFirst = fetchDiscoverCreatorsFromWorker(uid)
+    if (workerFirst != null) {
+      emit(workerFirst)
+      return@flow
+    }
     emitAll(
       db.collection("users_public")
         .whereEqualTo("discoverable", true)
+        .whereEqualTo("privateAccount", false)
         .limit(30)
         .snapshots()
         .map { snapshot ->
@@ -157,10 +246,66 @@ class UserRepository(
           )
         }
         .catch { error ->
-          logAndRethrowIfNeeded(error, OperationType.LIST, path, uid)
-          throw error
+          val firestoreError =
+            generateSequence(error) { it.cause }
+              .filterIsInstance<FirebaseFirestoreException>()
+              .firstOrNull()
+          val workerFiltered = fetchDiscoverCreatorsFromWorker(uid)
+          if (workerFiltered != null) {
+            emit(workerFiltered)
+          } else {
+            if (firestoreError?.code != FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+              logAndRethrowIfNeeded(error, OperationType.LIST, path, uid)
+              throw error
+            }
+            emit(emptyList())
+          }
         }
     )
+  }
+
+  private suspend fun fetchDiscoverCreatorsFromWorker(uid: String): List<UserPublicProfile>? {
+    if (auth.currentUser?.uid != uid) return null
+    val workerUrl =
+      com.vynoza.app.push.PushDispatchClient.resolveConfiguredWorkerUrl(
+        com.vynoza.app.BuildConfig.VYNOZA_PUSH_WORKER_URL
+      ) ?: return null
+    return runCatching<List<UserPublicProfile>?> {
+      val idToken = auth.currentUser?.getIdToken(false)?.await()?.token?.trim().orEmpty()
+      val installationId = runCatching { installationIdProvider() }.getOrNull()
+      val rawBody =
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+          com.vynoza.app.push.PushDispatchClient().fetchDiscoverCreators(
+            workerBaseUrl = workerUrl,
+            firebaseIdToken = idToken,
+            installationId = installationId,
+          )
+        } ?: return@runCatching null
+      val json = org.json.JSONObject(rawBody)
+      val arr = json.optJSONArray("creators") ?: return@runCatching emptyList<UserPublicProfile>()
+      buildList {
+        for (i in 0 until arr.length()) {
+          val obj = arr.optJSONObject(i) ?: continue
+          val creatorId = obj.optString("userId", "").trim()
+          if (creatorId.isBlank()) continue
+          add(
+            UserPublicProfile(
+              id = creatorId,
+              userId = creatorId,
+              username = obj.optString("username", ""),
+              displayName = obj.optString("displayName", ""),
+              bio = obj.optString("bio", ""),
+              avatarUrl = obj.optString("avatarUrl", "").takeIf { it.isNotBlank() },
+              discoverable = obj.optBoolean("discoverable", true),
+              privateAccount = obj.optBoolean("privateAccount", false),
+              followersCount = obj.optLong("followersCount", 0L),
+              followingCount = obj.optLong("followingCount", 0L),
+              videosCount = obj.optLong("videosCount", 0L),
+            )
+          )
+        }
+      }
+    }.getOrNull()
   }
 
   override fun observeFollowing(userId: String): Flow<List<FollowEdge>> = flow {
@@ -207,6 +352,79 @@ class UserRepository(
     )
   }
 
+  override fun observeBlockedUsers(userId: String): Flow<List<BlockedAccount>> = flow {
+    val uid = requireUserId()
+    check(uid == userId) { "Cannot observe another user's blocked accounts list." }
+    val path = "users/$userId/blocked"
+    emitAll(
+      db.collection("users")
+        .document(userId)
+        .collection("blocked")
+        .snapshots()
+        .map { snapshot ->
+          snapshot
+            .toObjects(
+              BlockedAccount::class.java,
+              DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+            )
+            .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
+        }
+        .catch { error ->
+          logAndRethrowIfNeeded(error, OperationType.LIST, path, uid)
+          throw error
+        }
+    )
+  }
+
+  override fun observeDeviceSessions(userId: String): Flow<List<DeviceSession>> = flow {
+    val uid = requireUserId()
+    check(uid == userId) { "Cannot observe another user's device sessions." }
+    val path = "users/$userId/sessions"
+    emitAll(
+      db.collection("users")
+        .document(userId)
+        .collection("sessions")
+        .snapshots()
+        .map { snapshot ->
+          snapshot
+            .toObjects(
+              DeviceSession::class.java,
+              DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+            )
+            .sortedByDescending { it.lastActiveAt ?: it.createdAt ?: Timestamp(0, 0) }
+        }
+        .catch { error ->
+          logAndRethrowIfNeeded(error, OperationType.LIST, path, uid)
+          throw error
+        }
+    )
+  }
+
+  override fun observeCurrentSessionRevoked(
+    userId: String,
+    installationId: String,
+  ): Flow<Boolean> = flow {
+    val uid = requireUserId()
+    check(uid == userId) { "Cannot observe another user's session revocation state." }
+    if (installationId.isBlank()) {
+      emit(false)
+      return@flow
+    }
+    val path = "users/$userId/sessions/$installationId"
+    emitAll(
+      db.collection("users")
+        .document(userId)
+        .collection("sessions")
+        .document(installationId)
+        .snapshots()
+        .map { snap -> snap.exists() && (snap.getBoolean("revoked") == true) }
+        .catch { error ->
+          logAndRethrowIfNeeded(error, OperationType.GET, path, uid)
+          emit(false)
+        }
+    )
+  }
+
   override suspend fun updatePublicProfile(
     userId: String,
     displayName: String,
@@ -249,6 +467,337 @@ class UserRepository(
     } catch (e: Exception) {
       handleFirestoreError(e, OperationType.UPDATE, path)
       Result.failure(e)
+    }
+  }
+
+  override suspend fun updateAvatarUrl(userId: String, avatarUrl: String?): Result<Unit> {
+    val path = "users_public/$userId"
+    return try {
+      val uid = requireUserId()
+      check(uid == userId) { "Cannot update another user's profile photo." }
+      val cleanUrl = avatarUrl?.trim()?.takeIf { it.isNotEmpty() }
+      if (cleanUrl != null) {
+        require(cleanUrl.startsWith("https://") && cleanUrl.length <= 500) {
+          "Profile image URL must be HTTPS and 500 characters or fewer."
+        }
+      }
+
+      val payload =
+        mapOf(
+          "avatarUrl" to (cleanUrl ?: FieldValue.delete()),
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+      db.collection("users_public").document(uid).update(payload).await()
+
+      runCatching {
+        val parsed = cleanUrl?.let { android.net.Uri.parse(it) }
+        auth.currentUser?.updateProfile(userProfileChangeRequest { photoUri = parsed })?.await()
+      }
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, path)
+      Result.failure(e)
+    }
+  }
+
+  override suspend fun updateDateOfBirth(userId: String, dateOfBirth: String): Result<Unit> {
+    val path = "users/$userId"
+    return try {
+      val uid = requireUserId()
+      check(uid == userId) { "Cannot update another user's date of birth." }
+      val cleanDob = dateOfBirth.trim()
+      require(DOB_REGEX.matches(cleanDob)) {
+        "Enter date of birth in YYYY-MM-DD format."
+      }
+      db.collection("users")
+        .document(uid)
+        .update(
+          mapOf(
+            "dateOfBirth" to cleanDob,
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+        )
+        .await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, path)
+      Result.failure(e)
+    }
+  }
+
+  override suspend fun syncEmailAfterVerification(userId: String, verifiedEmail: String): Result<Unit> {
+    val path = "users/$userId"
+    return try {
+      val uid = requireUserId()
+      check(uid == userId) { "Cannot update another user's email." }
+      val cleanEmail = verifiedEmail.trim()
+      require(cleanEmail.length in 3..254 && cleanEmail.contains("@")) {
+        "Invalid verified email address."
+      }
+      db.collection("users")
+        .document(uid)
+        .update(
+          mapOf(
+            "email" to cleanEmail,
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+        )
+        .await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, path)
+      Result.failure(e)
+    }
+  }
+
+  override suspend fun updatePhoneNumberRecord(userId: String, phoneNumberE164: String): Result<Unit> {
+    val path = "users/$userId"
+    return try {
+      val uid = requireUserId()
+      check(uid == userId) { "Cannot update another user's phone number." }
+      val cleanPhone = phoneNumberE164.trim()
+      require(E164_PHONE_REGEX.matches(cleanPhone)) {
+        "Phone number must be in international E.164 format (e.g. +14155552671)."
+      }
+      db.collection("users")
+        .document(uid)
+        .update(
+          mapOf(
+            "phoneNumber" to cleanPhone,
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+        )
+        .await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, path)
+      Result.failure(e)
+    }
+  }
+
+  override suspend fun updatePrivateAccount(userId: String, privateAccount: Boolean): Result<Unit> {
+    val path = "users_public/$userId"
+    return try {
+      val uid = requireUserId()
+      check(uid == userId) { "Cannot update another user's privacy settings." }
+      db.collection("users_public")
+        .document(uid)
+        .update(
+          mapOf(
+            "privateAccount" to privateAccount,
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+        )
+        .await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, path)
+      Result.failure(e)
+    }
+  }
+
+  override suspend fun blockUser(currentUserId: String, target: UserPublicProfile): Result<Unit> {
+    val path = "users/$currentUserId/blocked/${target.userId}"
+    return try {
+      val uid = requireUserId()
+      check(uid == currentUserId) { "Authenticated user mismatch." }
+      require(target.userId.isNotBlank() && target.userId != uid) {
+        "Invalid user to block."
+      }
+
+      val blockRef = db.collection("users").document(uid).collection("blocked").document(target.userId)
+      val outgoingFollowingRef =
+        db.collection("users").document(uid).collection("following").document(target.userId)
+      val outgoingFollowerRef =
+        db.collection("users").document(target.userId).collection("followers").document(uid)
+      val incomingFollowingRef =
+        db.collection("users").document(target.userId).collection("following").document(uid)
+      val incomingFollowerRef =
+        db.collection("users").document(uid).collection("followers").document(target.userId)
+      val selfProfileRef = db.collection("users_public").document(uid)
+      val targetProfileRef = db.collection("users_public").document(target.userId)
+
+      db.runTransaction { tx ->
+        val existingBlockSnap = tx.get(blockRef)
+        val outgoingFollowingSnap = tx.get(outgoingFollowingRef)
+        val outgoingFollowerSnap = tx.get(outgoingFollowerRef)
+        val incomingFollowingSnap = tx.get(incomingFollowingRef)
+        val incomingFollowerSnap = tx.get(incomingFollowerRef)
+        val selfSnap = tx.get(selfProfileRef)
+        val targetSnap = tx.get(targetProfileRef)
+
+        if (!existingBlockSnap.exists()) {
+          val blockPayload =
+            mapOf(
+              "blockedUserId" to target.userId,
+              "blockedUsername" to target.username.trim().ifBlank { "vynoza_user" }.take(30),
+              "blockedDisplayName" to
+                target.displayName.trim().ifBlank { target.username.ifBlank { "VYNOZA User" } }.take(50),
+              "blockedAvatarUrl" to target.avatarUrl?.trim()?.takeIf { it.isNotBlank() && it.length <= 500 },
+              "createdAt" to FieldValue.serverTimestamp(),
+            ).filterValues { it != null }
+          tx.set(blockRef, blockPayload)
+        }
+
+        if (outgoingFollowingSnap.exists()) tx.delete(outgoingFollowingRef)
+        if (outgoingFollowerSnap.exists()) tx.delete(outgoingFollowerRef)
+        if (incomingFollowingSnap.exists()) tx.delete(incomingFollowingRef)
+        if (incomingFollowerSnap.exists()) tx.delete(incomingFollowerRef)
+
+        if (selfSnap.exists()) {
+          val curFollowing = (selfSnap.getLong("followingCount") ?: 0L).coerceAtLeast(0L)
+          val curFollowers = (selfSnap.getLong("followersCount") ?: 0L).coerceAtLeast(0L)
+          val nextFollowing =
+            if (outgoingFollowingSnap.exists() && curFollowing > 0L) curFollowing - 1L else curFollowing
+          val nextFollowers =
+            if (incomingFollowerSnap.exists() && curFollowers > 0L) curFollowers - 1L else curFollowers
+          if (nextFollowing != curFollowing || nextFollowers != curFollowers) {
+            val updates = mutableMapOf<String, Any>("updatedAt" to FieldValue.serverTimestamp())
+            if (nextFollowing != curFollowing) updates["followingCount"] = nextFollowing
+            if (nextFollowers != curFollowers) updates["followersCount"] = nextFollowers
+            tx.update(selfProfileRef, updates)
+          }
+        }
+
+        if (targetSnap.exists()) {
+          val curFollowers = (targetSnap.getLong("followersCount") ?: 0L).coerceAtLeast(0L)
+          val curFollowing = (targetSnap.getLong("followingCount") ?: 0L).coerceAtLeast(0L)
+          val nextFollowers =
+            if ((outgoingFollowerSnap.exists() || outgoingFollowingSnap.exists()) && curFollowers > 0L) {
+              curFollowers - 1L
+            } else {
+              curFollowers
+            }
+          val nextFollowing =
+            if (incomingFollowingSnap.exists() && curFollowing > 0L) curFollowing - 1L else curFollowing
+          if (nextFollowers != curFollowers || nextFollowing != curFollowing) {
+            val updates = mutableMapOf<String, Any>("updatedAt" to FieldValue.serverTimestamp())
+            if (nextFollowers != curFollowers) updates["followersCount"] = nextFollowers
+            if (nextFollowing != curFollowing) updates["followingCount"] = nextFollowing
+            tx.update(targetProfileRef, updates)
+          }
+        }
+      }.await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.WRITE, path)
+      Result.failure(e)
+    }
+  }
+
+  override suspend fun unblockUser(currentUserId: String, targetUserId: String): Result<Unit> {
+    val path = "users/$currentUserId/blocked/$targetUserId"
+    return try {
+      val uid = requireUserId()
+      check(uid == currentUserId) { "Authenticated user mismatch." }
+      require(targetUserId.isNotBlank()) { "Invalid target user ID." }
+      db.collection("users").document(uid).collection("blocked").document(targetUserId).delete().await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.DELETE, path)
+      Result.failure(e)
+    }
+  }
+
+  override suspend fun findDiscoverableUserByUsername(username: String): Result<UserPublicProfile?> {
+    val clean = username.trim().removePrefix("@").lowercase()
+    if (clean.length !in 3..30 || !USERNAME_REGEX.matches(clean)) {
+      return Result.success(null)
+    }
+    return try {
+      val uid = requireUserId()
+      val workerUrl =
+        com.vynoza.app.push.PushDispatchClient.resolveConfiguredWorkerUrl(
+          com.vynoza.app.BuildConfig.VYNOZA_PUSH_WORKER_URL
+        )
+      if (workerUrl != null) {
+        val idToken = runCatching { auth.currentUser?.getIdToken(false)?.await()?.token?.trim().orEmpty() }.getOrDefault("")
+        val installationId = runCatching { installationIdProvider() }.getOrNull()
+        val rawBody =
+          if (idToken.isNotBlank()) {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+              com.vynoza.app.push.PushDispatchClient().lookupDiscoverableUsername(
+                workerBaseUrl = workerUrl,
+                firebaseIdToken = idToken,
+                username = clean,
+                installationId = installationId,
+              )
+            }
+          } else {
+            null
+          }
+        if (rawBody != null) {
+          val obj = org.json.JSONObject(rawBody).optJSONObject("creator")
+          if (obj == null) return Result.success(null)
+          val creatorId = obj.optString("userId", "").trim()
+          if (creatorId.isBlank()) return Result.success(null)
+          return Result.success(
+            UserPublicProfile(
+              id = creatorId,
+              userId = creatorId,
+              username = obj.optString("username", clean),
+              displayName = obj.optString("displayName", ""),
+              bio = obj.optString("bio", ""),
+              avatarUrl = obj.optString("avatarUrl", "").takeIf { it.isNotBlank() },
+              discoverable = obj.optBoolean("discoverable", true),
+              privateAccount = obj.optBoolean("privateAccount", false),
+              followersCount = obj.optLong("followersCount", 0L),
+              followingCount = obj.optLong("followingCount", 0L),
+              videosCount = obj.optLong("videosCount", 0L),
+            )
+          )
+        }
+      }
+      val snap =
+        db.collection("users_public")
+          .whereEqualTo("discoverable", true)
+          .whereEqualTo("privateAccount", false)
+          .whereEqualTo("username", clean)
+          .limit(1)
+          .get()
+          .await()
+      val match =
+        snap.documents.firstOrNull()?.toObject(
+          UserPublicProfile::class.java,
+          DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+        ) ?: return Result.success(null)
+      val resolvedId = match.userId.ifBlank { match.id }
+      if (resolvedId != uid && !canInteractWithUser(resolvedId)) {
+        return Result.success(null)
+      }
+      Result.success(match)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      Result.success(null)
+    }
+  }
+
+  override suspend fun canInteractWithUser(targetUserId: String): Boolean {
+    if (targetUserId.isBlank()) return false
+    val uid = auth.currentUser?.uid ?: return false
+    if (uid == targetUserId) return true
+    return try {
+      val snap = db.collection("users_public").document(targetUserId).get().await()
+      snap.exists()
+    } catch (e: CancellationException) {
+      throw e
+    } catch (_: Exception) {
+      false
     }
   }
 
@@ -477,6 +1026,8 @@ class UserRepository(
 
   companion object {
     private val USERNAME_REGEX = Regex("^[a-z0-9_.]+$")
+    private val DOB_REGEX = Regex("^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+    private val E164_PHONE_REGEX = Regex("^\\+[1-9][0-9]{6,14}$")
 
     internal fun deriveValidUsername(displayName: String?, uid: String): String {
       val base =

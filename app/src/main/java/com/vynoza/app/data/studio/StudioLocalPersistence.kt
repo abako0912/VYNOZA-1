@@ -27,7 +27,12 @@ import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 
+import java.util.concurrent.ConcurrentHashMap
+
 interface CreateStudioLocalStore {
+  val scopeUserId: String?
+    get() = null
+
   fun observeDrafts(): Flow<List<CreateStudioDraft>>
   suspend fun getDraft(draftId: String): CreateStudioDraft?
   suspend fun saveDraft(draft: CreateStudioDraft): Result<CreateStudioDraft>
@@ -47,22 +52,28 @@ interface CreateStudioLocalStore {
 }
 
 object StudioStoreProvider {
-  @Volatile private var instance: DataStoreCreateStudioStore? = null
+  @Volatile private var dataStoreInstance: DataStore<Preferences>? = null
+  private val storesByScope = ConcurrentHashMap<String, DataStoreCreateStudioStore>()
 
-  fun get(context: Context): CreateStudioLocalStore {
-    val existing = instance
+  fun get(context: Context, userId: String? = null): CreateStudioLocalStore {
+    val appContext = context.applicationContext
+    val ds = getOrCreateDataStore(appContext)
+    val cleanUid = userId?.trim()?.takeIf { it.isNotEmpty() }
+    val key = cleanUid ?: "_global_"
+    return storesByScope.getOrPut(key) {
+      DataStoreCreateStudioStore(ds, appContext.filesDir, cleanUid)
+    }
+  }
+
+  private fun getOrCreateDataStore(appContext: Context): DataStore<Preferences> {
+    val existing = dataStoreInstance
     if (existing != null) return existing
     return synchronized(this) {
-      instance
-        ?: run {
-          val appContext = context.applicationContext
-          val dataStore =
-            PreferenceDataStoreFactory.create(
-              scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
-              produceFile = { File(appContext.filesDir, "datastore/vynoza_create_studio.preferences_pb") },
-            )
-          DataStoreCreateStudioStore(dataStore, appContext.filesDir).also { instance = it }
-        }
+      dataStoreInstance
+        ?: PreferenceDataStoreFactory.create(
+          scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+          produceFile = { File(appContext.filesDir, "datastore/vynoza_create_studio.preferences_pb") },
+        ).also { dataStoreInstance = it }
     }
   }
 }
@@ -70,7 +81,18 @@ object StudioStoreProvider {
 class DataStoreCreateStudioStore(
   private val dataStore: DataStore<Preferences>,
   private val filesDir: File,
+  private val userId: String? = null,
 ) : CreateStudioLocalStore {
+
+  override val scopeUserId: String? =
+    userId?.trim()?.filter { it.isLetterOrDigit() || it == '_' || it == '-' }?.takeIf { it.isNotEmpty() }
+
+  private val draftsKey =
+    scopeUserId?.let { stringPreferencesKey("u_${it}_studio_drafts_json") } ?: KEY_DRAFTS
+  private val favoritesKey =
+    scopeUserId?.let { stringPreferencesKey("u_${it}_studio_music_favorites_json") } ?: KEY_MUSIC_FAVORITES
+  private val recentKey =
+    scopeUserId?.let { stringPreferencesKey("u_${it}_studio_music_recent_json") } ?: KEY_MUSIC_RECENT
 
   private val preferencesFlow: Flow<Preferences> =
     dataStore.data.catch { error ->
@@ -83,7 +105,7 @@ class DataStoreCreateStudioStore(
 
   override fun observeDrafts(): Flow<List<CreateStudioDraft>> =
     preferencesFlow.map { prefs ->
-      StudioStoreJson.decodeDrafts(prefs[KEY_DRAFTS]).sortedByDescending { it.updatedAtMs }
+      StudioStoreJson.decodeDrafts(prefs[draftsKey]).sortedByDescending { it.updatedAtMs }
     }
 
   override suspend fun getDraft(draftId: String): CreateStudioDraft? =
@@ -93,9 +115,9 @@ class DataStoreCreateStudioStore(
     runCatching {
       val updated = draft.copy(updatedAtMs = System.currentTimeMillis())
       dataStore.edit { prefs ->
-        val existing = StudioStoreJson.decodeDrafts(prefs[KEY_DRAFTS]).filterNot { it.id == updated.id }
+        val existing = StudioStoreJson.decodeDrafts(prefs[draftsKey]).filterNot { it.id == updated.id }
         val next = (listOf(updated) + existing).sortedByDescending { it.updatedAtMs }
-        prefs[KEY_DRAFTS] = StudioStoreJson.encodeDrafts(next)
+        prefs[draftsKey] = StudioStoreJson.encodeDrafts(next)
       }
       updated
     }
@@ -103,15 +125,15 @@ class DataStoreCreateStudioStore(
   override suspend fun deleteDraft(draftId: String): Result<Unit> =
     runCatching {
       dataStore.edit { prefs ->
-        val next = StudioStoreJson.decodeDrafts(prefs[KEY_DRAFTS]).filterNot { it.id == draftId }
-        prefs[KEY_DRAFTS] = StudioStoreJson.encodeDrafts(next)
+        val next = StudioStoreJson.decodeDrafts(prefs[draftsKey]).filterNot { it.id == draftId }
+        prefs[draftsKey] = StudioStoreJson.encodeDrafts(next)
       }
-      StudioFilePaths.deleteDraftDirectory(filesDir, draftId)
+      StudioFilePaths.deleteDraftDirectory(filesDir, draftId, scopeUserId)
     }
 
   override fun observeFavorites(): Flow<List<MusicTrack>> =
     preferencesFlow.map { prefs ->
-      StudioStoreJson.decodeTracks(prefs[KEY_MUSIC_FAVORITES])
+      StudioStoreJson.decodeTracks(prefs[favoritesKey])
     }
 
   override fun observeFavoriteIds(): Flow<Set<String>> =
@@ -121,7 +143,7 @@ class DataStoreCreateStudioStore(
     runCatching {
       var nowFavorited = false
       dataStore.edit { prefs ->
-        val existing = StudioStoreJson.decodeTracks(prefs[KEY_MUSIC_FAVORITES])
+        val existing = StudioStoreJson.decodeTracks(prefs[favoritesKey])
         val alreadyExists = existing.any { it.id == track.id }
         val next =
           if (alreadyExists) {
@@ -131,23 +153,23 @@ class DataStoreCreateStudioStore(
             nowFavorited = true
             listOf(track) + existing
           }
-        prefs[KEY_MUSIC_FAVORITES] = StudioStoreJson.encodeTracks(next)
+        prefs[favoritesKey] = StudioStoreJson.encodeTracks(next)
       }
       nowFavorited
     }
 
   override fun observeRecentlyPlayed(): Flow<List<MusicTrack>> =
     preferencesFlow.map { prefs ->
-      StudioStoreJson.decodeTracks(prefs[KEY_MUSIC_RECENT])
+      StudioStoreJson.decodeTracks(prefs[recentKey])
     }
 
   override suspend fun recordRecentlyPlayed(track: MusicTrack, maxItems: Int): Result<Unit> =
     runCatching {
       val safeCap = maxItems.coerceAtLeast(1)
       dataStore.edit { prefs ->
-        val existing = StudioStoreJson.decodeTracks(prefs[KEY_MUSIC_RECENT]).filterNot { it.id == track.id }
+        val existing = StudioStoreJson.decodeTracks(prefs[recentKey]).filterNot { it.id == track.id }
         val next = (listOf(track) + existing).take(safeCap)
-        prefs[KEY_MUSIC_RECENT] = StudioStoreJson.encodeTracks(next)
+        prefs[recentKey] = StudioStoreJson.encodeTracks(next)
       }
       Unit
     }
@@ -155,7 +177,7 @@ class DataStoreCreateStudioStore(
   override suspend fun clearRecentlyPlayed(): Result<Unit> =
     runCatching {
       dataStore.edit { prefs ->
-        prefs.remove(KEY_MUSIC_RECENT)
+        prefs.remove(recentKey)
       }
       Unit
     }

@@ -10,16 +10,22 @@ import com.vynoza.app.core.model.VideoPost
 import com.vynoza.app.data.repository.UserRepository
 import com.vynoza.app.data.repository.VynozaUserSource
 import com.vynoza.app.data.repository.VynozaVideoSource
+import com.vynoza.app.data.service.ProtectedPlaybackMedia
 import com.vynoza.app.ui.components.VideoCommentsDelegate
 import com.vynoza.app.ui.components.VideoCommentsUiState
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -37,6 +43,7 @@ data class HomeFeedData(
   val currentUsername: String? = null,
 )
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class HomeViewModel(
   private val videoRepository: VynozaVideoSource,
   private val userRepository: VynozaUserSource,
@@ -73,44 +80,76 @@ class HomeViewModel(
     )
   val commentsState: StateFlow<VideoCommentsUiState> = commentsDelegate.uiState
 
+  private val followedExclusiveVideos: Flow<List<VideoPost>> =
+    combine(_selectedTab, userRepository.observeFollowing(currentUserId)) { tab, edges ->
+      tab to edges.mapTo(mutableSetOf()) { it.targetUserId }.toSet()
+    }
+      .distinctUntilChanged()
+      .flatMapLatest { (tab, followedIds) ->
+        flow {
+          if (tab == HomeFeedTab.FOLLOWING && followedIds.isNotEmpty()) {
+            emit(videoRepository.fetchFollowedUsersExclusivePosts(followedIds))
+          } else {
+            emit(emptyList())
+          }
+        }
+      }
+
   val feedState: StateFlow<UiState<HomeFeedData>> =
     combine(
       combine(
         videoRepository.observePublicFeed(),
+        followedExclusiveVideos,
         videoRepository.observeLikedVideoIds(currentUserId),
         videoRepository.observeSavedVideoIds(currentUserId),
         _optimisticSaveOverrides,
-      ) { videos, likedVideoIds, savedVideoIds, saveOverrides ->
+      ) { videos, exclusiveVideos, likedVideoIds, savedVideoIds, saveOverrides ->
         val effectiveSaved = savedVideoIds.toMutableSet()
         saveOverrides.forEach { (id, saved) ->
           if (saved) effectiveSaved.add(id) else effectiveSaved.remove(id)
         }
-        Triple(videos, likedVideoIds, effectiveSaved.toSet())
+        listOf(videos, exclusiveVideos, likedVideoIds, effectiveSaved.toSet())
       },
       combine(
         userRepository.observeFollowing(currentUserId),
         _optimisticFollowOverrides,
-      ) { followingEdges, followOverrides ->
+        userRepository.observeBlockedUsers(currentUserId),
+      ) { followingEdges, followOverrides, blockedUsers ->
         val effectiveFollowed = followingEdges.mapTo(mutableSetOf()) { it.targetUserId }
         followOverrides.forEach { (id, followed) ->
           if (followed) effectiveFollowed.add(id) else effectiveFollowed.remove(id)
         }
-        effectiveFollowed.toSet()
+        val blockedIds = blockedUsers.mapTo(mutableSetOf()) { it.blockedUserId }.toSet()
+        effectiveFollowed.toSet() to blockedIds
       },
       userRepository.observePublicProfile(currentUserId),
       userRepository.observeDiscoverCreators(),
       combine(_selectedTab, _deepLinkedPinnedVideo) { tab, pinned -> tab to pinned },
-    ) { (videos, likedVideoIds, savedVideoIds), followedIds, myProfile, creators, (tab, pinnedVideo) ->
-      val baseVideos =
-        if (pinnedVideo != null && videos.none { it.id == pinnedVideo.id }) {
+    ) { mediaBundle, (followedIds, blockedIds), myProfile, creators, (tab, pinnedVideo) ->
+      @Suppress("UNCHECKED_CAST")
+      val videos = mediaBundle[0] as List<VideoPost>
+      @Suppress("UNCHECKED_CAST")
+      val exclusiveVideos = mediaBundle[1] as List<VideoPost>
+      @Suppress("UNCHECKED_CAST")
+      val likedVideoIds = mediaBundle[2] as Set<String>
+      @Suppress("UNCHECKED_CAST")
+      val savedVideoIds = mediaBundle[3] as Set<String>
+
+      val visiblePublic =
+        (if (pinnedVideo != null && videos.none { it.id == pinnedVideo.id }) {
           listOf(pinnedVideo) + videos
         } else {
           videos
-        }
+        }).filterNot { it.authorId in blockedIds }
+
       val filtered =
         when (tab) {
-          HomeFeedTab.FOR_YOU -> baseVideos
-          HomeFeedTab.FOLLOWING -> baseVideos.filter { it.authorId in followedIds || it.id == pinnedVideo?.id }
+          HomeFeedTab.FOR_YOU -> visiblePublic
+          HomeFeedTab.FOLLOWING ->
+            (visiblePublic + exclusiveVideos)
+              .distinctBy { it.id }
+              .filter { (it.authorId in followedIds || it.id == pinnedVideo?.id) && it.authorId !in blockedIds }
+              .sortedByDescending { it.createdAt?.seconds ?: 0L }
         }
       UiState.Success(
         HomeFeedData(
@@ -118,7 +157,7 @@ class HomeViewModel(
           likedVideoIds = likedVideoIds,
           savedVideoIds = savedVideoIds,
           followedUserIds = followedIds,
-          creatorProfiles = creators.associateBy { it.userId },
+          creatorProfiles = creators.filterNot { it.userId in blockedIds }.associateBy { it.userId },
           currentUsername = myProfile?.username,
         )
       ) as UiState<HomeFeedData>
@@ -269,6 +308,9 @@ class HomeViewModel(
     }
   }
 
+  suspend fun resolveVideoPlaybackMedia(video: VideoPost): ProtectedPlaybackMedia? =
+    videoRepository.resolveVideoPlaybackMedia(video).getOrNull()
+
   fun openComments(videoId: String, highlightCommentId: String? = null) =
     commentsDelegate.openComments(videoId, highlightCommentId)
 
@@ -277,6 +319,10 @@ class HomeViewModel(
   fun retryLoadComments() = commentsDelegate.retryLoad()
 
   fun onCommentDraftChanged(text: String) = commentsDelegate.onDraftChanged(text)
+
+  fun startReplyToComment(comment: VideoComment) = commentsDelegate.startReply(comment)
+
+  fun cancelCommentReply() = commentsDelegate.cancelReply()
 
   fun submitComment() = commentsDelegate.submitComment()
 

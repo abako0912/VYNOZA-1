@@ -9,6 +9,7 @@ import com.vynoza.app.core.model.VideoComment
 import com.vynoza.app.core.model.VideoPost
 import com.vynoza.app.data.repository.VynozaUserSource
 import com.vynoza.app.data.repository.VynozaVideoSource
+import com.vynoza.app.data.service.ProtectedPlaybackMedia
 import com.vynoza.app.ui.components.VideoCommentsDelegate
 import com.vynoza.app.ui.components.VideoCommentsUiState
 import com.google.firebase.firestore.FirebaseFirestoreException
@@ -81,12 +82,13 @@ class DiscoverViewModel(
       combine(
         userRepository.observeFollowing(currentUserId),
         _optimisticFollowOverrides,
-      ) { followingEdges, followOverrides ->
+        userRepository.observeBlockedUsers(currentUserId),
+      ) { followingEdges, followOverrides, blockedUsers ->
         val effectiveFollowed = followingEdges.mapTo(mutableSetOf()) { it.targetUserId }
         followOverrides.forEach { (id, followed) ->
           if (followed) effectiveFollowed.add(id) else effectiveFollowed.remove(id)
         }
-        effectiveFollowed.toSet()
+        effectiveFollowed.toSet() to blockedUsers.mapTo(mutableSetOf()) { it.blockedUserId }.toSet()
       },
       userRepository.observePublicProfile(currentUserId),
       combine(
@@ -97,7 +99,7 @@ class DiscoverViewModel(
       ) { likedIds, savedIds, q, f ->
         listOf(likedIds, savedIds.toSet(), q, f)
       },
-    ) { creators, videos, effectiveFollowedIds, myProfile, combinedExtras ->
+    ) { creators, videos, (effectiveFollowedIds, blockedIds), myProfile, combinedExtras ->
       @Suppress("UNCHECKED_CAST")
       val likedVideoIds = combinedExtras[0] as Set<String>
       @Suppress("UNCHECKED_CAST")
@@ -110,7 +112,7 @@ class DiscoverViewModel(
           emptyList()
         } else {
           creators
-            .filter { it.userId != currentUserId }
+            .filter { it.userId != currentUserId && it.userId !in blockedIds }
             .filter { creator ->
               normalizedQuery.isEmpty() ||
                 creator.username.lowercase().contains(normalizedQuery) ||
@@ -123,11 +125,13 @@ class DiscoverViewModel(
         if (activeFilter == DiscoverFilter.CREATORS) {
           emptyList()
         } else {
-          videos.filter { video ->
-            normalizedQuery.isEmpty() ||
-              video.caption.lowercase().contains(normalizedQuery) ||
-              video.authorUsername.lowercase().contains(normalizedQuery)
-          }
+          videos
+            .filterNot { it.authorId in blockedIds }
+            .filter { video ->
+              normalizedQuery.isEmpty() ||
+                video.caption.lowercase().contains(normalizedQuery) ||
+                video.authorUsername.lowercase().contains(normalizedQuery)
+            }
         }
 
       UiState.Success(
@@ -247,6 +251,9 @@ class DiscoverViewModel(
     }
   }
 
+  suspend fun resolveVideoPlaybackMedia(video: VideoPost): ProtectedPlaybackMedia? =
+    videoRepository.resolveVideoPlaybackMedia(video).getOrNull()
+
   fun openComments(videoId: String) = commentsDelegate.openComments(videoId)
 
   fun closeComments() = commentsDelegate.closeComments()
@@ -254,6 +261,10 @@ class DiscoverViewModel(
   fun retryLoadComments() = commentsDelegate.retryLoad()
 
   fun onCommentDraftChanged(text: String) = commentsDelegate.onDraftChanged(text)
+
+  fun startReplyToComment(comment: VideoComment) = commentsDelegate.startReply(comment)
+
+  fun cancelCommentReply() = commentsDelegate.cancelReply()
 
   fun submitComment() = commentsDelegate.submitComment()
 

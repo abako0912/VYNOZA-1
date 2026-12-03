@@ -2,6 +2,7 @@ const GOOGLE_JWK_URL =
   "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com";
 const GOOGLE_OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token";
 const ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 let cachedJwks = {
   keysByKid: new Map(),
@@ -155,9 +156,19 @@ export async function verifyFirebaseIdToken(idToken, projectId, fetchImpl = fetc
     throw new Error("Invalid Firebase ID token signature");
   }
 
+  if (
+    typeof payload.auth_time !== "number" ||
+    !Number.isFinite(payload.auth_time) ||
+    payload.auth_time <= 0 ||
+    payload.auth_time > nowSec + 300
+  ) {
+    throw new Error("Missing or invalid auth_time claim");
+  }
+
   return {
     uid: payload.sub,
     email: typeof payload.email === "string" ? payload.email : null,
+    authTime: Math.floor(payload.auth_time),
   };
 }
 
@@ -283,6 +294,42 @@ function readBoolField(doc, name, fallback = true) {
   return typeof val === "boolean" ? val : fallback;
 }
 
+function readIntegerField(doc, name) {
+  const raw = doc?.fields?.[name]?.integerValue;
+  if (raw === undefined || raw === null) return null;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) ? Math.trunc(parsed) : null;
+}
+
+function readTimestampMs(doc, name) {
+  const raw = doc?.fields?.[name]?.timestampValue;
+  if (typeof raw !== "string") return null;
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function readStringArrayField(doc, name) {
+  const values = doc?.fields?.[name]?.arrayValue?.values;
+  if (!Array.isArray(values)) return [];
+  return values
+    .map((entry) => (typeof entry?.stringValue === "string" ? entry.stringValue : null))
+    .filter((item) => item !== null);
+}
+
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function commentMentionsUsername(commentText, username) {
+  if (typeof commentText !== "string" || typeof username !== "string" || !username) {
+    return false;
+  }
+  const pattern = new RegExp(
+    `(^|[^a-z0-9_.])@${escapeRegExp(username.toLowerCase())}(?=$|[^a-z0-9_.]|\\.+($|[^a-z0-9_.]))`
+  );
+  return pattern.test(commentText.toLowerCase());
+}
+
 function firestoreDocUrl(projectId, databaseId, relativePath) {
   return `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/${relativePath}`;
 }
@@ -299,17 +346,78 @@ async function firestoreGetDoc(projectId, databaseId, relativePath, accessToken,
   return res.json();
 }
 
+async function firestorePatchDoc(projectId, databaseId, relativePath, fields, updateMaskFields, accessToken, fetchImpl) {
+  const query = Array.isArray(updateMaskFields) && updateMaskFields.length > 0
+    ? `?${updateMaskFields.map((f) => `updateMask.fieldPaths=${encodeURIComponent(f)}`).join("&")}`
+    : "";
+  const res = await fetchImpl(`${firestoreDocUrl(projectId, databaseId, relativePath)}${query}`, {
+    method: "PATCH",
+    headers: {
+      authorization: `Bearer ${accessToken}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ fields }),
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Firestore PATCH ${relativePath} failed (${res.status}): ${errText}`);
+  }
+  return res.json();
+}
+
 async function firestoreListDocs(projectId, databaseId, collectionPath, accessToken, fetchImpl) {
-  const res = await fetchImpl(`${firestoreDocUrl(projectId, databaseId, collectionPath)}?pageSize=25`, {
-    method: "GET",
+  const docs = [];
+  let pageToken = null;
+  for (let page = 0; page < 25; page += 1) {
+    const tokenParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : "";
+    const res = await fetchImpl(
+      `${firestoreDocUrl(projectId, databaseId, collectionPath)}?pageSize=100${tokenParam}`,
+      {
+        method: "GET",
+        headers: { authorization: `Bearer ${accessToken}` },
+      }
+    );
+    if (res.status === 404) return docs;
+    if (!res.ok) {
+      throw new Error(`Firestore LIST ${collectionPath} failed (${res.status})`);
+    }
+    const data = await res.json();
+    if (Array.isArray(data?.documents)) {
+      docs.push(...data.documents);
+    }
+    if (!data?.nextPageToken) {
+      break;
+    }
+    pageToken = data.nextPageToken;
+  }
+  return docs;
+}
+
+async function firestoreRunQuery(projectId, databaseId, structuredQuery, accessToken, fetchImpl) {
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents:runQuery`;
+  const res = await fetchImpl(url, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${accessToken}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ structuredQuery }),
+  });
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Firestore runQuery failed (${res.status}): ${errText}`);
+  }
+  const rows = await res.json();
+  if (!Array.isArray(rows)) return [];
+  return rows.map((row) => row?.document).filter(Boolean);
+}
+
+async function firestoreDeleteDoc(projectId, databaseId, relativePath, accessToken, fetchImpl) {
+  const res = await fetchImpl(firestoreDocUrl(projectId, databaseId, relativePath), {
+    method: "DELETE",
     headers: { authorization: `Bearer ${accessToken}` },
   });
-  if (res.status === 404) return [];
-  if (!res.ok) {
-    throw new Error(`Firestore LIST ${collectionPath} failed (${res.status})`);
-  }
-  const data = await res.json();
-  return Array.isArray(data?.documents) ? data.documents : [];
+  return res.ok || res.status === 404;
 }
 
 async function firestoreDeleteDocByFullName(documentName, accessToken, fetchImpl) {
@@ -329,7 +437,13 @@ function validateNotifyPayload(payload) {
   if (typeof recipientId !== "string" || !ID_REGEX.test(recipientId)) {
     return "Invalid recipientId";
   }
-  if (type !== "like" && type !== "comment" && type !== "follow") {
+  if (
+    type !== "like" &&
+    type !== "comment" &&
+    type !== "reply" &&
+    type !== "mention" &&
+    type !== "follow"
+  ) {
     return "Unsupported notification type";
   }
   if (type === "follow") {
@@ -343,7 +457,10 @@ function validateNotifyPayload(payload) {
     if (type === "like" && targetCommentId != null) {
       return "Like notification must not specify targetCommentId";
     }
-    if (type === "comment" && (typeof targetCommentId !== "string" || !ID_REGEX.test(targetCommentId))) {
+    if (
+      (type === "comment" || type === "reply" || type === "mention") &&
+      (typeof targetCommentId !== "string" || !ID_REGEX.test(targetCommentId))
+    ) {
       return "Invalid targetCommentId";
     }
   }
@@ -351,11 +468,17 @@ function validateNotifyPayload(payload) {
 }
 
 function isPreferenceAllowed(prefDoc, type) {
+  if (type === "security_alert") return true;
   if (!prefDoc) return true;
   if (!readBoolField(prefDoc, "pushEnabled", true)) return false;
   if (type === "like") return readBoolField(prefDoc, "likesEnabled", true);
   if (type === "comment") return readBoolField(prefDoc, "commentsEnabled", true);
+  if (type === "reply") {
+    return readBoolField(prefDoc, "repliesEnabled", readBoolField(prefDoc, "commentsEnabled", true));
+  }
   if (type === "follow") return readBoolField(prefDoc, "followsEnabled", true);
+  if (type === "mention") return readBoolField(prefDoc, "mentionsEnabled", true);
+  if (type === "announcement") return readBoolField(prefDoc, "announcementsEnabled", true);
   return true;
 }
 
@@ -367,38 +490,271 @@ function isUnregisteredFcmResponse(status, textBody) {
   );
 }
 
-export async function handleRequest(request, env, dependencies = {}) {
-  const fetchImpl = dependencies.fetchImpl || fetch;
-  const nowMs = dependencies.nowMs ? dependencies.nowMs() : Date.now();
-  const url = new URL(request.url);
+function buildCoarseLocation(request) {
+  const cf = request?.cf;
+  if (!cf || typeof cf !== "object") return null;
+  const parts = [cf.city, cf.region, cf.country]
+    .filter((item) => typeof item === "string" && item.trim().length > 0)
+    .map((item) => item.trim());
+  if (parts.length === 0) return null;
+  return parts.join(", ").slice(0, 120);
+}
 
-  if (request.method === "GET" && url.pathname === "/health") {
-    return jsonResponse(200, { ok: true, service: "vynoza-push-worker" });
+async function sha1Hex(input) {
+  const buffer = await crypto.subtle.digest("SHA-1", new TextEncoder().encode(input));
+  return Array.from(new Uint8Array(buffer))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+async function sha1CloudinaryUrlSignature(toSign, apiSecret) {
+  const buffer = await crypto.subtle.digest("SHA-1", new TextEncoder().encode(`${toSign}${apiSecret}`));
+  return uint8ArrayToBase64Url(new Uint8Array(buffer)).slice(0, 8);
+}
+
+function normalizeCloudinaryPublicId(rawPublicId) {
+  return String(rawPublicId || "")
+    .trim()
+    .replace(/^\/+/, "")
+    .replace(/\.(mp4|mov|m4v|webm|3gp|3gpp|mkv|jpg|jpeg|png)$/i, "");
+}
+
+async function buildSignedCloudinaryUrl({
+  cloudName,
+  apiSecret,
+  publicId,
+  resourceType = "video",
+  deliveryType = "authenticated",
+  extension = "mp4",
+  transform = null,
+}) {
+  const cleanId = normalizeCloudinaryPublicId(publicId);
+  if (!cleanId) return null;
+  const pathWithExt = `${cleanId}.${extension}`;
+  const toSign = transform ? `${transform}/${pathWithExt}` : pathWithExt;
+  const signature = await sha1CloudinaryUrlSignature(toSign, apiSecret);
+  return `https://res.cloudinary.com/${encodeURIComponent(cloudName)}/${resourceType}/${deliveryType}/s--${signature}--/${toSign}`;
+}
+
+function deriveUploadThumbnailUrl(playbackUrl) {
+  if (typeof playbackUrl !== "string") return null;
+  const cleanUrl = playbackUrl.trim();
+  if (!cleanUrl.startsWith("https://") && !cleanUrl.startsWith("http://")) return null;
+  const marker = "/video/upload/";
+  const idx = cleanUrl.indexOf(marker);
+  if (idx < 0) return null;
+  const basePath = cleanUrl.split(/[?#]/)[0];
+  const prefix = basePath.slice(0, idx + marker.length);
+  const suffix = basePath.slice(idx + marker.length);
+  if (!suffix) return null;
+  const transformed =
+    suffix.startsWith("so_") || suffix.startsWith("w_")
+      ? suffix
+      : `so_0,w_480,c_fill,q_auto/${suffix}`;
+  const imagePath = transformed.replace(/\.(mp4|mov|m4v|3gp|3gpp|webm|mkv)$/i, "") + ".jpg";
+  return `${prefix}${imagePath}`;
+}
+
+async function dispatchFcmToUserDevices({
+  projectId,
+  databaseId,
+  recipientId,
+  dataPayload,
+  accessToken,
+  fetchImpl,
+}) {
+  const tokenDocs = await firestoreListDocs(
+    projectId,
+    databaseId,
+    `users/${recipientId}/fcm_tokens`,
+    accessToken,
+    fetchImpl
+  );
+  if (tokenDocs.length === 0) {
+    return { sentCount: 0, staleCleanedCount: 0, transientFailures: 0, noDevices: true };
   }
 
-  if (request.method !== "POST" || url.pathname !== "/notify") {
-    return jsonResponse(404, { error: "Not found" });
+  const fcmUrl = `https://fcm.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/messages:send`;
+  let sentCount = 0;
+  let staleCleanedCount = 0;
+  let transientFailures = 0;
+
+  for (const tokenDoc of tokenDocs) {
+    const fcmToken = readStringField(tokenDoc, "token");
+    if (!fcmToken) continue;
+
+    const fcmRes = await fetchImpl(fcmUrl, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${accessToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        message: {
+          token: fcmToken,
+          data: dataPayload,
+          android: {
+            priority: "high",
+          },
+        },
+      }),
+    });
+
+    if (fcmRes.ok) {
+      sentCount += 1;
+    } else {
+      const errText = await fcmRes.text();
+      if (isUnregisteredFcmResponse(fcmRes.status, errText)) {
+        if (tokenDoc.name) {
+          const deleted = await firestoreDeleteDocByFullName(tokenDoc.name, accessToken, fetchImpl);
+          if (deleted) staleCleanedCount += 1;
+        }
+      } else if (fcmRes.status >= 500 || fcmRes.status === 429) {
+        transientFailures += 1;
+      }
+    }
   }
 
-  const projectId = env.FIREBASE_PROJECT_ID;
-  const databaseId = env.FIRESTORE_DATABASE_ID;
-  if (!projectId || !databaseId) {
-    return jsonResponse(500, { error: "Firebase project configuration missing" });
-  }
+  return { sentCount, staleCleanedCount, transientFailures, noDevices: false };
+}
 
+async function authenticateActor(request, projectId, fetchImpl, nowMs) {
   const authHeader = request.headers.get("authorization") || "";
   const bearerMatch = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
   if (!bearerMatch) {
-    return jsonResponse(401, { error: "Missing Authorization Bearer token" });
+    return { errorResponse: jsonResponse(401, { error: "Missing Authorization Bearer token" }) };
   }
-
-  let actor;
   try {
-    actor = await verifyFirebaseIdToken(bearerMatch[1].trim(), projectId, fetchImpl, nowMs);
+    const actor = await verifyFirebaseIdToken(bearerMatch[1].trim(), projectId, fetchImpl, nowMs);
+    return { actor };
   } catch (err) {
-    return jsonResponse(401, { error: err?.message || "Unauthorized" });
+    return { errorResponse: jsonResponse(401, { error: err?.message || "Unauthorized" }) };
+  }
+}
+
+function isSessionExpired(sessionDoc, nowMs) {
+  const expiresAtMs = readTimestampMs(sessionDoc, "expiresAt");
+  if (expiresAtMs !== null) {
+    return nowMs > expiresAtMs;
+  }
+  const fallbackBaseMs =
+    readTimestampMs(sessionDoc, "lastActiveAt") ?? readTimestampMs(sessionDoc, "createdAt");
+  if (fallbackBaseMs === null) {
+    return true;
+  }
+  return nowMs > fallbackBaseMs + SESSION_TTL_MS;
+}
+
+async function verifyCallerSession(request, projectId, databaseId, actor, accessToken, fetchImpl, nowMs) {
+  const installationId = (request.headers.get("x-vynoza-installation-id") || "").trim();
+  if (!ID_REGEX.test(installationId)) {
+    return {
+      errorResponse: jsonResponse(401, {
+        error: "Missing or invalid X-Vynoza-Installation-Id header",
+        code: "missing_installation_id",
+      }),
+    };
   }
 
+  const sessionPath = `users/${actor.uid}/sessions/${installationId}`;
+  const sessionDoc = await firestoreGetDoc(projectId, databaseId, sessionPath, accessToken, fetchImpl);
+  if (!sessionDoc) {
+    return {
+      errorResponse: jsonResponse(403, {
+        error: "Device session is not registered",
+        code: "session_not_found",
+      }),
+    };
+  }
+
+  const sessionUserId = readStringField(sessionDoc, "userId");
+  if (sessionUserId && sessionUserId !== actor.uid) {
+    return {
+      errorResponse: jsonResponse(403, {
+        error: "Device session belongs to another user",
+        code: "session_owner_mismatch",
+      }),
+    };
+  }
+
+  if (readBoolField(sessionDoc, "revoked", false)) {
+    return {
+      errorResponse: jsonResponse(403, {
+        error: "Device session has been revoked",
+        code: "session_revoked",
+      }),
+    };
+  }
+
+  if (isSessionExpired(sessionDoc, nowMs)) {
+    return {
+      errorResponse: jsonResponse(403, {
+        error: "Device session has expired",
+        code: "session_expired",
+      }),
+    };
+  }
+
+  const sessionAuthTimeSec = readIntegerField(sessionDoc, "authTimeSec");
+  if (sessionAuthTimeSec !== null) {
+    if (actor.authTime < sessionAuthTimeSec) {
+      return {
+        errorResponse: jsonResponse(403, {
+          error: "Token auth_time predates current device session",
+          code: "stale_token_auth_time",
+        }),
+      };
+    }
+  } else {
+    const createdAtMs = readTimestampMs(sessionDoc, "createdAt");
+    if (createdAtMs === null) {
+      return {
+        errorResponse: jsonResponse(403, {
+          error: "Legacy device session requires fresh login verification",
+          code: "session_reauth_required",
+        }),
+      };
+    }
+    if (createdAtMs > actor.authTime * 1000 + 300_000) {
+      return {
+        errorResponse: jsonResponse(403, {
+          error: "Token auth_time predates legacy device session creation",
+          code: "stale_token_auth_time",
+        }),
+      };
+    }
+  }
+
+  return { installationId, sessionDoc };
+}
+
+async function canUserViewVideoDoc(projectId, databaseId, videoDoc, viewerId, accessToken, fetchImpl) {
+  if (!videoDoc) return false;
+  const authorId = readStringField(videoDoc, "authorId");
+  if (!authorId) return false;
+  if (authorId === viewerId) return true;
+
+  const visibility = readStringField(videoDoc, "visibility") || "public";
+  if (visibility === "private") return false;
+
+  const [authorBlockedViewer, viewerBlockedAuthor, authorPublicDoc, followerDoc] = await Promise.all([
+    firestoreGetDoc(projectId, databaseId, `users/${authorId}/blocked/${viewerId}`, accessToken, fetchImpl),
+    firestoreGetDoc(projectId, databaseId, `users/${viewerId}/blocked/${authorId}`, accessToken, fetchImpl),
+    firestoreGetDoc(projectId, databaseId, `users_public/${authorId}`, accessToken, fetchImpl),
+    firestoreGetDoc(projectId, databaseId, `users/${authorId}/followers/${viewerId}`, accessToken, fetchImpl),
+  ]);
+
+  if (authorBlockedViewer || viewerBlockedAuthor) return false;
+
+  const isPrivateAcct = readBoolField(authorPublicDoc, "privateAccount", false);
+  const isFollower = Boolean(followerDoc);
+
+  if (visibility === "followers") return isFollower;
+  if (visibility === "public") return !isPrivateAcct || isFollower;
+  return false;
+}
+
+async function handleNotify(request, env, projectId, databaseId, actor, fetchImpl, nowMs) {
   let body;
   try {
     body = await request.json();
@@ -417,8 +773,19 @@ export async function handleRequest(request, env, dependencies = {}) {
   }
 
   const accessToken = await getGoogleAccessToken(env, fetchImpl, nowMs);
+  const sessionCheck = await verifyCallerSession(
+    request,
+    projectId,
+    databaseId,
+    actor,
+    accessToken,
+    fetchImpl,
+    nowMs
+  );
+  if (sessionCheck.errorResponse) {
+    return sessionCheck.errorResponse;
+  }
 
-  // Verify the notification record + canonical social record directly in Firestore
   const notifPath = `users/${recipientId}/notifications/${notificationId}`;
   const notifDoc = await firestoreGetDoc(projectId, databaseId, notifPath, accessToken, fetchImpl);
   if (!notifDoc) {
@@ -437,7 +804,7 @@ export async function handleRequest(request, env, dependencies = {}) {
     if (notifTargetVideoId !== targetVideoId || notifTargetCommentId !== null) {
       return jsonResponse(403, { error: "Notification target mismatch" });
     }
-  } else if (type === "comment") {
+  } else if (type === "comment" || type === "reply" || type === "mention") {
     if (notifTargetVideoId !== targetVideoId || notifTargetCommentId !== targetCommentId) {
       return jsonResponse(403, { error: "Notification target mismatch" });
     }
@@ -445,6 +812,15 @@ export async function handleRequest(request, env, dependencies = {}) {
     if (notifTargetVideoId !== null || notifTargetCommentId !== null) {
       return jsonResponse(403, { error: "Notification target mismatch" });
     }
+  }
+
+  // Enforce blocking isolation on server push dispatch too
+  const [recipientBlockedActor, actorBlockedRecipient] = await Promise.all([
+    firestoreGetDoc(projectId, databaseId, `users/${recipientId}/blocked/${actor.uid}`, accessToken, fetchImpl),
+    firestoreGetDoc(projectId, databaseId, `users/${actor.uid}/blocked/${recipientId}`, accessToken, fetchImpl),
+  ]);
+  if (recipientBlockedActor || actorBlockedRecipient) {
+    return jsonResponse(403, { error: "Notification blocked between users" });
   }
 
   if (type === "like") {
@@ -469,6 +845,73 @@ export async function handleRequest(request, env, dependencies = {}) {
     if (!videoDoc || readStringField(videoDoc, "authorId") !== recipientId) {
       return jsonResponse(403, { error: "Recipient does not own target video" });
     }
+  } else if (type === "reply") {
+    const [commentDoc, videoDoc] = await Promise.all([
+      firestoreGetDoc(
+        projectId,
+        databaseId,
+        `videos/${targetVideoId}/comments/${targetCommentId}`,
+        accessToken,
+        fetchImpl
+      ),
+      firestoreGetDoc(projectId, databaseId, `videos/${targetVideoId}`, accessToken, fetchImpl),
+    ]);
+    if (
+      !commentDoc ||
+      readStringField(commentDoc, "authorId") !== actor.uid ||
+      readStringField(commentDoc, "replyToUserId") !== recipientId
+    ) {
+      return jsonResponse(403, { error: "Canonical reply record not found" });
+    }
+    const canView = await canUserViewVideoDoc(
+      projectId,
+      databaseId,
+      videoDoc,
+      recipientId,
+      accessToken,
+      fetchImpl
+    );
+    if (!canView) {
+      return jsonResponse(403, { error: "Reply recipient is not permitted to view target video" });
+    }
+  } else if (type === "mention") {
+    if (notificationId !== `mention_${targetCommentId}`) {
+      return jsonResponse(403, { error: "Mention notificationId must match targetCommentId" });
+    }
+    const [commentDoc, videoDoc, recipientPublicDoc] = await Promise.all([
+      firestoreGetDoc(
+        projectId,
+        databaseId,
+        `videos/${targetVideoId}/comments/${targetCommentId}`,
+        accessToken,
+        fetchImpl
+      ),
+      firestoreGetDoc(projectId, databaseId, `videos/${targetVideoId}`, accessToken, fetchImpl),
+      firestoreGetDoc(projectId, databaseId, `users_public/${recipientId}`, accessToken, fetchImpl),
+    ]);
+    if (!commentDoc || readStringField(commentDoc, "authorId") !== actor.uid) {
+      return jsonResponse(403, { error: "Canonical mention comment record not found" });
+    }
+    const mentionedUserIds = readStringArrayField(commentDoc, "mentionedUserIds");
+    if (!mentionedUserIds.includes(recipientId)) {
+      return jsonResponse(403, { error: "Recipient is not listed in comment mentionedUserIds" });
+    }
+    const recipientUsername = readStringField(recipientPublicDoc, "username");
+    const commentText = readStringField(commentDoc, "text");
+    if (!recipientUsername || !commentMentionsUsername(commentText, recipientUsername)) {
+      return jsonResponse(403, { error: "Comment text does not mention recipient username" });
+    }
+    const canView = await canUserViewVideoDoc(
+      projectId,
+      databaseId,
+      videoDoc,
+      recipientId,
+      accessToken,
+      fetchImpl
+    );
+    if (!canView) {
+      return jsonResponse(403, { error: "Mention recipient is not permitted to view target video" });
+    }
   } else if (type === "follow") {
     const followerDoc = await firestoreGetDoc(
       projectId,
@@ -482,7 +925,6 @@ export async function handleRequest(request, env, dependencies = {}) {
     }
   }
 
-  // Check recipient notification preferences before sending
   const prefDoc = await firestoreGetDoc(
     projectId,
     databaseId,
@@ -494,7 +936,6 @@ export async function handleRequest(request, env, dependencies = {}) {
     return jsonResponse(200, { sent: 0, skipped: "recipient_preferences_disabled" });
   }
 
-  // Duplicate & cooldown protection in Cloudflare D1
   const eventKey = `${type}:${recipientId}:${actor.uid}:${notificationId}`;
   const targetId = type === "follow" ? "follow" : targetVideoId;
   const cooldownKey = `${type}:${recipientId}:${actor.uid}:${targetId}`;
@@ -534,17 +975,6 @@ export async function handleRequest(request, env, dependencies = {}) {
     claimedEvent = true;
   }
 
-  const tokenDocs = await firestoreListDocs(
-    projectId,
-    databaseId,
-    `users/${recipientId}/fcm_tokens`,
-    accessToken,
-    fetchImpl
-  );
-  if (tokenDocs.length === 0) {
-    return jsonResponse(200, { sent: 0, skipped: "no_registered_devices" });
-  }
-
   const actorUsername = readStringField(notifDoc, "actorUsername") || "vynoza_creator";
   const notifBody =
     readStringField(notifDoc, "message") ||
@@ -552,6 +982,10 @@ export async function handleRequest(request, env, dependencies = {}) {
       ? `@${actorUsername} liked your video`
       : type === "comment"
       ? `@${actorUsername} commented on your video`
+      : type === "reply"
+      ? `@${actorUsername} replied to your comment`
+      : type === "mention"
+      ? `@${actorUsername} mentioned you in a comment`
       : `@${actorUsername} started following you`);
 
   const title =
@@ -559,73 +993,48 @@ export async function handleRequest(request, env, dependencies = {}) {
       ? "New Like"
       : type === "comment"
       ? "New Comment"
+      : type === "reply"
+      ? "New Reply"
+      : type === "mention"
+      ? "New Mention"
       : "New Follower";
 
-  const fcmUrl = `https://fcm.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/messages:send`;
-  let sentCount = 0;
-  let staleCleanedCount = 0;
-  let transientFailures = 0;
+  const dataPayload = {
+    type,
+    recipientId,
+    actorId: actor.uid,
+    actorUsername,
+    notificationId,
+    title,
+    body: notifBody,
+  };
+  if (targetVideoId) dataPayload.targetVideoId = targetVideoId;
+  if (targetCommentId) dataPayload.targetCommentId = targetCommentId;
 
-  for (const tokenDoc of tokenDocs) {
-    const fcmToken = readStringField(tokenDoc, "token");
-    if (!fcmToken) continue;
+  const delivery = await dispatchFcmToUserDevices({
+    projectId,
+    databaseId,
+    recipientId,
+    dataPayload,
+    accessToken,
+    fetchImpl,
+  });
 
-    const dataPayload = {
-      type,
-      recipientId,
-      actorId: actor.uid,
-      actorUsername,
-      notificationId,
-      title,
-      body: notifBody,
-    };
-    if (targetVideoId) dataPayload.targetVideoId = targetVideoId;
-    if (targetCommentId) dataPayload.targetCommentId = targetCommentId;
-
-    const fcmRes = await fetchImpl(fcmUrl, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${accessToken}`,
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({
-        message: {
-          token: fcmToken,
-          data: dataPayload,
-          android: {
-            priority: "high",
-          },
-        },
-      }),
-    });
-
-    if (fcmRes.ok) {
-      sentCount += 1;
-    } else {
-      const errText = await fcmRes.text();
-      if (isUnregisteredFcmResponse(fcmRes.status, errText)) {
-        if (tokenDoc.name) {
-          const deleted = await firestoreDeleteDocByFullName(tokenDoc.name, accessToken, fetchImpl);
-          if (deleted) staleCleanedCount += 1;
-        }
-      } else if (fcmRes.status >= 500 || fcmRes.status === 429) {
-        transientFailures += 1;
-      }
-    }
+  if (delivery.noDevices) {
+    return jsonResponse(200, { sent: 0, skipped: "no_registered_devices" });
   }
 
-  // If every active device failed transiently, release D1 dedupe claim so WorkManager retries can deliver
-  if (sentCount === 0 && transientFailures > 0) {
+  if (delivery.sentCount === 0 && delivery.transientFailures > 0) {
     if (env.DB && claimedEvent) {
       await env.DB.prepare("DELETE FROM dispatched_events WHERE event_key = ?").bind(eventKey).run();
     }
     return jsonResponse(502, {
       error: "Transient FCM delivery failure",
-      transientFailures,
+      transientFailures: delivery.transientFailures,
     });
   }
 
-  if (sentCount > 0 && env.DB && (type === "like" || type === "follow")) {
+  if (delivery.sentCount > 0 && env.DB && (type === "like" || type === "follow")) {
     await env.DB.prepare(
       "INSERT INTO activity_cooldowns (cooldown_key, last_sent_at_ms) VALUES (?, ?) " +
         "ON CONFLICT(cooldown_key) DO UPDATE SET last_sent_at_ms = excluded.last_sent_at_ms"
@@ -635,9 +1044,820 @@ export async function handleRequest(request, env, dependencies = {}) {
   }
 
   return jsonResponse(200, {
-    sent: sentCount,
-    staleCleaned: staleCleanedCount,
+    sent: delivery.sentCount,
+    staleCleaned: delivery.staleCleanedCount,
   });
+}
+
+async function handleSessionLogin(request, env, projectId, databaseId, actor, fetchImpl, nowMs) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse(400, { error: "Malformed JSON body" });
+  }
+  const installationId = typeof body?.installationId === "string" ? body.installationId.trim() : "";
+  const headerInstallationId = (request.headers.get("x-vynoza-installation-id") || "").trim();
+  const deviceName = typeof body?.deviceName === "string" ? body.deviceName.trim().slice(0, 80) : "";
+  const appVersion = typeof body?.appVersion === "string" ? body.appVersion.trim().slice(0, 40) : "";
+  if (!ID_REGEX.test(installationId) || deviceName.length === 0 || appVersion.length === 0) {
+    return jsonResponse(400, { error: "Invalid device session payload" });
+  }
+  if (headerInstallationId && headerInstallationId !== installationId) {
+    return jsonResponse(400, { error: "Installation ID header mismatch" });
+  }
+
+  const accessToken = await getGoogleAccessToken(env, fetchImpl, nowMs);
+  const sessionPath = `users/${actor.uid}/sessions/${installationId}`;
+  const existingSession = await firestoreGetDoc(projectId, databaseId, sessionPath, accessToken, fetchImpl);
+  if (existingSession) {
+    if (readBoolField(existingSession, "revoked", false)) {
+      return jsonResponse(403, {
+        error: "This device session has been revoked. Please sign in again.",
+        code: "session_revoked",
+      });
+    }
+    const sessionAuthTimeSec = readIntegerField(existingSession, "authTimeSec");
+    const isFreshReauth = sessionAuthTimeSec !== null && actor.authTime > sessionAuthTimeSec;
+    if (isSessionExpired(existingSession, nowMs) && !isFreshReauth) {
+      return jsonResponse(403, {
+        error: "Device session expired. Please sign in again.",
+        code: "session_expired",
+      });
+    }
+    if (sessionAuthTimeSec !== null && actor.authTime < sessionAuthTimeSec) {
+      return jsonResponse(403, {
+        error: "Token auth_time predates active device session",
+        code: "stale_token_auth_time",
+      });
+    }
+    if (sessionAuthTimeSec === null) {
+      const legacyCreatedAtMs = readTimestampMs(existingSession, "createdAt");
+      if (legacyCreatedAtMs !== null && legacyCreatedAtMs > actor.authTime * 1000 + 300_000) {
+        return jsonResponse(403, {
+          error: "Token auth_time predates legacy device session",
+          code: "stale_token_auth_time",
+        });
+      }
+      const allSessions = await firestoreListDocs(
+        projectId,
+        databaseId,
+        `users/${actor.uid}/sessions`,
+        accessToken,
+        fetchImpl
+      );
+      const matchesRevokedAuthTime = allSessions.some(
+        (doc) =>
+          readBoolField(doc, "revoked", false) &&
+          readIntegerField(doc, "authTimeSec") === actor.authTime
+      );
+      if (matchesRevokedAuthTime) {
+        return jsonResponse(403, {
+          error: "Reauthentication required after device session revocation.",
+          code: "session_revoked",
+        });
+      }
+    }
+  } else {
+    // Reject creating a spoofed installationId with the exact auth_time of an already-revoked session
+    const allSessions = await firestoreListDocs(
+      projectId,
+      databaseId,
+      `users/${actor.uid}/sessions`,
+      accessToken,
+      fetchImpl
+    );
+    const matchesRevokedAuthTime = allSessions.some(
+      (doc) =>
+        readBoolField(doc, "revoked", false) &&
+        readIntegerField(doc, "authTimeSec") === actor.authTime
+    );
+    if (matchesRevokedAuthTime) {
+      return jsonResponse(403, {
+        error: "Reauthentication required after device session revocation.",
+        code: "session_revoked",
+      });
+    }
+  }
+
+  const shouldTriggerAlert = !existingSession;
+  const nowIso = new Date(nowMs).toISOString();
+  const createdAtIso = existingSession?.fields?.createdAt?.timestampValue || nowIso;
+  const expiresAtIso = new Date(nowMs + SESSION_TTL_MS).toISOString();
+  const existingAuthTimeSec = existingSession ? readIntegerField(existingSession, "authTimeSec") : null;
+  const nextAuthTimeSec =
+    existingAuthTimeSec !== null ? Math.max(existingAuthTimeSec, actor.authTime) : actor.authTime;
+  const coarseLocation = buildCoarseLocation(request);
+
+  const sessionFields = {
+    installationId: { stringValue: installationId },
+    userId: { stringValue: actor.uid },
+    deviceName: { stringValue: deviceName },
+    platform: { stringValue: "android" },
+    appVersion: { stringValue: appVersion },
+    revoked: { booleanValue: false },
+    createdAt: { timestampValue: createdAtIso },
+    lastActiveAt: { timestampValue: nowIso },
+    expiresAt: { timestampValue: expiresAtIso },
+    authTimeSec: { integerValue: String(nextAuthTimeSec) },
+  };
+  if (coarseLocation) {
+    sessionFields.approximateLocation = { stringValue: coarseLocation };
+  }
+
+  await firestorePatchDoc(
+    projectId,
+    databaseId,
+    sessionPath,
+    sessionFields,
+    Object.keys(sessionFields),
+    accessToken,
+    fetchImpl
+  );
+
+  let alertSent = 0;
+  let alertNotificationId = null;
+  if (shouldTriggerAlert) {
+    const nowSec = Math.floor(nowMs / 1000);
+    alertNotificationId = `sec_${installationId}_${nowSec}`.slice(0, 128);
+    const alertMessage = coarseLocation
+      ? `New sign-in on ${deviceName} near ${coarseLocation}`
+      : `New sign-in detected on ${deviceName}`;
+
+    const notifFields = {
+      recipientId: { stringValue: actor.uid },
+      actorId: { stringValue: actor.uid },
+      actorUsername: { stringValue: "vynoza_security" },
+      type: { stringValue: "security_alert" },
+      deviceName: { stringValue: deviceName },
+      sessionId: { stringValue: installationId },
+      message: { stringValue: alertMessage.slice(0, 240) },
+      read: { booleanValue: false },
+      createdAt: { timestampValue: nowIso },
+    };
+    if (coarseLocation) {
+      notifFields.approximateLocation = { stringValue: coarseLocation };
+    }
+
+    await firestorePatchDoc(
+      projectId,
+      databaseId,
+      `users/${actor.uid}/notifications/${alertNotificationId}`,
+      notifFields,
+      Object.keys(notifFields),
+      accessToken,
+      fetchImpl
+    );
+
+    const dataPayload = {
+      type: "security_alert",
+      recipientId: actor.uid,
+      actorId: actor.uid,
+      actorUsername: "vynoza_security",
+      notificationId: alertNotificationId,
+      sessionId: installationId,
+      deviceName,
+      title: "Security Alert",
+      body: alertMessage.slice(0, 240),
+    };
+    if (coarseLocation) {
+      dataPayload.approximateLocation = coarseLocation;
+    }
+
+    const delivery = await dispatchFcmToUserDevices({
+      projectId,
+      databaseId,
+      recipientId: actor.uid,
+      dataPayload,
+      accessToken,
+      fetchImpl,
+    });
+    alertSent = delivery.sentCount;
+  }
+
+  return jsonResponse(200, {
+    ok: true,
+    isNewDeviceAlert: shouldTriggerAlert,
+    alertNotificationId,
+    sent: alertSent,
+    approximateLocation: coarseLocation,
+    expiresAt: expiresAtIso,
+  });
+}
+
+async function handleSessionRevoke(request, env, projectId, databaseId, actor, fetchImpl, nowMs) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse(400, { error: "Malformed JSON body" });
+  }
+  const targetInstallationId =
+    typeof body?.targetInstallationId === "string" ? body.targetInstallationId.trim() : "";
+  if (!ID_REGEX.test(targetInstallationId)) {
+    return jsonResponse(400, { error: "Invalid targetInstallationId" });
+  }
+
+  const accessToken = await getGoogleAccessToken(env, fetchImpl, nowMs);
+  const sessionCheck = await verifyCallerSession(
+    request,
+    projectId,
+    databaseId,
+    actor,
+    accessToken,
+    fetchImpl,
+    nowMs
+  );
+  if (sessionCheck.errorResponse) {
+    return sessionCheck.errorResponse;
+  }
+  if (targetInstallationId === sessionCheck.installationId) {
+    return jsonResponse(400, {
+      error: "Cannot revoke the currently active device session",
+      code: "cannot_revoke_current_session",
+    });
+  }
+
+  const sessionPath = `users/${actor.uid}/sessions/${targetInstallationId}`;
+  const existingSession = await firestoreGetDoc(projectId, databaseId, sessionPath, accessToken, fetchImpl);
+  if (existingSession) {
+    const nowIso = new Date(nowMs).toISOString();
+    await firestorePatchDoc(
+      projectId,
+      databaseId,
+      sessionPath,
+      {
+        revoked: { booleanValue: true },
+        revokedAt: { timestampValue: nowIso },
+        lastActiveAt: { timestampValue: nowIso },
+      },
+      ["revoked", "revokedAt", "lastActiveAt"],
+      accessToken,
+      fetchImpl
+    );
+  }
+  await firestoreDeleteDoc(
+    projectId,
+    databaseId,
+    `users/${actor.uid}/fcm_tokens/${targetInstallationId}`,
+    accessToken,
+    fetchImpl
+  );
+
+  return jsonResponse(200, {
+    ok: true,
+    revokedInstallationId: targetInstallationId,
+  });
+}
+
+async function handleSessionLogout(request, env, projectId, databaseId, actor, fetchImpl, nowMs) {
+  let body = {};
+  try {
+    body = await request.json();
+  } catch {
+    body = {};
+  }
+  const headerInstallationId = (request.headers.get("x-vynoza-installation-id") || "").trim();
+  const bodyInstallationId = typeof body?.installationId === "string" ? body.installationId.trim() : "";
+  const installationId = bodyInstallationId || headerInstallationId;
+  if (!ID_REGEX.test(installationId)) {
+    return jsonResponse(400, { error: "Invalid installationId" });
+  }
+  if (headerInstallationId && bodyInstallationId && headerInstallationId !== bodyInstallationId) {
+    return jsonResponse(400, { error: "Installation ID header mismatch" });
+  }
+
+  const accessToken = await getGoogleAccessToken(env, fetchImpl, nowMs);
+  await firestoreDeleteDoc(
+    projectId,
+    databaseId,
+    `users/${actor.uid}/fcm_tokens/${installationId}`,
+    accessToken,
+    fetchImpl
+  );
+
+  const sessionPath = `users/${actor.uid}/sessions/${installationId}`;
+  const existingSession = await firestoreGetDoc(projectId, databaseId, sessionPath, accessToken, fetchImpl);
+  if (existingSession) {
+    const ownerId = readStringField(existingSession, "userId");
+    if (!ownerId || ownerId === actor.uid) {
+      const nowIso = new Date(nowMs).toISOString();
+      await firestorePatchDoc(
+        projectId,
+        databaseId,
+        sessionPath,
+        {
+          revoked: { booleanValue: true },
+          revokedAt: { timestampValue: nowIso },
+          lastActiveAt: { timestampValue: nowIso },
+        },
+        ["revoked", "revokedAt", "lastActiveAt"],
+        accessToken,
+        fetchImpl
+      );
+    }
+  }
+
+  return jsonResponse(200, { ok: true, installationId });
+}
+
+async function handleMediaUploadSignature(request, env, projectId, databaseId, actor, fetchImpl, nowMs) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse(400, { error: "Malformed JSON body" });
+  }
+  const visibility = typeof body?.visibility === "string" ? body.visibility.trim().toLowerCase() : "public";
+  if (visibility !== "public" && visibility !== "followers" && visibility !== "private") {
+    return jsonResponse(400, { error: "Invalid visibility" });
+  }
+
+  const accessToken = await getGoogleAccessToken(env, fetchImpl, nowMs);
+  const sessionCheck = await verifyCallerSession(
+    request,
+    projectId,
+    databaseId,
+    actor,
+    accessToken,
+    fetchImpl,
+    nowMs
+  );
+  if (sessionCheck.errorResponse) {
+    return sessionCheck.errorResponse;
+  }
+
+  const cloudName = env.CLOUDINARY_CLOUD_NAME || "idkq3e9l";
+  const apiKey = env.CLOUDINARY_API_KEY;
+  const apiSecret = env.CLOUDINARY_API_SECRET;
+  const requiresProtectedDelivery = visibility === "followers" || visibility === "private";
+
+  if (!requiresProtectedDelivery || !apiKey || !apiSecret) {
+    return jsonResponse(200, {
+      signed: false,
+      cloudName,
+      deliveryType: "upload",
+      reason: requiresProtectedDelivery ? "cloudinary_credentials_not_configured" : "public_visibility",
+    });
+  }
+
+  const folder = "vynoza/videos";
+  const timestamp = String(Math.floor(nowMs / 1000));
+  const uploadType = "authenticated";
+  const signature = await sha1Hex(
+    `folder=${folder}&timestamp=${timestamp}&type=${uploadType}${apiSecret}`
+  );
+
+  return jsonResponse(200, {
+    signed: true,
+    cloudName,
+    apiKey,
+    timestamp,
+    signature,
+    folder,
+    deliveryType: "authenticated",
+    uploadType,
+  });
+}
+
+async function handleMediaPlaybackUrl(request, env, projectId, databaseId, actor, fetchImpl, nowMs) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse(400, { error: "Malformed JSON body" });
+  }
+  const videoId = typeof body?.videoId === "string" ? body.videoId.trim() : "";
+  if (!ID_REGEX.test(videoId)) {
+    return jsonResponse(400, { error: "Invalid videoId" });
+  }
+
+  const accessToken = await getGoogleAccessToken(env, fetchImpl, nowMs);
+  const sessionCheck = await verifyCallerSession(
+    request,
+    projectId,
+    databaseId,
+    actor,
+    accessToken,
+    fetchImpl,
+    nowMs
+  );
+  if (sessionCheck.errorResponse) {
+    return sessionCheck.errorResponse;
+  }
+
+  const videoDoc = await firestoreGetDoc(projectId, databaseId, `videos/${videoId}`, accessToken, fetchImpl);
+  if (!videoDoc) {
+    return jsonResponse(404, { error: "Video post not found" });
+  }
+
+  const permitted = await canUserViewVideoDoc(
+    projectId,
+    databaseId,
+    videoDoc,
+    actor.uid,
+    accessToken,
+    fetchImpl
+  );
+  if (!permitted) {
+    return jsonResponse(403, {
+      error: "You do not have permission to view this video",
+      code: "playback_forbidden",
+    });
+  }
+
+  const deliveryType = readStringField(videoDoc, "deliveryType") || "upload";
+  const storagePath = readStringField(videoDoc, "storagePath");
+  const legacyUrl = readStringField(videoDoc, "playbackUrl");
+
+  if (deliveryType === "authenticated") {
+    const cloudName = env.CLOUDINARY_CLOUD_NAME || "idkq3e9l";
+    const apiSecret = env.CLOUDINARY_API_SECRET;
+    if (!apiSecret) {
+      return jsonResponse(503, {
+        error: "Cloudinary signing secret is not configured",
+        code: "cloudinary_secret_missing",
+      });
+    }
+    if (!storagePath) {
+      return jsonResponse(404, { error: "Protected media storage path is missing" });
+    }
+    const signedPlaybackUrl = await buildSignedCloudinaryUrl({
+      cloudName,
+      apiSecret,
+      publicId: storagePath,
+      resourceType: "video",
+      deliveryType: "authenticated",
+      extension: "mp4",
+    });
+    const signedThumbnailUrl = await buildSignedCloudinaryUrl({
+      cloudName,
+      apiSecret,
+      publicId: storagePath,
+      resourceType: "video",
+      deliveryType: "authenticated",
+      extension: "jpg",
+      transform: "so_0,w_480,c_fill,q_auto",
+    });
+    return jsonResponse(200, {
+      playbackUrl: signedPlaybackUrl,
+      thumbnailUrl: signedThumbnailUrl,
+      deliveryType: "authenticated",
+      expiresAt: null,
+      signingMode: "cloudinary_authenticated_capability_url",
+    });
+  }
+
+  if (!legacyUrl) {
+    return jsonResponse(404, { error: "Video playback URL unavailable" });
+  }
+  return jsonResponse(200, {
+    playbackUrl: legacyUrl,
+    thumbnailUrl: deriveUploadThumbnailUrl(legacyUrl),
+    deliveryType: "upload",
+    expiresAt: null,
+    signingMode: "legacy_public_upload",
+  });
+}
+
+function serializePublicProfileDoc(doc) {
+  const userId = readStringField(doc, "userId") || (doc?.name ? doc.name.split("/").pop() : "");
+  return {
+    userId,
+    username: readStringField(doc, "username") || "",
+    displayName: readStringField(doc, "displayName") || "",
+    bio: readStringField(doc, "bio") || "",
+    avatarUrl: readStringField(doc, "avatarUrl"),
+    discoverable: readBoolField(doc, "discoverable", true),
+    privateAccount: readBoolField(doc, "privateAccount", false),
+    followersCount: readIntegerField(doc, "followersCount") ?? 0,
+    followingCount: readIntegerField(doc, "followingCount") ?? 0,
+    videosCount: readIntegerField(doc, "videosCount") ?? 0,
+  };
+}
+
+async function handleDiscoverCreators(request, env, projectId, databaseId, actor, fetchImpl, nowMs) {
+  const accessToken = await getGoogleAccessToken(env, fetchImpl, nowMs);
+  const sessionCheck = await verifyCallerSession(
+    request,
+    projectId,
+    databaseId,
+    actor,
+    accessToken,
+    fetchImpl,
+    nowMs
+  );
+  if (sessionCheck.errorResponse) {
+    return sessionCheck.errorResponse;
+  }
+
+  const [candidateDocs, actorBlockedDocs] = await Promise.all([
+    firestoreRunQuery(
+      projectId,
+      databaseId,
+      {
+        from: [{ collectionId: "users_public" }],
+        where: {
+          compositeFilter: {
+            op: "AND",
+            filters: [
+              {
+                fieldFilter: {
+                  field: { fieldPath: "discoverable" },
+                  op: "EQUAL",
+                  value: { booleanValue: true },
+                },
+              },
+              {
+                fieldFilter: {
+                  field: { fieldPath: "privateAccount" },
+                  op: "EQUAL",
+                  value: { booleanValue: false },
+                },
+              },
+            ],
+          },
+        },
+        limit: 40,
+      },
+      accessToken,
+      fetchImpl
+    ),
+    firestoreListDocs(projectId, databaseId, `users/${actor.uid}/blocked`, accessToken, fetchImpl),
+  ]);
+
+  const blockedByActor = new Set(
+    actorBlockedDocs
+      .map((doc) => readStringField(doc, "blockedUserId") || (doc?.name ? doc.name.split("/").pop() : ""))
+      .filter(Boolean)
+  );
+
+  const visibleCandidates = candidateDocs
+    .map(serializePublicProfileDoc)
+    .filter(
+      (profile) =>
+        profile.userId &&
+        profile.userId !== actor.uid &&
+        !profile.privateAccount &&
+        !blockedByActor.has(profile.userId)
+    );
+
+  const reverseBlockChecks = await Promise.all(
+    visibleCandidates.map(async (profile) => {
+      const blockedDoc = await firestoreGetDoc(
+        projectId,
+        databaseId,
+        `users/${profile.userId}/blocked/${actor.uid}`,
+        accessToken,
+        fetchImpl
+      );
+      return blockedDoc ? null : profile;
+    })
+  );
+
+  return jsonResponse(200, {
+    creators: reverseBlockChecks.filter(Boolean).slice(0, 30),
+  });
+}
+
+async function handleDiscoverUsername(request, env, projectId, databaseId, actor, fetchImpl, nowMs) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse(400, { error: "Malformed JSON body" });
+  }
+  const cleanUsername =
+    typeof body?.username === "string" ? body.username.trim().replace(/^@+/, "").toLowerCase() : "";
+  if (!/^[a-z0-9_.]{3,30}$/.test(cleanUsername)) {
+    return jsonResponse(400, { error: "Invalid username" });
+  }
+
+  const accessToken = await getGoogleAccessToken(env, fetchImpl, nowMs);
+  const sessionCheck = await verifyCallerSession(
+    request,
+    projectId,
+    databaseId,
+    actor,
+    accessToken,
+    fetchImpl,
+    nowMs
+  );
+  if (sessionCheck.errorResponse) {
+    return sessionCheck.errorResponse;
+  }
+
+  const docs = await firestoreRunQuery(
+    projectId,
+    databaseId,
+    {
+      from: [{ collectionId: "users_public" }],
+      where: {
+        compositeFilter: {
+          op: "AND",
+          filters: [
+            {
+              fieldFilter: {
+                field: { fieldPath: "discoverable" },
+                op: "EQUAL",
+                value: { booleanValue: true },
+              },
+            },
+            {
+              fieldFilter: {
+                field: { fieldPath: "privateAccount" },
+                op: "EQUAL",
+                value: { booleanValue: false },
+              },
+            },
+            {
+              fieldFilter: {
+                field: { fieldPath: "username" },
+                op: "EQUAL",
+                value: { stringValue: cleanUsername },
+              },
+            },
+          ],
+        },
+      },
+      limit: 1,
+    },
+    accessToken,
+    fetchImpl
+  );
+
+  const match = docs.length > 0 ? serializePublicProfileDoc(docs[0]) : null;
+  if (!match || !match.userId || match.privateAccount) {
+    return jsonResponse(200, { creator: null });
+  }
+  if (match.userId === actor.uid) {
+    return jsonResponse(200, { creator: match });
+  }
+
+  const [actorBlockedTarget, targetBlockedActor] = await Promise.all([
+    firestoreGetDoc(projectId, databaseId, `users/${actor.uid}/blocked/${match.userId}`, accessToken, fetchImpl),
+    firestoreGetDoc(projectId, databaseId, `users/${match.userId}/blocked/${actor.uid}`, accessToken, fetchImpl),
+  ]);
+  if (actorBlockedTarget || targetBlockedActor) {
+    return jsonResponse(200, { creator: null });
+  }
+
+  return jsonResponse(200, { creator: match });
+}
+
+async function handleMediaDelete(request, env, projectId, databaseId, actor, fetchImpl, nowMs) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse(400, { error: "Malformed JSON body" });
+  }
+  const videoId = typeof body?.videoId === "string" ? body.videoId.trim() : "";
+  const publicId = typeof body?.publicId === "string" ? body.publicId.trim() : "";
+  if (!ID_REGEX.test(videoId) || publicId.length === 0 || publicId.length > 500) {
+    return jsonResponse(400, { error: "Invalid videoId or publicId" });
+  }
+
+  const accessToken = await getGoogleAccessToken(env, fetchImpl, nowMs);
+  const sessionCheck = await verifyCallerSession(
+    request,
+    projectId,
+    databaseId,
+    actor,
+    accessToken,
+    fetchImpl,
+    nowMs
+  );
+  if (sessionCheck.errorResponse) {
+    return sessionCheck.errorResponse;
+  }
+
+  const videoDoc = await firestoreGetDoc(projectId, databaseId, `videos/${videoId}`, accessToken, fetchImpl);
+  if (!videoDoc) {
+    return jsonResponse(404, { error: "Video post not found" });
+  }
+  if (readStringField(videoDoc, "authorId") !== actor.uid) {
+    return jsonResponse(403, { error: "Only the post author can delete associated media" });
+  }
+  const storedPath = readStringField(videoDoc, "storagePath");
+  if (storedPath && storedPath !== publicId) {
+    return jsonResponse(403, { error: "Media publicId does not match video storagePath" });
+  }
+  const deliveryType = readStringField(videoDoc, "deliveryType") || "upload";
+
+  const cloudName = env.CLOUDINARY_CLOUD_NAME || "idkq3e9l";
+  const apiKey = env.CLOUDINARY_API_KEY;
+  const apiSecret = env.CLOUDINARY_API_SECRET;
+  if (!apiKey || !apiSecret) {
+    return jsonResponse(200, {
+      ok: true,
+      deleted: false,
+      reason: "cloudinary_credentials_not_configured",
+    });
+  }
+
+  const timestamp = String(Math.floor(nowMs / 1000));
+  const signBase =
+    deliveryType === "authenticated"
+      ? `public_id=${publicId}&timestamp=${timestamp}&type=authenticated${apiSecret}`
+      : `public_id=${publicId}&timestamp=${timestamp}${apiSecret}`;
+  const signature = await sha1Hex(signBase);
+  const form = new URLSearchParams({
+    public_id: publicId,
+    timestamp,
+    api_key: apiKey,
+    signature,
+  });
+  if (deliveryType === "authenticated") {
+    form.set("type", "authenticated");
+  }
+
+  const cloudinaryRes = await fetchImpl(
+    `https://api.cloudinary.com/v1_1/${encodeURIComponent(cloudName)}/video/destroy`,
+    {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: form.toString(),
+    }
+  );
+  if (!cloudinaryRes.ok) {
+    const errText = await cloudinaryRes.text();
+    return jsonResponse(502, {
+      error: `Cloudinary destroy failed (${cloudinaryRes.status}): ${errText}`,
+    });
+  }
+  const resultJson = await cloudinaryRes.json();
+  return jsonResponse(200, {
+    ok: true,
+    deleted: resultJson?.result === "ok" || resultJson?.result === "not found",
+    cloudinaryResult: resultJson?.result || "unknown",
+  });
+}
+
+export async function handleRequest(request, env, dependencies = {}) {
+  const fetchImpl = dependencies.fetchImpl || fetch;
+  const nowMs = dependencies.nowMs ? dependencies.nowMs() : Date.now();
+  const url = new URL(request.url);
+
+  if (request.method === "GET" && url.pathname === "/health") {
+    return jsonResponse(200, { ok: true, service: "vynoza-push-worker" });
+  }
+
+  if (request.method !== "POST") {
+    return jsonResponse(404, { error: "Not found" });
+  }
+
+  const allowedRoutes = new Set([
+    "/notify",
+    "/session/login",
+    "/session/revoke",
+    "/session/logout",
+    "/media/delete",
+    "/media/upload-signature",
+    "/media/playback-url",
+    "/discover/creators",
+    "/discover/username",
+  ]);
+  if (!allowedRoutes.has(url.pathname)) {
+    return jsonResponse(404, { error: "Not found" });
+  }
+
+  const projectId = env.FIREBASE_PROJECT_ID;
+  const databaseId = env.FIRESTORE_DATABASE_ID;
+  if (!projectId || !databaseId) {
+    return jsonResponse(500, { error: "Firebase project configuration missing" });
+  }
+
+  const authResult = await authenticateActor(request, projectId, fetchImpl, nowMs);
+  if (authResult.errorResponse) {
+    return authResult.errorResponse;
+  }
+
+  if (url.pathname === "/notify") {
+    return handleNotify(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
+  }
+  if (url.pathname === "/session/login") {
+    return handleSessionLogin(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
+  }
+  if (url.pathname === "/session/revoke") {
+    return handleSessionRevoke(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
+  }
+  if (url.pathname === "/session/logout") {
+    return handleSessionLogout(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
+  }
+  if (url.pathname === "/media/upload-signature") {
+    return handleMediaUploadSignature(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
+  }
+  if (url.pathname === "/media/playback-url") {
+    return handleMediaPlaybackUrl(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
+  }
+  if (url.pathname === "/discover/creators") {
+    return handleDiscoverCreators(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
+  }
+  if (url.pathname === "/discover/username") {
+    return handleDiscoverUsername(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
+  }
+  return handleMediaDelete(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
 }
 
 export default {

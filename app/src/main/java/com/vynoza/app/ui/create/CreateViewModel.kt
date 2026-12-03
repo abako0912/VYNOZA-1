@@ -4,6 +4,11 @@ import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.google.firebase.Firebase
+import com.google.firebase.auth.auth
+import com.vynoza.app.BuildConfig
+import com.vynoza.app.core.model.PostVisibility
+import com.vynoza.app.data.preferences.VynozaPreferencesProvider
 import com.vynoza.app.data.repository.UserRepository
 import com.vynoza.app.data.repository.VideoRepository
 import com.vynoza.app.data.service.ClipSource
@@ -17,6 +22,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
 
 sealed interface PublishPostState {
   data object Idle : PublishPostState
@@ -28,8 +34,10 @@ sealed interface PublishPostState {
 
 private data class UploadedClipCache(
   val clipUri: String,
+  val visibility: String,
   val secureUrl: String,
   val publicId: String,
+  val deliveryType: String,
 )
 
 data class CreateUiState(
@@ -44,18 +52,42 @@ data class CreateUiState(
     get() = publishState is PublishPostState.Uploading || publishState is PublishPostState.SavingPost
 }
 
-class CreateViewModel(
+class CreateViewModel private constructor(
   private val mediaStorageService: MediaStorageService,
   private val currentUserId: String,
-  private val postPublisher: suspend (
+  private val authTokenProvider: suspend () -> String?,
+  private val installationIdProvider: suspend (Context) -> String?,
+  private val workerBaseUrlProvider: () -> String,
+  private val postPublisherWithDelivery: suspend (
     caption: String,
     visibility: String,
     secureUrl: String,
     publicId: String,
-  ) -> Result<String> = { _, _, _, _ ->
-    Result.failure(IllegalStateException("Video repository is not configured."))
-  },
+    deliveryType: String,
+  ) -> Result<String>,
 ) : ViewModel() {
+
+  constructor(
+    mediaStorageService: MediaStorageService,
+    currentUserId: String,
+    postPublisher: suspend (
+      caption: String,
+      visibility: String,
+      secureUrl: String,
+      publicId: String,
+    ) -> Result<String> = { _, _, _, _ ->
+      Result.failure(IllegalStateException("Video repository is not configured."))
+    },
+  ) : this(
+    mediaStorageService = mediaStorageService,
+    currentUserId = currentUserId,
+    authTokenProvider = { null },
+    installationIdProvider = { null },
+    workerBaseUrlProvider = { "" },
+    postPublisherWithDelivery = { caption, visibility, secureUrl, publicId, _ ->
+      postPublisher(caption, visibility, secureUrl, publicId)
+    },
+  )
 
   constructor(
     mediaStorageService: MediaStorageService,
@@ -65,7 +97,14 @@ class CreateViewModel(
   ) : this(
     mediaStorageService = mediaStorageService,
     currentUserId = currentUserId,
-    postPublisher = { caption, visibility, secureUrl, publicId ->
+    authTokenProvider = {
+      runCatching { Firebase.auth.currentUser?.getIdToken(false)?.await()?.token?.trim() }.getOrNull()
+    },
+    installationIdProvider = { ctx ->
+      runCatching { VynozaPreferencesProvider.get(ctx.applicationContext).getOrCreateInstallationId() }.getOrNull()
+    },
+    workerBaseUrlProvider = { BuildConfig.VYNOZA_PUSH_WORKER_URL },
+    postPublisherWithDelivery = { caption, visibility, secureUrl, publicId, deliveryType ->
       videoRepository.publishVideoPost(
         userId = currentUserId,
         caption = caption,
@@ -73,6 +112,7 @@ class CreateViewModel(
         secureUrl = secureUrl,
         publicId = publicId,
         userRepository = userRepository,
+        deliveryType = deliveryType,
       )
     },
   )
@@ -112,7 +152,7 @@ class CreateViewModel(
 
   fun onVisibilitySelected(visibility: String) {
     if (_uiState.value.isPublishing) return
-    val normalized = if (visibility == "private") "private" else "public"
+    val normalized = PostVisibility.fromWire(visibility.trim().lowercase()).wireValue
     _uiState.update { it.copy(visibility = normalized) }
   }
 
@@ -128,7 +168,7 @@ class CreateViewModel(
     val clip = mediaStorageService.inspectLocalClip(context, uri, source)
     val validation = mediaStorageService.validateClipForUpload(context, clip)
     val validationError = (validation as? ClipValidationResult.Invalid)?.reason
-    val normalizedVisibility = if (visibility == "private") "private" else "public"
+    val normalizedVisibility = PostVisibility.fromWire(visibility.trim().lowercase()).wireValue
     uploadedClipCache = null
 
     _uiState.value =
@@ -180,16 +220,31 @@ class CreateViewModel(
     viewModelScope.launch {
       try {
         val clipKey = clip.uri.toString()
-        val cached = uploadedClipCache?.takeIf { it.clipUri == clipKey }
+        val cached =
+          uploadedClipCache?.takeIf {
+            it.clipUri == clipKey &&
+              (it.visibility == snapshot.visibility ||
+                (it.visibility != "public" && snapshot.visibility != "public" && it.deliveryType == "authenticated"))
+          }
 
-        val (secureUrl, publicId) =
+        val (secureUrl, publicId, deliveryType) =
           if (cached != null) {
-            cached.secureUrl to cached.publicId
+            Triple(cached.secureUrl, cached.publicId, cached.deliveryType)
           } else {
             _uiState.update { it.copy(publishState = PublishPostState.Uploading(progress = 0f)) }
+            val appCtx = context.applicationContext
+            val idToken = authTokenProvider()
+            val installationId = installationIdProvider(appCtx)
             when (
               val uploadResult =
-                mediaStorageService.uploadVideo(context.applicationContext, clip) { progress ->
+                mediaStorageService.uploadVideo(
+                  context = appCtx,
+                  clip = clip,
+                  visibility = snapshot.visibility,
+                  workerBaseUrl = workerBaseUrlProvider(),
+                  firebaseIdToken = idToken,
+                  installationId = installationId,
+                ) { progress ->
                   _uiState.update { current ->
                     if (current.publishState is PublishPostState.Uploading) {
                       current.copy(publishState = PublishPostState.Uploading(progress))
@@ -203,10 +258,12 @@ class CreateViewModel(
                 uploadedClipCache =
                   UploadedClipCache(
                     clipUri = clipKey,
+                    visibility = snapshot.visibility,
                     secureUrl = uploadResult.secureUrl,
                     publicId = uploadResult.publicId,
+                    deliveryType = uploadResult.deliveryType,
                   )
-                uploadResult.secureUrl to uploadResult.publicId
+                Triple(uploadResult.secureUrl, uploadResult.publicId, uploadResult.deliveryType)
               }
               is VideoUploadResult.Error -> {
                 _uiState.update {
@@ -219,7 +276,7 @@ class CreateViewModel(
 
         _uiState.update { it.copy(publishState = PublishPostState.SavingPost) }
         val saveResult =
-          postPublisher(cleanCaption, snapshot.visibility, secureUrl, publicId)
+          postPublisherWithDelivery(cleanCaption, snapshot.visibility, secureUrl, publicId, deliveryType)
 
         saveResult
           .onSuccess { videoId ->

@@ -23,6 +23,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Comment
+import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -84,6 +85,7 @@ import java.util.Locale
 data class VideoCommentsUiState(
   val activeVideoId: String? = null,
   val highlightedCommentId: String? = null,
+  val replyingTo: VideoComment? = null,
   val draftText: String = "",
   val comments: List<VideoComment> = emptyList(),
   val isLoading: Boolean = false,
@@ -101,6 +103,7 @@ class VideoCommentsDelegate(
 ) {
   private val _activeVideoId = MutableStateFlow<String?>(null)
   private val _highlightedCommentId = MutableStateFlow<String?>(null)
+  private val _replyingTo = MutableStateFlow<VideoComment?>(null)
   private val _refreshCounter = MutableStateFlow(0)
   private val _draftText = MutableStateFlow("")
   private val _isSubmitting = MutableStateFlow(false)
@@ -136,17 +139,20 @@ class VideoCommentsDelegate(
 
   val uiState: StateFlow<VideoCommentsUiState> =
     combine(
-      combine(_activeVideoId, _highlightedCommentId) { videoId, highlightId -> videoId to highlightId },
+      combine(_activeVideoId, _highlightedCommentId, _replyingTo) { videoId, highlightId, reply ->
+        Triple(videoId, highlightId, reply)
+      },
       _draftText,
       commentsStreamState,
       _actionError,
       combine(_isSubmitting, _deletingCommentIds) { submitting, deletingIds ->
         submitting to deletingIds
       },
-    ) { (activeVideoId, highlightedCommentId), draftText, streamState, actionError, (isSubmitting, deletingIds) ->
+    ) { (activeVideoId, highlightedCommentId, replyingTo), draftText, streamState, actionError, (isSubmitting, deletingIds) ->
       VideoCommentsUiState(
         activeVideoId = activeVideoId,
         highlightedCommentId = highlightedCommentId,
+        replyingTo = replyingTo,
         draftText = draftText,
         comments = (streamState as? UiState.Success)?.data.orEmpty(),
         isLoading = activeVideoId != null && streamState is UiState.Loading,
@@ -167,6 +173,7 @@ class VideoCommentsDelegate(
     _highlightedCommentId.value = cleanHighlight
     if (_activeVideoId.value != videoId) {
       _draftText.value = ""
+      _replyingTo.value = null
       _actionError.value = null
       _activeVideoId.value = videoId
     }
@@ -175,8 +182,18 @@ class VideoCommentsDelegate(
   fun closeComments() {
     _activeVideoId.value = null
     _highlightedCommentId.value = null
+    _replyingTo.value = null
     _draftText.value = ""
     _actionError.value = null
+  }
+
+  fun startReply(comment: VideoComment) {
+    _replyingTo.value = comment
+    _actionError.value = null
+  }
+
+  fun cancelReply() {
+    _replyingTo.value = null
   }
 
   fun retryLoad() {
@@ -202,14 +219,32 @@ class VideoCommentsDelegate(
       _actionError.value = "Comment cannot be empty."
       return
     }
+    val replyTarget = _replyingTo.value
 
     _isSubmitting.value = true
     _actionError.value = null
     scope.launch {
       try {
-        videoRepository
-          .addComment(userId = currentUserId, videoId = videoId, text = trimmed)
-          .onSuccess { _draftText.value = "" }
+        val result =
+          if (replyTarget != null) {
+            videoRepository.addCommentReply(
+              userId = currentUserId,
+              videoId = videoId,
+              text = trimmed,
+              parentComment = replyTarget,
+            )
+          } else {
+            videoRepository.addComment(
+              userId = currentUserId,
+              videoId = videoId,
+              text = trimmed,
+            )
+          }
+        result
+          .onSuccess {
+            _draftText.value = ""
+            _replyingTo.value = null
+          }
           .onFailure { err ->
             _actionError.value = err.localizedMessage ?: "Unable to post comment right now."
           }
@@ -263,6 +298,8 @@ fun CommentsBottomSheet(
   onDeleteComment: (VideoComment) -> Unit,
   onClearError: () -> Unit,
   onOpenCreatorProfile: (String) -> Unit = {},
+  onStartReply: (VideoComment) -> Unit = {},
+  onCancelReply: () -> Unit = {},
 ) {
   val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
   val displayedCount =
@@ -410,6 +447,7 @@ fun CommentsBottomSheet(
                       onOpenCreatorProfile(comment.authorId)
                     }
                   },
+                  onReplyClick = { onStartReply(comment) },
                   onDeleteClick = { onDeleteComment(comment) },
                 )
               }
@@ -419,6 +457,36 @@ fun CommentsBottomSheet(
       }
 
       HorizontalDivider(color = VynozaBorderSubtle)
+
+      if (state.replyingTo != null) {
+        Surface(
+          color = VynozaVioletContainer.copy(alpha = 0.55f),
+          modifier = Modifier.fillMaxWidth().testTag("comment_replying_banner"),
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Text(
+              text = "Replying to @${state.replyingTo.authorUsername}",
+              style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+              color = VynozaLavenderSoft,
+            )
+            IconButton(
+              onClick = onCancelReply,
+              modifier = Modifier.size(36.dp).testTag("comment_cancel_reply_button"),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.Close,
+                contentDescription = "Cancel reply",
+                tint = VynozaLavenderSoft,
+                modifier = Modifier.size(18.dp),
+              )
+            }
+          }
+        }
+      }
 
       val canSend = state.draftText.trim().isNotEmpty() && !state.isSubmitting
       val sendLabel = stringResource(R.string.send_comment)
@@ -434,7 +502,12 @@ fun CommentsBottomSheet(
           maxLines = 4,
           placeholder = {
             Text(
-              text = stringResource(R.string.comment_input_hint),
+              text =
+                if (state.replyingTo != null) {
+                  "Reply to @${state.replyingTo.authorUsername}..."
+                } else {
+                  stringResource(R.string.comment_input_hint)
+                },
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
           },
@@ -491,6 +564,7 @@ private fun CommentItemRow(
   isHighlighted: Boolean,
   isDeleting: Boolean,
   onAuthorClick: () -> Unit,
+  onReplyClick: () -> Unit,
   onDeleteClick: () -> Unit,
 ) {
   val displayLabel = comment.authorDisplayName.ifBlank { comment.authorUsername }
@@ -550,11 +624,46 @@ private fun CommentItemRow(
           modifier = Modifier.testTag("comment_timestamp_${comment.id}"),
         )
       }
+      if (!comment.replyToUsername.isNullOrBlank()) {
+        Text(
+          text = "Replying to @${comment.replyToUsername}",
+          style = MaterialTheme.typography.labelSmall,
+          color = VynozaLavenderSoft,
+          modifier = Modifier.testTag("comment_reply_target_${comment.id}"),
+        )
+      }
       Text(
         text = comment.text,
         style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.colorScheme.onSurface,
       )
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+      ) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(4.dp),
+          modifier =
+            Modifier
+              .clip(RoundedCornerShape(8.dp))
+              .clickable(onClick = onReplyClick)
+              .padding(horizontal = 6.dp, vertical = 4.dp)
+              .testTag("reply_comment_button_${comment.id}"),
+        ) {
+          Icon(
+            imageVector = Icons.AutoMirrored.Rounded.Reply,
+            contentDescription = "Reply to @${comment.authorUsername}",
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(14.dp),
+          )
+          Text(
+            text = "Reply",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        }
+      }
     }
 
     if (isOwnedByCurrentUser) {

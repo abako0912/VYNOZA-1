@@ -44,6 +44,9 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -63,6 +66,7 @@ import com.vynoza.app.R
 import com.vynoza.app.core.model.UiState
 import com.vynoza.app.core.model.UserPublicProfile
 import com.vynoza.app.core.model.VideoPost
+import com.vynoza.app.data.service.ProtectedPlaybackMedia
 import com.vynoza.app.ui.components.CommentsBottomSheet
 import com.vynoza.app.ui.components.VynozaCreatorAvatar
 import com.vynoza.app.ui.components.VynozaEmptyStateCard
@@ -124,6 +128,8 @@ fun HomeScreen(
       onSubmitComment = viewModel::submitComment,
       onDeleteComment = viewModel::deleteComment,
       onClearError = viewModel::clearCommentError,
+      onStartReply = viewModel::startReplyToComment,
+      onCancelReply = viewModel::cancelCommentReply,
       onOpenCreatorProfile = { authorId ->
         if (authorId.isNotBlank()) {
           viewModel.closeComments()
@@ -255,6 +261,7 @@ fun HomeScreen(
                 }
               },
               startFeedMuted = startFeedMuted,
+              onResolvePlaybackMedia = viewModel::resolveVideoPlaybackMedia,
             )
           }
         }
@@ -383,8 +390,33 @@ private fun VideoFeedCard(
   onShare: () -> Unit,
   onOpenCreatorProfile: () -> Unit,
   startFeedMuted: Boolean = false,
+  onResolvePlaybackMedia: (suspend (VideoPost) -> ProtectedPlaybackMedia?)? = null,
 ) {
-  val playbackUrl = post.playbackUrl?.takeIf { it.isNotBlank() }
+  val directPlaybackUrl =
+    post.playbackUrl?.trim()?.takeIf { it.isNotBlank() && post.deliveryType != "authenticated" }
+  var resolvedPlaybackUrl by remember(post.id, directPlaybackUrl) { mutableStateOf(directPlaybackUrl) }
+  var isResolvingPlayback by remember(post.id, directPlaybackUrl) {
+    mutableStateOf(directPlaybackUrl == null && post.canAttemptPlayback() && onResolvePlaybackMedia != null)
+  }
+
+  LaunchedEffect(post.id, post.deliveryType, directPlaybackUrl) {
+    if (directPlaybackUrl != null) {
+      resolvedPlaybackUrl = directPlaybackUrl
+      isResolvingPlayback = false
+      return@LaunchedEffect
+    }
+    if (!post.canAttemptPlayback() || onResolvePlaybackMedia == null) {
+      resolvedPlaybackUrl = null
+      isResolvingPlayback = false
+      return@LaunchedEffect
+    }
+    isResolvingPlayback = true
+    val media = runCatching { onResolvePlaybackMedia(post) }.getOrNull()
+    resolvedPlaybackUrl = media?.playbackUrl?.trim()?.takeIf { it.isNotBlank() }
+    isResolvingPlayback = false
+  }
+
+  val playbackUrl = resolvedPlaybackUrl
   Box(
     modifier = Modifier
       .fillMaxSize()
@@ -416,6 +448,10 @@ private fun VideoFeedCard(
             )
           )
       )
+    } else if (isResolvingPlayback) {
+      Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        CircularProgressIndicator(color = VynozaPurplePrimary)
+      }
     } else {
       Column(
         modifier = Modifier.align(Alignment.Center),

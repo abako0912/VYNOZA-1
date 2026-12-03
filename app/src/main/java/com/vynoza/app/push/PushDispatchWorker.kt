@@ -14,6 +14,7 @@ import androidx.work.WorkerParameters
 import com.google.firebase.Firebase
 import com.google.firebase.auth.auth
 import com.vynoza.app.BuildConfig
+import com.vynoza.app.data.preferences.VynozaPreferencesProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.tasks.await
@@ -51,17 +52,19 @@ class PushDispatchWorker(
       )
 
     return try {
+      val installationId =
+        VynozaPreferencesProvider.get(applicationContext).getOrCreateInstallationId()
       val initialToken = currentUser.getIdToken(false).await()?.token.orEmpty()
       val client = PushDispatchClient()
       var outcome =
         withContext(Dispatchers.IO) {
-          client.dispatch(workerUrl, initialToken, requestPayload)
+          client.dispatch(workerUrl, initialToken, requestPayload, installationId)
         }
       if (outcome is PushDispatchOutcome.Unauthorized) {
         val refreshedToken = currentUser.getIdToken(true).await()?.token.orEmpty()
         outcome =
           withContext(Dispatchers.IO) {
-            client.dispatch(workerUrl, refreshedToken, requestPayload)
+            client.dispatch(workerUrl, refreshedToken, requestPayload, installationId)
           }
       }
 
@@ -133,7 +136,7 @@ class WorkManagerPushDispatchScheduler(
 
     runCatching {
       WorkManager.getInstance(appContext).enqueueUniqueWork(
-        "push_dispatch_${request.notificationId}",
+        "push_dispatch_${request.recipientId}_${request.notificationId}",
         ExistingWorkPolicy.KEEP,
         workRequest,
       )

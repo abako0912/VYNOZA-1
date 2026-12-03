@@ -72,6 +72,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.vynoza.app.core.model.VideoPost
+import com.vynoza.app.data.service.ProtectedPlaybackMedia
 import com.vynoza.app.ui.theme.VynozaBorderSubtle
 import com.vynoza.app.ui.theme.VynozaLavenderSoft
 import com.vynoza.app.ui.theme.VynozaObsidian
@@ -291,8 +292,37 @@ fun VynozaVideoPlayerDialog(
   onToggleSave: (() -> Unit)? = null,
   onShare: (() -> Unit)? = null,
   onOpenCreatorProfile: ((String) -> Unit)? = null,
+  onResolvePlaybackMedia: (suspend (VideoPost) -> ProtectedPlaybackMedia?)? = null,
 ) {
-  val url = post.playbackUrl?.takeIf { it.isNotBlank() } ?: return
+  val directUrl =
+    post.playbackUrl?.trim()?.takeIf { it.isNotBlank() && post.deliveryType != "authenticated" }
+  if (directUrl == null && (!post.canAttemptPlayback() || onResolvePlaybackMedia == null)) {
+    return
+  }
+
+  var resolvedUrl by remember(post.id, directUrl) { mutableStateOf(directUrl) }
+  var isResolving by remember(post.id, directUrl) { mutableStateOf(directUrl == null) }
+  var resolveError by remember(post.id, directUrl) { mutableStateOf<String?>(null) }
+  var retryCounter by remember(post.id) { mutableStateOf(0) }
+
+  LaunchedEffect(post.id, post.deliveryType, directUrl, retryCounter) {
+    if (directUrl != null) {
+      resolvedUrl = directUrl
+      isResolving = false
+      resolveError = null
+      return@LaunchedEffect
+    }
+    isResolving = true
+    resolveError = null
+    val media = runCatching { onResolvePlaybackMedia?.invoke(post) }.getOrNull()
+    val fetchedUrl = media?.playbackUrl?.trim()?.takeIf { it.isNotBlank() }
+    resolvedUrl = fetchedUrl
+    isResolving = false
+    if (fetchedUrl == null) {
+      resolveError = "Unable to authorize playback for this video."
+    }
+  }
+
   Dialog(
     onDismissRequest = onDismiss,
     properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -345,13 +375,43 @@ fun VynozaVideoPlayerDialog(
                 .aspectRatio(9f / 14f, matchHeightConstraintsFirst = true)
                 .background(VynozaObsidian),
           ) {
-            VynozaVideoPlayer(
-              playbackUrl = url,
-              isActive = true,
-              muteButtonTopPadding = 12.dp,
-              resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT,
-              modifier = Modifier.fillMaxSize(),
-            )
+            val activeUrl = resolvedUrl
+            when {
+              activeUrl != null -> {
+                VynozaVideoPlayer(
+                  playbackUrl = activeUrl,
+                  isActive = true,
+                  muteButtonTopPadding = 12.dp,
+                  resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT,
+                  modifier = Modifier.fillMaxSize(),
+                )
+              }
+              isResolving -> {
+                CircularProgressIndicator(
+                  color = VynozaPurplePrimary,
+                  modifier = Modifier.align(Alignment.Center),
+                )
+              }
+              else -> {
+                Column(
+                  modifier = Modifier.align(Alignment.Center).padding(horizontal = 24.dp),
+                  horizontalAlignment = Alignment.CenterHorizontally,
+                  verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                  Text(
+                    text = resolveError ?: "Video URL unavailable",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                  )
+                  OutlinedButton(onClick = { retryCounter += 1 }) {
+                    Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text("Retry")
+                  }
+                }
+              }
+            }
           }
 
         if (post.caption.isNotBlank() || onToggleLike != null || onOpenComments != null || onToggleSave != null || onShare != null) {

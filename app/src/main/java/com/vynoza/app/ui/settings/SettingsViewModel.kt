@@ -1,11 +1,27 @@
 package com.vynoza.app.ui.settings
 
+import android.app.Activity
 import android.content.Context
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.vynoza.app.core.model.BlockedAccount
+import com.vynoza.app.core.model.DeviceSession
+import com.vynoza.app.core.model.NotificationType
+import com.vynoza.app.core.model.PostVisibility
+import com.vynoza.app.core.model.UserPrivateAccount
+import com.vynoza.app.core.model.UserPublicProfile
+import com.vynoza.app.core.model.VideoPost
+import com.vynoza.app.core.model.VynozaNotification
+import com.vynoza.app.data.preferences.AccountCacheCleaner
 import com.vynoza.app.data.preferences.VynozaAppPreferences
 import com.vynoza.app.data.preferences.VynozaPreferencesSource
+import com.vynoza.app.data.repository.VynozaNotificationSource
+import com.vynoza.app.data.repository.VynozaUserSource
+import com.vynoza.app.data.repository.VynozaVideoSource
 import com.vynoza.app.data.service.AuthOperationResult
+import com.vynoza.app.data.service.ImageUploadResult
+import com.vynoza.app.data.service.MediaStorageService
 import com.vynoza.app.data.service.VynozaAuthService
 import com.vynoza.app.data.studio.CreateStudioLocalStore
 import com.vynoza.app.data.studio.StudioFilePaths
@@ -16,10 +32,15 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
 import java.util.Locale
 
 data class SettingsStorageSummary(
@@ -30,20 +51,115 @@ data class SettingsStorageSummary(
   val isRefreshing: Boolean = false,
 )
 
+data class PhoneVerificationUiState(
+  val verificationId: String? = null,
+  val pendingPhoneE164: String? = null,
+  val isSendingCode: Boolean = false,
+  val isVerifyingCode: Boolean = false,
+  val statusMessage: String? = null,
+  val isError: Boolean = false,
+  val completed: Boolean = false,
+)
+
 class SettingsViewModel(
   private val preferencesSource: VynozaPreferencesSource,
   private val studioStore: CreateStudioLocalStore,
   private val authService: VynozaAuthService,
   private val pushSyncSource: VynozaPushSyncSource? = null,
   private val currentUserId: String? = null,
+  private val userRepository: VynozaUserSource? = null,
+  private val videoRepository: VynozaVideoSource? = null,
+  private val notificationRepository: VynozaNotificationSource? = null,
+  private val mediaStorageService: MediaStorageService? = null,
 ) : ViewModel() {
 
+  private val uidOrNull: String?
+    get() = currentUserId?.trim()?.takeIf { it.isNotEmpty() }
+
   val preferences: StateFlow<VynozaAppPreferences> =
-    preferencesSource.preferencesFlow.stateIn(
+    (uidOrNull?.let { preferencesSource.preferencesFlowForUser(it) } ?: preferencesSource.preferencesFlow)
+      .stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+        initialValue = VynozaAppPreferences(),
+      )
+
+  val privateAccount: StateFlow<UserPrivateAccount?> =
+    (if (userRepository != null && uidOrNull != null) {
+      userRepository.observePrivateAccount(uidOrNull!!)
+    } else {
+      flowOf(null)
+    }).stateIn(
       scope = viewModelScope,
       started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
-      initialValue = VynozaAppPreferences(),
+      initialValue = null,
     )
+
+  val publicProfile: StateFlow<UserPublicProfile?> =
+    (if (userRepository != null && uidOrNull != null) {
+      userRepository.observePublicProfile(uidOrNull!!)
+    } else {
+      flowOf(null)
+    }).stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+      initialValue = null,
+    )
+
+  val ownVideos: StateFlow<List<VideoPost>> =
+    (if (videoRepository != null && uidOrNull != null) {
+      videoRepository.observeUserVideos(uidOrNull!!)
+    } else {
+      flowOf(emptyList())
+    }).stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+      initialValue = emptyList(),
+    )
+
+  val blockedUsers: StateFlow<List<BlockedAccount>> =
+    (if (userRepository != null && uidOrNull != null) {
+      userRepository.observeBlockedUsers(uidOrNull!!)
+    } else {
+      flowOf(emptyList())
+    }).stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+      initialValue = emptyList(),
+    )
+
+  val deviceSessions: StateFlow<List<DeviceSession>> =
+    (if (userRepository != null && uidOrNull != null) {
+      userRepository.observeDeviceSessions(uidOrNull!!)
+    } else {
+      flowOf(emptyList())
+    }).stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+      initialValue = emptyList(),
+    )
+
+  val securityAlerts: StateFlow<List<VynozaNotification>> =
+    (if (notificationRepository != null && uidOrNull != null) {
+      notificationRepository.observeNotifications(uidOrNull!!).map { list ->
+        list.filter { NotificationType.fromWire(it.type) == NotificationType.SECURITY_ALERT }
+      }
+    } else {
+      flowOf(emptyList())
+    }).stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+      initialValue = emptyList(),
+    )
+
+  private val _currentInstallationId = MutableStateFlow<String?>(null)
+  val currentInstallationId: StateFlow<String?> = _currentInstallationId.asStateFlow()
+
+  private val _liveAccountEmail = MutableStateFlow(authService.currentUserEmail)
+  val liveAccountEmail: StateFlow<String?> = _liveAccountEmail.asStateFlow()
+
+  private val _liveAccountPhone = MutableStateFlow(authService.currentUserPhoneNumber)
+  val liveAccountPhone: StateFlow<String?> = _liveAccountPhone.asStateFlow()
 
   private val diskBytesState = MutableStateFlow(DiskUsageBytes())
 
@@ -69,17 +185,50 @@ class SettingsViewModel(
   private val _isSendingPasswordReset = MutableStateFlow(false)
   val isSendingPasswordReset: StateFlow<Boolean> = _isSendingPasswordReset.asStateFlow()
 
+  private val _isAccountActionBusy = MutableStateFlow(false)
+  val isAccountActionBusy: StateFlow<Boolean> = _isAccountActionBusy.asStateFlow()
+
   private val _accountActionMessage = MutableStateFlow<String?>(null)
   val accountActionMessage: StateFlow<String?> = _accountActionMessage.asStateFlow()
 
   private val _accountActionIsError = MutableStateFlow(false)
   val accountActionIsError: StateFlow<Boolean> = _accountActionIsError.asStateFlow()
 
+  private val _isPostActionBusy = MutableStateFlow(false)
+  val isPostActionBusy: StateFlow<Boolean> = _isPostActionBusy.asStateFlow()
+
+  private val _postActionMessage = MutableStateFlow<String?>(null)
+  val postActionMessage: StateFlow<String?> = _postActionMessage.asStateFlow()
+
+  private val _postActionIsError = MutableStateFlow(false)
+  val postActionIsError: StateFlow<Boolean> = _postActionIsError.asStateFlow()
+
+  private val _isPrivacyBusy = MutableStateFlow(false)
+  val isPrivacyBusy: StateFlow<Boolean> = _isPrivacyBusy.asStateFlow()
+
+  private val _privacyActionMessage = MutableStateFlow<String?>(null)
+  val privacyActionMessage: StateFlow<String?> = _privacyActionMessage.asStateFlow()
+
+  private val _isDeviceBusy = MutableStateFlow(false)
+  val isDeviceBusy: StateFlow<Boolean> = _isDeviceBusy.asStateFlow()
+
+  private val _deviceActionMessage = MutableStateFlow<String?>(null)
+  val deviceActionMessage: StateFlow<String?> = _deviceActionMessage.asStateFlow()
+
+  private val _phoneVerificationState = MutableStateFlow(PhoneVerificationUiState())
+  val phoneVerificationState: StateFlow<PhoneVerificationUiState> = _phoneVerificationState.asStateFlow()
+
   private val _isClearingCache = MutableStateFlow(false)
   val isClearingCache: StateFlow<Boolean> = _isClearingCache.asStateFlow()
 
   private val _storageActionMessage = MutableStateFlow<String?>(null)
   val storageActionMessage: StateFlow<String?> = _storageActionMessage.asStateFlow()
+
+  init {
+    viewModelScope.launch {
+      _currentInstallationId.value = runCatching { preferencesSource.getOrCreateInstallationId() }.getOrNull()
+    }
+  }
 
   fun setStartFeedMuted(muted: Boolean) {
     viewModelScope.launch {
@@ -99,25 +248,126 @@ class SettingsViewModel(
     commentsEnabled: Boolean,
     followsEnabled: Boolean,
   ) {
+    val current = preferences.value
+    updateExpandedPushNotificationPreferences(
+      pushEnabled = pushEnabled,
+      likesEnabled = likesEnabled,
+      commentsEnabled = commentsEnabled,
+      repliesEnabled = current.repliesNotificationsEnabled,
+      followsEnabled = followsEnabled,
+      mentionsEnabled = current.mentionsNotificationsEnabled,
+      announcementsEnabled = current.announcementsNotificationsEnabled,
+    )
+  }
+
+  fun updateExpandedPushNotificationPreferences(
+    pushEnabled: Boolean,
+    likesEnabled: Boolean,
+    commentsEnabled: Boolean,
+    repliesEnabled: Boolean,
+    followsEnabled: Boolean,
+    mentionsEnabled: Boolean,
+    announcementsEnabled: Boolean,
+  ) {
     viewModelScope.launch {
-      val uid = currentUserId?.takeIf { it.isNotBlank() }
+      val uid = uidOrNull
       if (pushSyncSource != null && uid != null) {
-        pushSyncSource.saveNotificationPreferences(
+        pushSyncSource.saveExpandedNotificationPreferences(
           userId = uid,
           pushEnabled = pushEnabled,
           likesEnabled = likesEnabled,
           commentsEnabled = commentsEnabled,
+          repliesEnabled = repliesEnabled,
           followsEnabled = followsEnabled,
+          mentionsEnabled = mentionsEnabled,
+          announcementsEnabled = announcementsEnabled,
         )
-      } else {
-        preferencesSource.setNotificationPreferences(
+      } else if (uid != null) {
+        preferencesSource.setExpandedNotificationPreferencesForUser(
+          userId = uid,
           pushEnabled = pushEnabled,
           likesEnabled = likesEnabled,
           commentsEnabled = commentsEnabled,
+          repliesEnabled = repliesEnabled,
           followsEnabled = followsEnabled,
+          mentionsEnabled = mentionsEnabled,
+          announcementsEnabled = announcementsEnabled,
+        )
+      } else {
+        preferencesSource.setExpandedNotificationPreferences(
+          pushEnabled = pushEnabled,
+          likesEnabled = likesEnabled,
+          commentsEnabled = commentsEnabled,
+          repliesEnabled = repliesEnabled,
+          followsEnabled = followsEnabled,
+          mentionsEnabled = mentionsEnabled,
+          announcementsEnabled = announcementsEnabled,
         )
       }
     }
+  }
+
+  fun updatePost(
+    videoId: String,
+    caption: String,
+    visibility: PostVisibility,
+    onSuccess: () -> Unit = {},
+  ) {
+    val uid = uidOrNull ?: return
+    val repo = videoRepository ?: return
+    if (_isPostActionBusy.value) return
+    _isPostActionBusy.value = true
+    _postActionMessage.value = null
+    _postActionIsError.value = false
+    viewModelScope.launch {
+      try {
+        repo.updateVideoPost(uid, videoId, caption, visibility.wireValue)
+          .onSuccess {
+            _postActionIsError.value = false
+            _postActionMessage.value = "Post updated."
+            onSuccess()
+          }
+          .onFailure { err ->
+            _postActionIsError.value = true
+            _postActionMessage.value = err.localizedMessage ?: "Failed to update post."
+          }
+      } finally {
+        _isPostActionBusy.value = false
+      }
+    }
+  }
+
+  fun deletePost(
+    videoId: String,
+    onSuccess: () -> Unit = {},
+  ) {
+    val uid = uidOrNull ?: return
+    val repo = videoRepository ?: return
+    if (_isPostActionBusy.value) return
+    _isPostActionBusy.value = true
+    _postActionMessage.value = null
+    _postActionIsError.value = false
+    viewModelScope.launch {
+      try {
+        repo.deleteVideoPostWithCleanup(uid, videoId)
+          .onSuccess {
+            _postActionIsError.value = false
+            _postActionMessage.value = "Post permanently deleted."
+            onSuccess()
+          }
+          .onFailure { err ->
+            _postActionIsError.value = true
+            _postActionMessage.value = err.localizedMessage ?: "Failed to delete post."
+          }
+      } finally {
+        _isPostActionBusy.value = false
+      }
+    }
+  }
+
+  fun clearPostMessage() {
+    _postActionMessage.value = null
+    _postActionIsError.value = false
   }
 
   fun sendPasswordResetEmail(email: String?) {
@@ -152,9 +402,455 @@ class SettingsViewModel(
     }
   }
 
+  fun requestEmailChangeVerification(
+    currentPassword: String,
+    newEmail: String,
+    onSuccess: () -> Unit = {},
+  ) {
+    if (_isAccountActionBusy.value) return
+    val cleanNewEmail = newEmail.trim()
+    if (!EMAIL_REGEX.matches(cleanNewEmail)) {
+      _accountActionIsError.value = true
+      _accountActionMessage.value = "Please enter a valid email address."
+      return
+    }
+    _isAccountActionBusy.value = true
+    _accountActionMessage.value = null
+    _accountActionIsError.value = false
+
+    viewModelScope.launch {
+      try {
+        when (val res = authService.sendVerificationAndUpdateEmail(currentPassword, cleanNewEmail)) {
+          AuthOperationResult.Success -> {
+            _accountActionIsError.value = false
+            _accountActionMessage.value =
+              "Verification link sent to $cleanNewEmail. Open the link in your email, then tap Refresh Email Status."
+            onSuccess()
+          }
+          is AuthOperationResult.Error -> {
+            _accountActionIsError.value = true
+            _accountActionMessage.value = res.message
+          }
+        }
+      } finally {
+        _isAccountActionBusy.value = false
+      }
+    }
+  }
+
+  fun refreshAfterEmailVerification() {
+    if (_isAccountActionBusy.value) return
+    _isAccountActionBusy.value = true
+    _accountActionMessage.value = null
+    _accountActionIsError.value = false
+
+    viewModelScope.launch {
+      try {
+        when (val reload = authService.reloadCurrentUser()) {
+          AuthOperationResult.Success -> {
+            val latest = authService.currentUserEmail?.trim()?.takeIf { it.isNotBlank() }
+            if (latest != null) {
+              _liveAccountEmail.value = latest
+              val uid = uidOrNull
+              if (uid != null && userRepository != null) {
+                userRepository.syncEmailAfterVerification(uid, latest)
+              }
+              _accountActionIsError.value = false
+              _accountActionMessage.value = "Account email synced: $latest"
+            } else {
+              _accountActionIsError.value = false
+              _accountActionMessage.value = "Account status refreshed."
+            }
+          }
+          is AuthOperationResult.Error -> {
+            _accountActionIsError.value = true
+            _accountActionMessage.value = reload.message
+          }
+        }
+      } finally {
+        _isAccountActionBusy.value = false
+      }
+    }
+  }
+
+  fun changePassword(
+    currentPassword: String,
+    newPassword: String,
+    confirmPassword: String,
+    onSuccess: () -> Unit = {},
+  ) {
+    if (_isAccountActionBusy.value) return
+    if (currentPassword.isBlank()) {
+      _accountActionIsError.value = true
+      _accountActionMessage.value = "Enter your current password to verify your identity."
+      return
+    }
+    if (newPassword.length < 8) {
+      _accountActionIsError.value = true
+      _accountActionMessage.value = "New password must be at least 8 characters long."
+      return
+    }
+    if (newPassword != confirmPassword) {
+      _accountActionIsError.value = true
+      _accountActionMessage.value = "New passwords do not match."
+      return
+    }
+    _isAccountActionBusy.value = true
+    _accountActionMessage.value = null
+    _accountActionIsError.value = false
+
+    viewModelScope.launch {
+      try {
+        when (val res = authService.changePassword(currentPassword, newPassword)) {
+          AuthOperationResult.Success -> {
+            _accountActionIsError.value = false
+            _accountActionMessage.value = "Password updated successfully."
+            onSuccess()
+          }
+          is AuthOperationResult.Error -> {
+            _accountActionIsError.value = true
+            _accountActionMessage.value = res.message
+          }
+        }
+      } finally {
+        _isAccountActionBusy.value = false
+      }
+    }
+  }
+
+  fun uploadAndSaveAvatar(
+    context: Context,
+    imageUri: Uri,
+    onSuccess: () -> Unit = {},
+  ) {
+    val uid = uidOrNull ?: return
+    val repo = userRepository ?: return
+    val storage = mediaStorageService ?: return
+    if (_isAccountActionBusy.value) return
+    _isAccountActionBusy.value = true
+    _accountActionMessage.value = null
+    _accountActionIsError.value = false
+
+    viewModelScope.launch {
+      try {
+        when (val upload = storage.uploadProfileImage(context, imageUri)) {
+          is ImageUploadResult.Success -> {
+            repo.updateAvatarUrl(uid, upload.secureUrl)
+              .onSuccess {
+                _accountActionIsError.value = false
+                _accountActionMessage.value = "Profile picture updated."
+                onSuccess()
+              }
+              .onFailure { err ->
+                _accountActionIsError.value = true
+                _accountActionMessage.value = err.localizedMessage ?: "Failed to save profile picture."
+              }
+          }
+          is ImageUploadResult.Error -> {
+            _accountActionIsError.value = true
+            _accountActionMessage.value = upload.message
+          }
+        }
+      } finally {
+        _isAccountActionBusy.value = false
+      }
+    }
+  }
+
+  fun removeAvatar(onSuccess: () -> Unit = {}) {
+    val uid = uidOrNull ?: return
+    val repo = userRepository ?: return
+    if (_isAccountActionBusy.value) return
+    _isAccountActionBusy.value = true
+    _accountActionMessage.value = null
+    _accountActionIsError.value = false
+
+    viewModelScope.launch {
+      try {
+        repo.updateAvatarUrl(uid, null)
+          .onSuccess {
+            _accountActionIsError.value = false
+            _accountActionMessage.value = "Profile picture removed."
+            onSuccess()
+          }
+          .onFailure { err ->
+            _accountActionIsError.value = true
+            _accountActionMessage.value = err.localizedMessage ?: "Failed to remove profile picture."
+          }
+      } finally {
+        _isAccountActionBusy.value = false
+      }
+    }
+  }
+
+  fun updateDateOfBirth(
+    rawDob: String,
+    onSuccess: () -> Unit = {},
+  ) {
+    val uid = uidOrNull ?: return
+    val repo = userRepository ?: return
+    if (_isAccountActionBusy.value) return
+    val validationError = validateDateOfBirth(rawDob)
+    if (validationError != null) {
+      _accountActionIsError.value = true
+      _accountActionMessage.value = validationError
+      return
+    }
+    val cleanDob = rawDob.trim()
+    _isAccountActionBusy.value = true
+    _accountActionMessage.value = null
+    _accountActionIsError.value = false
+
+    viewModelScope.launch {
+      try {
+        repo.updateDateOfBirth(uid, cleanDob)
+          .onSuccess {
+            _accountActionIsError.value = false
+            _accountActionMessage.value = "Date of birth updated."
+            onSuccess()
+          }
+          .onFailure { err ->
+            _accountActionIsError.value = true
+            _accountActionMessage.value = err.localizedMessage ?: "Failed to update date of birth."
+          }
+      } finally {
+        _isAccountActionBusy.value = false
+      }
+    }
+  }
+
+  fun startPhoneVerification(
+    activity: Activity?,
+    countryCode: String,
+    localNumber: String,
+  ) {
+    if (activity == null) {
+      _phoneVerificationState.value =
+        PhoneVerificationUiState(
+          isError = true,
+          statusMessage = "Unable to launch phone verification from this context.",
+        )
+      return
+    }
+    val formattedE164 = normalizeE164(countryCode, localNumber)
+    if (formattedE164 == null) {
+      _phoneVerificationState.value =
+        PhoneVerificationUiState(
+          isError = true,
+          statusMessage = "Enter a valid country code and phone number.",
+        )
+      return
+    }
+
+    _phoneVerificationState.value =
+      PhoneVerificationUiState(
+        pendingPhoneE164 = formattedE164,
+        isSendingCode = true,
+        statusMessage = "Sending SMS verification code to $formattedE164...",
+      )
+
+    authService.startPhoneNumberVerification(
+      activity = activity,
+      phoneNumberE164 = formattedE164,
+      onCodeSent = { verificationId ->
+        _phoneVerificationState.value =
+          PhoneVerificationUiState(
+            verificationId = verificationId,
+            pendingPhoneE164 = formattedE164,
+            isSendingCode = false,
+            statusMessage = "Enter the 6-digit SMS code sent to $formattedE164.",
+          )
+      },
+      onAutoVerified = { credential ->
+        viewModelScope.launch {
+          _phoneVerificationState.value =
+            _phoneVerificationState.value.copy(isSendingCode = false, isVerifyingCode = true)
+          when (val res = authService.updatePhoneWithCredential(credential)) {
+            AuthOperationResult.Success -> persistVerifiedPhone(formattedE164)
+            is AuthOperationResult.Error -> {
+              _phoneVerificationState.value =
+                _phoneVerificationState.value.copy(
+                  isVerifyingCode = false,
+                  isError = true,
+                  statusMessage = res.message,
+                )
+            }
+          }
+        }
+      },
+      onVerificationFailed = { errorMsg ->
+        _phoneVerificationState.value =
+          PhoneVerificationUiState(
+            pendingPhoneE164 = formattedE164,
+            isSendingCode = false,
+            isError = true,
+            statusMessage = errorMsg,
+          )
+      },
+    )
+  }
+
+  fun submitPhoneOtpCode(smsCode: String) {
+    val state = _phoneVerificationState.value
+    val verificationId = state.verificationId
+    val phoneE164 = state.pendingPhoneE164
+    if (verificationId.isNullOrBlank() || phoneE164.isNullOrBlank()) {
+      _phoneVerificationState.value =
+        state.copy(isError = true, statusMessage = "Request an SMS code first.")
+      return
+    }
+    if (state.isVerifyingCode) return
+
+    _phoneVerificationState.value = state.copy(isVerifyingCode = true, isError = false, statusMessage = null)
+    viewModelScope.launch {
+      when (val res = authService.verifyAndUpdatePhoneNumber(verificationId, smsCode)) {
+        AuthOperationResult.Success -> persistVerifiedPhone(phoneE164)
+        is AuthOperationResult.Error -> {
+          _phoneVerificationState.value =
+            _phoneVerificationState.value.copy(
+              isVerifyingCode = false,
+              isError = true,
+              statusMessage = res.message,
+            )
+        }
+      }
+    }
+  }
+
+  private suspend fun persistVerifiedPhone(fallbackPhoneE164: String) {
+    val resolvedPhone = authService.currentUserPhoneNumber?.takeIf { it.isNotBlank() } ?: fallbackPhoneE164
+    _liveAccountPhone.value = resolvedPhone
+    val uid = uidOrNull
+    if (uid != null && userRepository != null) {
+      userRepository.updatePhoneNumberRecord(uid, resolvedPhone)
+    }
+    _accountActionIsError.value = false
+    _accountActionMessage.value = "Phone number verified: $resolvedPhone"
+    _phoneVerificationState.value =
+      PhoneVerificationUiState(
+        pendingPhoneE164 = resolvedPhone,
+        isVerifyingCode = false,
+        completed = true,
+        statusMessage = "Phone number verified and linked: $resolvedPhone",
+      )
+  }
+
+  fun resetPhoneVerificationState() {
+    _phoneVerificationState.value = PhoneVerificationUiState()
+  }
+
   fun clearAccountMessage() {
     _accountActionMessage.value = null
     _accountActionIsError.value = false
+  }
+
+  fun setPrivateAccount(privateAccount: Boolean) {
+    val uid = uidOrNull ?: return
+    val repo = userRepository ?: return
+    if (_isPrivacyBusy.value) return
+    _isPrivacyBusy.value = true
+    _privacyActionMessage.value = null
+
+    viewModelScope.launch {
+      try {
+        repo.updatePrivateAccount(uid, privateAccount)
+          .onSuccess {
+            _privacyActionMessage.value =
+              if (privateAccount) {
+                "Account set to Private. Only followers can see your profile and followers-only posts."
+              } else {
+                "Account set to Public."
+              }
+          }
+          .onFailure { err ->
+            _privacyActionMessage.value = err.localizedMessage ?: "Failed to update privacy setting."
+          }
+      } finally {
+        _isPrivacyBusy.value = false
+      }
+    }
+  }
+
+  fun unblockUser(targetUserId: String) {
+    val uid = uidOrNull ?: return
+    val repo = userRepository ?: return
+    if (_isPrivacyBusy.value) return
+    _isPrivacyBusy.value = true
+    _privacyActionMessage.value = null
+
+    viewModelScope.launch {
+      try {
+        repo.unblockUser(uid, targetUserId)
+          .onSuccess {
+            _privacyActionMessage.value = "Account unblocked."
+          }
+          .onFailure { err ->
+            _privacyActionMessage.value = err.localizedMessage ?: "Failed to unblock account."
+          }
+      } finally {
+        _isPrivacyBusy.value = false
+      }
+    }
+  }
+
+  fun clearPrivacyMessage() {
+    _privacyActionMessage.value = null
+  }
+
+  fun revokeDeviceSession(targetInstallationId: String) {
+    val uid = uidOrNull ?: return
+    val pushSync = pushSyncSource ?: return
+    if (_isDeviceBusy.value) return
+    val cleanTargetId = targetInstallationId.trim()
+    if (cleanTargetId.isBlank()) return
+    if (!_currentInstallationId.value.isNullOrBlank() && cleanTargetId == _currentInstallationId.value) {
+      _deviceActionMessage.value = "You cannot revoke the current active device. Use Log out instead."
+      return
+    }
+    _isDeviceBusy.value = true
+    _deviceActionMessage.value = null
+
+    viewModelScope.launch {
+      try {
+        val currentId =
+          _currentInstallationId.value
+            ?: runCatching { preferencesSource.getOrCreateInstallationId() }.getOrNull()
+        _currentInstallationId.value = currentId
+        if (!currentId.isNullOrBlank() && cleanTargetId == currentId) {
+          _deviceActionMessage.value = "You cannot revoke the current active device. Use Log out instead."
+          return@launch
+        }
+        pushSync.revokeDeviceSession(uid, cleanTargetId)
+          .onSuccess {
+            _deviceActionMessage.value = "Device session revoked."
+          }
+          .onFailure { err ->
+            _deviceActionMessage.value = err.localizedMessage ?: "Failed to revoke device session."
+          }
+      } finally {
+        _isDeviceBusy.value = false
+      }
+    }
+  }
+
+  fun clearDeviceMessage() {
+    _deviceActionMessage.value = null
+  }
+
+  fun prepareSwitchAccount(
+    email: String?,
+    onReadyToSignOut: () -> Unit,
+  ) {
+    viewModelScope.launch {
+      preferencesSource.setPendingPrefillEmail(email?.trim()?.takeIf { it.isNotEmpty() })
+      onReadyToSignOut()
+    }
+  }
+
+  fun removeSavedAccount(uid: String) {
+    viewModelScope.launch {
+      preferencesSource.removeSavedAccount(uid)
+    }
   }
 
   fun refreshStorageSummary(
@@ -228,7 +924,7 @@ class SettingsViewModel(
     preserveUpdatesCache: Boolean,
   ): DiskUsageBytes {
     val cacheBytes = clearableCacheDirectories(context, preserveUpdatesCache).sumOf(::directorySizeBytes)
-    val draftsBytes = directorySizeBytes(StudioFilePaths.draftsRootDir(context))
+    val draftsBytes = directorySizeBytes(StudioFilePaths.draftsRootDir(context, uidOrNull))
     return DiskUsageBytes(cacheBytes = cacheBytes, draftsBytes = draftsBytes)
   }
 
@@ -237,13 +933,13 @@ class SettingsViewModel(
     preserveUpdatesCache: Boolean,
   ): List<File> =
     buildList {
-      add(StudioFilePaths.studioCacheDir(context))
+      AccountCacheCleaner.TRANSIENT_CACHE_DIRS.forEach { dirName ->
+        add(File(context.cacheDir, dirName))
+      }
       if (!preserveUpdatesCache) {
         add(File(context.cacheDir, "updates"))
       }
-      add(File(context.cacheDir, "image_cache"))
-      add(File(context.cacheDir, "exoplayer"))
-    }
+    }.distinctBy { it.absolutePath }
 
   private fun directorySizeBytes(root: File): Long {
     if (!root.exists()) return 0L
@@ -263,6 +959,47 @@ class SettingsViewModel(
 
   companion object {
     private const val STOP_TIMEOUT_MILLIS = 5000L
+    private val EMAIL_REGEX = Regex("^[A-Za-z0-9+_.-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$")
+    private val DOB_REGEX = Regex("^\\d{4}-\\d{2}-\\d{2}$")
+
+    fun validateDateOfBirth(rawDob: String): String? {
+      val clean = rawDob.trim()
+      if (!DOB_REGEX.matches(clean)) {
+        return "Use YYYY-MM-DD format (for example, 1999-05-14)."
+      }
+      val formatter = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { isLenient = false }
+      val parsed = runCatching { formatter.parse(clean) }.getOrNull()
+        ?: return "Please enter a valid calendar date."
+      val now = Calendar.getInstance()
+      val dobCal = Calendar.getInstance().apply { time = parsed }
+      if (dobCal.after(now)) {
+        return "Date of birth cannot be in the future."
+      }
+      val minAgeLimit = Calendar.getInstance().apply {
+        add(Calendar.YEAR, -13)
+      }
+      if (dobCal.after(minAgeLimit)) {
+        return "You must be at least 13 years old to use VYNOZA."
+      }
+      val oldestLimit = Calendar.getInstance().apply {
+        add(Calendar.YEAR, -120)
+      }
+      if (dobCal.before(oldestLimit)) {
+        return "Please enter a realistic date of birth."
+      }
+      return null
+    }
+
+    fun normalizeE164(countryCode: String, localNumber: String): String? {
+      val ccDigits = countryCode.filter(Char::isDigit)
+      val numDigits = localNumber.filter(Char::isDigit).trimStart('0').ifEmpty {
+        localNumber.filter(Char::isDigit)
+      }
+      if (ccDigits.isEmpty() || ccDigits.length > 4) return null
+      val combined = "$ccDigits$numDigits"
+      if (combined.length !in 7..15) return null
+      return "+$combined"
+    }
 
     fun formatStorageBytes(bytes: Long): String {
       val safe = bytes.coerceAtLeast(0L)

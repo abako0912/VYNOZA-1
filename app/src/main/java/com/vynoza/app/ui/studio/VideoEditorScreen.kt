@@ -89,10 +89,11 @@ fun VideoEditorRoute(
   createViewModel: CreateViewModel,
   onBack: () -> Unit,
   onNavigateToHome: () -> Unit,
+  userId: String? = null,
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
-  val localStore = remember(context) { StudioStoreProvider.get(context) }
+  val localStore = remember(context, userId) { StudioStoreProvider.get(context, userId) }
   val audioPreviewController = remember(context) { ExoStudioAudioPreviewController(context) }
   val videoExporter = remember { StudioVideoExporter() }
 

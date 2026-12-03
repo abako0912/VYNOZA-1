@@ -99,7 +99,7 @@ async function generateRsaTestFixtures() {
   return { firebasePrivateKey: firebaseKeyPair.privateKey, firebasePublicJwk, saPem: pem };
 }
 
-async function signFirebaseJwt(privateKey, uid, nowSec, ttlSec = 3600) {
+async function signFirebaseJwt(privateKey, uid, nowSec, ttlSec = 3600, authTimeSec = nowSec - 10) {
   const header = uint8ToB64Url(Buffer.from(JSON.stringify({ alg: "RS256", kid: "test_kid_1" })));
   const payload = uint8ToB64Url(
     Buffer.from(
@@ -107,6 +107,7 @@ async function signFirebaseJwt(privateKey, uid, nowSec, ttlSec = 3600) {
         aud: PROJECT_ID,
         iss: `https://securetoken.google.com/${PROJECT_ID}`,
         sub: uid,
+        auth_time: authTimeSec,
         iat: nowSec - 10,
         exp: nowSec + ttlSec,
       })
@@ -236,10 +237,33 @@ test("Worker verifies Firebase ID token, checks canonical Firestore docs, dedupl
         { status: 200 }
       );
     }
+    if (target.endsWith("/documents/users/bob/sessions/inst_bob_1")) {
+      const authSec = Math.floor(1_700_000_000_000 / 1000) - 10;
+      return new Response(
+        JSON.stringify({
+          fields: {
+            installationId: { stringValue: "inst_bob_1" },
+            userId: { stringValue: "bob" },
+            revoked: { booleanValue: false },
+            createdAt: { timestampValue: new Date(1_700_000_000_000).toISOString() },
+            lastActiveAt: { timestampValue: new Date(1_700_000_000_000).toISOString() },
+            expiresAt: { timestampValue: new Date(1_700_000_000_000 + 30 * 86400 * 1000).toISOString() },
+            authTimeSec: { integerValue: String(authSec) },
+          },
+        }),
+        { status: 200 }
+      );
+    }
     if (target.endsWith("/documents/videos/vid_1")) {
-      return new Response(JSON.stringify({ fields: { authorId: { stringValue: "alice" } } }), {
-        status: 200,
-      });
+      return new Response(
+        JSON.stringify({
+          fields: {
+            authorId: { stringValue: "alice" },
+            visibility: { stringValue: "public" },
+          },
+        }),
+        { status: 200 }
+      );
     }
     if (target.endsWith("/documents/users/alice/preferences/notifications")) {
       if (!prefOverrides) return new Response("Not found", { status: 404 });
@@ -286,14 +310,17 @@ test("Worker verifies Firebase ID token, checks canonical Firestore docs, dedupl
   );
   assert.equal(unauthRes.status, 401);
 
+  const bobHeaders = {
+    authorization: `Bearer ${bobJwt}`,
+    "x-vynoza-installation-id": "inst_bob_1",
+    "content-type": "application/json",
+  };
+
   // 2. Valid like dispatch sends 1 FCM push and deletes 1 UNREGISTERED stale token
   const likeRes = await handleRequest(
     new Request("https://worker.test/notify", {
       method: "POST",
-      headers: {
-        authorization: `Bearer ${bobJwt}`,
-        "content-type": "application/json",
-      },
+      headers: bobHeaders,
       body: JSON.stringify({
         notificationId: "notif_like_1",
         type: "like",
@@ -316,7 +343,7 @@ test("Worker verifies Firebase ID token, checks canonical Firestore docs, dedupl
   const retryRes = await handleRequest(
     new Request("https://worker.test/notify", {
       method: "POST",
-      headers: { authorization: `Bearer ${bobJwt}`, "content-type": "application/json" },
+      headers: bobHeaders,
       body: JSON.stringify({
         notificationId: "notif_like_1",
         type: "like",
@@ -336,7 +363,7 @@ test("Worker verifies Firebase ID token, checks canonical Firestore docs, dedupl
   const cooldownRes = await handleRequest(
     new Request("https://worker.test/notify", {
       method: "POST",
-      headers: { authorization: `Bearer ${bobJwt}`, "content-type": "application/json" },
+      headers: bobHeaders,
       body: JSON.stringify({
         notificationId: "notif_like_2",
         type: "like",
@@ -354,7 +381,7 @@ test("Worker verifies Firebase ID token, checks canonical Firestore docs, dedupl
   const cmtRes = await handleRequest(
     new Request("https://worker.test/notify", {
       method: "POST",
-      headers: { authorization: `Bearer ${bobJwt}`, "content-type": "application/json" },
+      headers: bobHeaders,
       body: JSON.stringify({
         notificationId: "notif_cmt_1",
         type: "comment",
@@ -381,7 +408,7 @@ test("Worker verifies Firebase ID token, checks canonical Firestore docs, dedupl
   const prefSkipRes = await handleRequest(
     new Request("https://worker.test/notify", {
       method: "POST",
-      headers: { authorization: `Bearer ${bobJwt}`, "content-type": "application/json" },
+      headers: bobHeaders,
       body: JSON.stringify({
         notificationId: "notif_like_2",
         type: "like",
@@ -400,7 +427,7 @@ test("Worker verifies Firebase ID token, checks canonical Firestore docs, dedupl
   const followRes = await handleRequest(
     new Request("https://worker.test/notify", {
       method: "POST",
-      headers: { authorization: `Bearer ${bobJwt}`, "content-type": "application/json" },
+      headers: bobHeaders,
       body: JSON.stringify({
         notificationId: "notif_follow_1",
         type: "follow",
@@ -425,7 +452,11 @@ test("Worker verifies Firebase ID token, checks canonical Firestore docs, dedupl
   const expiredRes = await handleRequest(
     new Request("https://worker.test/notify", {
       method: "POST",
-      headers: { authorization: `Bearer ${expiredJwt}`, "content-type": "application/json" },
+      headers: {
+        authorization: `Bearer ${expiredJwt}`,
+        "x-vynoza-installation-id": "inst_bob_1",
+        "content-type": "application/json",
+      },
       body: JSON.stringify({
         notificationId: "notif_follow_1",
         type: "follow",
@@ -441,7 +472,7 @@ test("Worker verifies Firebase ID token, checks canonical Firestore docs, dedupl
   const videoMismatchRes = await handleRequest(
     new Request("https://worker.test/notify", {
       method: "POST",
-      headers: { authorization: `Bearer ${bobJwt}`, "content-type": "application/json" },
+      headers: bobHeaders,
       body: JSON.stringify({
         notificationId: "notif_like_1",
         type: "like",
@@ -458,7 +489,7 @@ test("Worker verifies Firebase ID token, checks canonical Firestore docs, dedupl
   const commentMismatchRes = await handleRequest(
     new Request("https://worker.test/notify", {
       method: "POST",
-      headers: { authorization: `Bearer ${bobJwt}`, "content-type": "application/json" },
+      headers: bobHeaders,
       body: JSON.stringify({
         notificationId: "notif_cmt_1",
         type: "comment",
@@ -472,4 +503,1124 @@ test("Worker verifies Firebase ID token, checks canonical Firestore docs, dedupl
   );
   assert.equal(commentMismatchRes.status, 403);
   assert.equal(fcmSentPayloads.length, 3);
+});
+
+test("Worker handles reply/mention pushes, blocked check, device login security alert, session revocation, and Cloudinary destroy verification", async () => {
+  resetWorkerCachesForTest();
+  const fixtures = await generateRsaTestFixtures();
+  const db = createInMemoryD1();
+  const nowMs = 1_700_005_000_000;
+  const fcmSentPayloads = [];
+  const patchedDocs = [];
+  const deletedPaths = [];
+  const cloudinaryCalls = [];
+  let sessionExists = false;
+
+  const mockFetch = async (url, init = {}) => {
+    const target = String(url);
+    if (target.includes("securetoken@system.gserviceaccount.com")) {
+      return new Response(JSON.stringify({ keys: [fixtures.firebasePublicJwk] }), {
+        status: 200,
+        headers: { "cache-control": "public, max-age=3600" },
+      });
+    }
+    if (target === "https://oauth2.googleapis.com/token") {
+      return new Response(JSON.stringify({ access_token: "sa_access_token_2", expires_in: 3600 }), { status: 200 });
+    }
+    if (target.includes("/documents/users/alice/blocked/")) {
+      return new Response("Not found", { status: 404 });
+    }
+    if (target.includes("/documents/users/bob/blocked/") || target.includes("/documents/users/cara/blocked/")) {
+      return new Response("Not found", { status: 404 });
+    }
+    if (target.includes("/documents/users/alice/notifications/notif_reply_1")) {
+      return new Response(
+        JSON.stringify({
+          fields: {
+            recipientId: { stringValue: "alice" },
+            actorId: { stringValue: "bob" },
+            actorUsername: { stringValue: "bob_v" },
+            type: { stringValue: "reply" },
+            targetVideoId: { stringValue: "vid_1" },
+            targetCommentId: { stringValue: "cmt_reply_1" },
+            message: { stringValue: "@bob_v replied to your comment" },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (target.includes("/documents/videos/vid_1/comments/cmt_reply_1")) {
+      return new Response(
+        JSON.stringify({
+          fields: {
+            authorId: { stringValue: "bob" },
+            replyToUserId: { stringValue: "alice" },
+            videoId: { stringValue: "vid_1" },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (target.includes("/documents/users/alice/preferences/notifications")) {
+      // Even when pushEnabled is false, security_alert must still deliver!
+      return new Response(
+        JSON.stringify({
+          fields: {
+            pushEnabled: { booleanValue: false },
+            likesEnabled: { booleanValue: false },
+            commentsEnabled: { booleanValue: false },
+            repliesEnabled: { booleanValue: false },
+            followsEnabled: { booleanValue: false },
+            mentionsEnabled: { booleanValue: false },
+            announcementsEnabled: { booleanValue: false },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (target.includes("/documents/users/alice/sessions?")) {
+      return new Response(JSON.stringify({ documents: [] }), { status: 200 });
+    }
+    if (target.endsWith("/documents/users/alice/sessions/inst_alice_active")) {
+      const authSec = Math.floor(nowMs / 1000) - 10;
+      return new Response(
+        JSON.stringify({
+          fields: {
+            installationId: { stringValue: "inst_alice_active" },
+            userId: { stringValue: "alice" },
+            revoked: { booleanValue: false },
+            createdAt: { timestampValue: new Date(nowMs).toISOString() },
+            lastActiveAt: { timestampValue: new Date(nowMs).toISOString() },
+            expiresAt: { timestampValue: new Date(nowMs + 30 * 86400 * 1000).toISOString() },
+            authTimeSec: { integerValue: String(authSec) },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (target.endsWith("/documents/users/bob/sessions/inst_bob_1")) {
+      const authSec = Math.floor(nowMs / 1000) - 10;
+      return new Response(
+        JSON.stringify({
+          fields: {
+            installationId: { stringValue: "inst_bob_1" },
+            userId: { stringValue: "bob" },
+            revoked: { booleanValue: false },
+            createdAt: { timestampValue: new Date(nowMs).toISOString() },
+            lastActiveAt: { timestampValue: new Date(nowMs).toISOString() },
+            expiresAt: { timestampValue: new Date(nowMs + 30 * 86400 * 1000).toISOString() },
+            authTimeSec: { integerValue: String(authSec) },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (target.endsWith("/documents/videos/vid_1")) {
+      return new Response(
+        JSON.stringify({
+          fields: {
+            authorId: { stringValue: "alice" },
+            visibility: { stringValue: "public" },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (target.includes("/documents/users/alice/sessions/inst_pixel_9")) {
+      if (init.method === "PATCH") {
+        sessionExists = true;
+        patchedDocs.push({ url: target, body: JSON.parse(init.body) });
+        return new Response(JSON.stringify({ name: target }), { status: 200 });
+      }
+      if (!sessionExists) return new Response("Not found", { status: 404 });
+      return new Response(
+        JSON.stringify({
+          fields: {
+            installationId: { stringValue: "inst_pixel_9" },
+            userId: { stringValue: "alice" },
+            revoked: { booleanValue: false },
+            createdAt: { timestampValue: new Date(nowMs).toISOString() },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (target.includes("/documents/users/alice/notifications/sec_") && init.method === "PATCH") {
+      patchedDocs.push({ url: target, body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ name: target }), { status: 200 });
+    }
+    if (target.includes("/documents/users/alice/fcm_tokens?") && init.method === "GET") {
+      return new Response(
+        JSON.stringify({
+          documents: [
+            {
+              name: `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/users/alice/fcm_tokens/inst_1`,
+              fields: { token: { stringValue: "alice_active_fcm_token_123456" } },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    if (target.includes("/documents/users/alice/fcm_tokens/inst_pixel_9") && init.method === "DELETE") {
+      deletedPaths.push(target);
+      return new Response("", { status: 200 });
+    }
+    if (target.includes("/documents/videos/vid_owner_1")) {
+      return new Response(
+        JSON.stringify({
+          fields: {
+            authorId: { stringValue: "alice" },
+            storagePath: { stringValue: "vynoza/videos/alice_clip_1" },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (target.includes("/messages:send")) {
+      const payload = JSON.parse(init.body);
+      fcmSentPayloads.push(payload.message);
+      return new Response(JSON.stringify({ name: "projects/test/messages/sec" }), { status: 200 });
+    }
+    if (target.startsWith("https://api.cloudinary.com/v1_1/idkq3e9l/video/destroy")) {
+      cloudinaryCalls.push(String(init.body));
+      return new Response(JSON.stringify({ result: "ok" }), { status: 200 });
+    }
+    return new Response("Not found", { status: 404 });
+  };
+
+  const env = {
+    FIREBASE_PROJECT_ID: PROJECT_ID,
+    FIRESTORE_DATABASE_ID: DATABASE_ID,
+    FIREBASE_SERVICE_ACCOUNT_EMAIL: "worker@test.iam.gserviceaccount.com",
+    FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY: fixtures.saPem,
+    CLOUDINARY_CLOUD_NAME: "idkq3e9l",
+    CLOUDINARY_API_KEY: "test_cloud_key",
+    CLOUDINARY_API_SECRET: "test_cloud_secret",
+    DB: db,
+  };
+
+  const aliceJwt = await signFirebaseJwt(fixtures.firebasePrivateKey, "alice", Math.floor(nowMs / 1000));
+  const bobJwt = await signFirebaseJwt(fixtures.firebasePrivateKey, "bob", Math.floor(nowMs / 1000));
+
+  // 1. New device session login triggers mandatory security alert push EVEN when pushEnabled=false, without storing raw IP
+  const loginReq = new Request("https://worker.test/session/login", {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${aliceJwt}`,
+      "x-vynoza-installation-id": "inst_pixel_9",
+      "content-type": "application/json",
+      "cf-connecting-ip": "203.0.113.99",
+    },
+    body: JSON.stringify({
+      installationId: "inst_pixel_9",
+      deviceName: "Google Pixel 9",
+      appVersion: "1.0.10",
+    }),
+  });
+  loginReq.cf = { city: "Lagos", region: "Lagos", country: "NG" };
+  const loginRes = await handleRequest(loginReq, env, { fetchImpl: mockFetch, nowMs: () => nowMs });
+  assert.equal(loginRes.status, 200);
+  const loginBody = await loginRes.json();
+  assert.equal(loginBody.isNewDeviceAlert, true);
+  assert.equal(loginBody.approximateLocation, "Lagos, Lagos, NG");
+  assert.equal(loginBody.sent, 1);
+  assert.equal(fcmSentPayloads[0].data.type, "security_alert");
+  assert.equal(JSON.stringify(patchedDocs).includes("203.0.113.99"), false);
+
+  // 2. Subsequent resume on the same active session updates heartbeat without firing another security alert
+  const resumeReq = new Request("https://worker.test/session/login", {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${aliceJwt}`,
+      "x-vynoza-installation-id": "inst_pixel_9",
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      installationId: "inst_pixel_9",
+      deviceName: "Google Pixel 9",
+      appVersion: "1.0.10",
+    }),
+  });
+  const resumeRes = await handleRequest(resumeReq, env, { fetchImpl: mockFetch, nowMs: () => nowMs });
+  assert.equal((await resumeRes.json()).isNewDeviceAlert, false);
+
+  // 3. Session revoke from active session marks target session revoked=true and deletes its FCM token
+  const revokeRes = await handleRequest(
+    new Request("https://worker.test/session/revoke", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${aliceJwt}`,
+        "x-vynoza-installation-id": "inst_alice_active",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ targetInstallationId: "inst_pixel_9" }),
+    }),
+    env,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(revokeRes.status, 200);
+  assert.equal(deletedPaths.length, 1);
+
+  // 4. Reply notification respects recipient preferences (skipped because repliesEnabled=false)
+  const replyRes = await handleRequest(
+    new Request("https://worker.test/notify", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${bobJwt}`,
+        "x-vynoza-installation-id": "inst_bob_1",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        notificationId: "notif_reply_1",
+        type: "reply",
+        recipientId: "alice",
+        targetVideoId: "vid_1",
+        targetCommentId: "cmt_reply_1",
+      }),
+    }),
+    env,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal((await replyRes.json()).skipped, "recipient_preferences_disabled");
+
+  // 5. Bob CANNOT delete Alice's Cloudinary video media; Alice CAN from her active session
+  const bobDeleteRes = await handleRequest(
+    new Request("https://worker.test/media/delete", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${bobJwt}`,
+        "x-vynoza-installation-id": "inst_bob_1",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ videoId: "vid_owner_1", publicId: "vynoza/videos/alice_clip_1" }),
+    }),
+    env,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(bobDeleteRes.status, 403);
+  assert.equal(cloudinaryCalls.length, 0);
+
+  const aliceDeleteRes = await handleRequest(
+    new Request("https://worker.test/media/delete", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${aliceJwt}`,
+        "x-vynoza-installation-id": "inst_alice_active",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ videoId: "vid_owner_1", publicId: "vynoza/videos/alice_clip_1" }),
+    }),
+    env,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(aliceDeleteRes.status, 200);
+  assert.equal((await aliceDeleteRes.json()).deleted, true);
+  assert.equal(cloudinaryCalls.length, 1);
+});
+
+test("Worker P0 Security Remediation: mention verification, private visibility, and device session revocation/expiration", async () => {
+  resetWorkerCachesForTest();
+  const fixtures = await generateRsaTestFixtures();
+  const db = createInMemoryD1();
+  let nowMs = 1_700_010_000_000;
+  const baseNowSec = Math.floor(nowMs / 1000);
+  const fcmSentPayloads = [];
+
+  const sessions = new Map([
+    [
+      "alice:inst_active",
+      {
+        fields: {
+          installationId: { stringValue: "inst_active" },
+          userId: { stringValue: "alice" },
+          revoked: { booleanValue: false },
+          expiresAt: { timestampValue: new Date(nowMs + 86_400_000).toISOString() },
+          authTimeSec: { integerValue: String(baseNowSec - 10) },
+        },
+      },
+    ],
+    [
+      "alice:inst_revoked",
+      {
+        fields: {
+          installationId: { stringValue: "inst_revoked" },
+          userId: { stringValue: "alice" },
+          revoked: { booleanValue: true },
+          expiresAt: { timestampValue: new Date(nowMs + 86_400_000).toISOString() },
+          authTimeSec: { integerValue: String(baseNowSec - 50) },
+        },
+      },
+    ],
+    [
+      "alice:inst_expired",
+      {
+        fields: {
+          installationId: { stringValue: "inst_expired" },
+          userId: { stringValue: "alice" },
+          revoked: { booleanValue: false },
+          expiresAt: { timestampValue: new Date(nowMs - 1000).toISOString() },
+          authTimeSec: { integerValue: String(baseNowSec - 100) },
+        },
+      },
+    ],
+    [
+      "bob:inst_bob",
+      {
+        fields: {
+          installationId: { stringValue: "inst_bob" },
+          userId: { stringValue: "bob" },
+          revoked: { booleanValue: false },
+          expiresAt: { timestampValue: new Date(nowMs + 86_400_000).toISOString() },
+          authTimeSec: { integerValue: String(baseNowSec - 10) },
+        },
+      },
+    ],
+  ]);
+
+  const mockFetch = async (url, init = {}) => {
+    const target = String(url);
+    if (target.includes("securetoken@system.gserviceaccount.com")) {
+      return new Response(JSON.stringify({ keys: [fixtures.firebasePublicJwk] }), { status: 200 });
+    }
+    if (target === "https://oauth2.googleapis.com/token") {
+      return new Response(JSON.stringify({ access_token: "sa_token_p0", expires_in: 3600 }), { status: 200 });
+    }
+    if (target.includes("/documents/users/alice/sessions?")) {
+      const docs = [];
+      for (const [key, doc] of sessions.entries()) {
+        if (key.startsWith("alice:")) docs.push(doc);
+      }
+      return new Response(JSON.stringify({ documents: docs }), { status: 200 });
+    }
+    const sessionMatch = /\/documents\/users\/([^/]+)\/sessions\/([^/?]+)(?:\?|$)/.exec(target);
+    if (sessionMatch) {
+      const key = `${sessionMatch[1]}:${sessionMatch[2]}`;
+      if (init.method === "PATCH") {
+        const parsed = JSON.parse(init.body);
+        sessions.set(key, { fields: { ...(sessions.get(key)?.fields || {}), ...(parsed.fields || {}) } });
+        return new Response(JSON.stringify({ name: target }), { status: 200 });
+      }
+      const found = sessions.get(key);
+      return found ? new Response(JSON.stringify(found), { status: 200 }) : new Response("Not found", { status: 404 });
+    }
+    if (target.includes("/blocked/")) {
+      return new Response("Not found", { status: 404 });
+    }
+    if (target.endsWith("/documents/users_public/cara")) {
+      return new Response(JSON.stringify({ fields: { username: { stringValue: "cara.k" }, privateAccount: { booleanValue: true } } }), { status: 200 });
+    }
+    if (target.endsWith("/documents/users_public/alice")) {
+      return new Response(JSON.stringify({ fields: { username: { stringValue: "alice_v" }, privateAccount: { booleanValue: false } } }), { status: 200 });
+    }
+    if (target.endsWith("/documents/users_public/dave")) {
+      return new Response(JSON.stringify({ fields: { username: { stringValue: "dave_m" }, privateAccount: { booleanValue: true } } }), { status: 200 });
+    }
+    if (target.endsWith("/documents/users/dave/followers/cara")) {
+      return new Response("Not found", { status: 404 });
+    }
+    if (target.endsWith("/documents/users/dave/followers/alice")) {
+      return new Response(JSON.stringify({ fields: { followerId: { stringValue: "alice" } } }), { status: 200 });
+    }
+    if (target.endsWith("/documents/videos/vid_privacct")) {
+      return new Response(JSON.stringify({ fields: { authorId: { stringValue: "dave" }, visibility: { stringValue: "public" }, storagePath: { stringValue: "p/1" } } }), { status: 200 });
+    }
+    if (target.endsWith("/documents/videos/vid_public")) {
+      return new Response(JSON.stringify({ fields: { authorId: { stringValue: "alice" }, visibility: { stringValue: "public" }, storagePath: { stringValue: "p/2" } } }), { status: 200 });
+    }
+    if (target.endsWith("/documents/videos/vid_public/comments/cmt_good")) {
+      return new Response(
+        JSON.stringify({
+          fields: {
+            authorId: { stringValue: "bob" },
+            videoId: { stringValue: "vid_public" },
+            text: { stringValue: "Hey @CARA.K check this out" },
+            mentionedUserIds: { arrayValue: { values: [{ stringValue: "cara" }] } },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (target.endsWith("/documents/videos/vid_public/comments/cmt_no_id")) {
+      return new Response(
+        JSON.stringify({
+          fields: {
+            authorId: { stringValue: "bob" },
+            videoId: { stringValue: "vid_public" },
+            text: { stringValue: "Hey @cara.k check this out" },
+            mentionedUserIds: { arrayValue: { values: [] } },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (target.endsWith("/documents/videos/vid_public/comments/cmt_no_token")) {
+      return new Response(
+        JSON.stringify({
+          fields: {
+            authorId: { stringValue: "bob" },
+            videoId: { stringValue: "vid_public" },
+            text: { stringValue: "Hey @caraXk spoof dot" },
+            mentionedUserIds: { arrayValue: { values: [{ stringValue: "cara" }] } },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (target.endsWith("/documents/videos/vid_privacct/comments/cmt_unauth_view")) {
+      return new Response(
+        JSON.stringify({
+          fields: {
+            authorId: { stringValue: "bob" },
+            videoId: { stringValue: "vid_privacct" },
+            text: { stringValue: "Hi @cara.k" },
+            mentionedUserIds: { arrayValue: { values: [{ stringValue: "cara" }] } },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (target.includes("/notifications/mention_cmt_good") || target.includes("/notifications/forged_id")) {
+      return new Response(
+        JSON.stringify({
+          fields: {
+            recipientId: { stringValue: "cara" },
+            actorId: { stringValue: "bob" },
+            actorUsername: { stringValue: "bob_v" },
+            type: { stringValue: "mention" },
+            targetVideoId: { stringValue: "vid_public" },
+            targetCommentId: { stringValue: "cmt_good" },
+            message: { stringValue: "@bob_v mentioned you" },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (target.includes("/notifications/mention_cmt_no_id")) {
+      return new Response(
+        JSON.stringify({
+          fields: {
+            recipientId: { stringValue: "cara" },
+            actorId: { stringValue: "bob" },
+            actorUsername: { stringValue: "bob_v" },
+            type: { stringValue: "mention" },
+            targetVideoId: { stringValue: "vid_public" },
+            targetCommentId: { stringValue: "cmt_no_id" },
+            message: { stringValue: "@bob_v mentioned you" },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (target.includes("/notifications/mention_cmt_no_token")) {
+      return new Response(
+        JSON.stringify({
+          fields: {
+            recipientId: { stringValue: "cara" },
+            actorId: { stringValue: "bob" },
+            actorUsername: { stringValue: "bob_v" },
+            type: { stringValue: "mention" },
+            targetVideoId: { stringValue: "vid_public" },
+            targetCommentId: { stringValue: "cmt_no_token" },
+            message: { stringValue: "@bob_v mentioned you" },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (target.includes("/notifications/mention_cmt_unauth_view")) {
+      return new Response(
+        JSON.stringify({
+          fields: {
+            recipientId: { stringValue: "cara" },
+            actorId: { stringValue: "bob" },
+            actorUsername: { stringValue: "bob_v" },
+            type: { stringValue: "mention" },
+            targetVideoId: { stringValue: "vid_privacct" },
+            targetCommentId: { stringValue: "cmt_unauth_view" },
+            message: { stringValue: "@bob_v mentioned you" },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (target.includes("/notifications/") && init.method === "PATCH") {
+      return new Response(JSON.stringify({ name: target }), { status: 200 });
+    }
+    if (target.endsWith("/preferences/notifications")) {
+      return new Response("Not found", { status: 404 });
+    }
+    if (target.includes("/fcm_tokens?") && init.method === "GET") {
+      return new Response(
+        JSON.stringify({ documents: [{ name: "n/1", fields: { token: { stringValue: "cara_fcm_tok_1234567890" } } }] }),
+        { status: 200 }
+      );
+    }
+    if (target.includes("/messages:send")) {
+      fcmSentPayloads.push(JSON.parse(init.body).message);
+      return new Response(JSON.stringify({ name: "msg/1" }), { status: 200 });
+    }
+    return new Response("Not found", { status: 404 });
+  };
+
+  const env = {
+    FIREBASE_PROJECT_ID: PROJECT_ID,
+    FIRESTORE_DATABASE_ID: DATABASE_ID,
+    FIREBASE_SERVICE_ACCOUNT_EMAIL: "worker@test.iam.gserviceaccount.com",
+    FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY: fixtures.saPem,
+    DB: db,
+  };
+
+  const aliceActiveJwt = await signFirebaseJwt(fixtures.firebasePrivateKey, "alice", baseNowSec, 3600, baseNowSec - 10);
+  const aliceRevokedJwt = await signFirebaseJwt(fixtures.firebasePrivateKey, "alice", baseNowSec, 3600, baseNowSec - 50);
+  const aliceFreshReauthJwt = await signFirebaseJwt(fixtures.firebasePrivateKey, "alice", baseNowSec, 3600, baseNowSec);
+  const bobJwt = await signFirebaseJwt(fixtures.firebasePrivateKey, "bob", baseNowSec, 3600, baseNowSec - 10);
+
+  // FIX 2a: Revoked device CANNOT un-revoke via /session/login
+  const revokedLoginRes = await handleRequest(
+    new Request("https://worker.test/session/login", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${aliceRevokedJwt}`,
+        "x-vynoza-installation-id": "inst_revoked",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ installationId: "inst_revoked", deviceName: "Old Phone", appVersion: "1.0.10" }),
+    }),
+    env,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(revokedLoginRes.status, 403);
+  assert.equal((await revokedLoginRes.json()).code, "session_revoked");
+  assert.equal(sessions.get("alice:inst_revoked").fields.revoked.booleanValue, true);
+
+  // FIX 2b: Revoked device CANNOT spoof a new installationId using the revoked auth_time
+  const spoofNewInstRes = await handleRequest(
+    new Request("https://worker.test/session/login", {
+      method: "POST",
+      headers: { authorization: `Bearer ${aliceRevokedJwt}`, "content-type": "application/json" },
+      body: JSON.stringify({ installationId: "inst_spoof_new", deviceName: "Spoof", appVersion: "1.0.10" }),
+    }),
+    env,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(spoofNewInstRes.status, 403);
+  assert.equal((await spoofNewInstRes.json()).code, "session_revoked");
+
+  // FIX 2c: Fresh reauth login with a new rotated installationId SUCCEEDS without unlocking inst_revoked
+  const freshLoginRes = await handleRequest(
+    new Request("https://worker.test/session/login", {
+      method: "POST",
+      headers: { authorization: `Bearer ${aliceFreshReauthJwt}`, "content-type": "application/json" },
+      body: JSON.stringify({ installationId: "inst_fresh_rotated", deviceName: "Pixel New", appVersion: "1.0.10" }),
+    }),
+    env,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(freshLoginRes.status, 200);
+  assert.equal(sessions.get("alice:inst_revoked").fields.revoked.booleanValue, true);
+
+  // FIX 2d: Revoked & expired sessions CANNOT call /notify, /media/delete, or /session/revoke
+  for (const [instId, expectedCode] of [
+    ["inst_revoked", "session_revoked"],
+    ["inst_expired", "session_expired"],
+  ]) {
+    const res = await handleRequest(
+      new Request("https://worker.test/media/delete", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${aliceRevokedJwt}`,
+          "x-vynoza-installation-id": instId,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ videoId: "vid_public", publicId: "p/2" }),
+      }),
+      env,
+      { fetchImpl: mockFetch, nowMs: () => nowMs }
+    );
+    assert.equal(res.status, 403);
+    assert.equal((await res.json()).code, expectedCode);
+  }
+
+  // FIX 2e: Active session CANNOT revoke itself
+  const selfRevokeRes = await handleRequest(
+    new Request("https://worker.test/session/revoke", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${aliceActiveJwt}`,
+        "x-vynoza-installation-id": "inst_active",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ targetInstallationId: "inst_active" }),
+    }),
+    env,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(selfRevokeRes.status, 400);
+  assert.equal((await selfRevokeRes.json()).code, "cannot_revoke_current_session");
+
+  // FIX 1: Forged / unauthorized mention pushes are rejected; genuine mention succeeds once
+  const badMentionPayloads = [
+    { notificationId: "forged_id", targetVideoId: "vid_public", targetCommentId: "cmt_good" },
+    { notificationId: "mention_cmt_no_id", targetVideoId: "vid_public", targetCommentId: "cmt_no_id" },
+    { notificationId: "mention_cmt_no_token", targetVideoId: "vid_public", targetCommentId: "cmt_no_token" },
+    { notificationId: "mention_cmt_unauth_view", targetVideoId: "vid_privacct", targetCommentId: "cmt_unauth_view" },
+  ];
+  for (const p of badMentionPayloads) {
+    const res = await handleRequest(
+      new Request("https://worker.test/notify", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${bobJwt}`,
+          "x-vynoza-installation-id": "inst_bob",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ ...p, type: "mention", recipientId: "cara" }),
+      }),
+      env,
+      { fetchImpl: mockFetch, nowMs: () => nowMs }
+    );
+    assert.equal(res.status, 403);
+  }
+  assert.equal(fcmSentPayloads.filter((m) => m.data.type === "mention").length, 0);
+
+  const goodMentionRes = await handleRequest(
+    new Request("https://worker.test/notify", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${bobJwt}`,
+        "x-vynoza-installation-id": "inst_bob",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        notificationId: "mention_cmt_good",
+        type: "mention",
+        recipientId: "cara",
+        targetVideoId: "vid_public",
+        targetCommentId: "cmt_good",
+      }),
+    }),
+    env,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(goodMentionRes.status, 200);
+  assert.equal((await goodMentionRes.json()).sent, 1);
+  assert.equal(fcmSentPayloads.filter((m) => m.data.type === "mention").length, 1);
+
+  // Replay of exact mention notification is deduplicated
+  const replayMentionRes = await handleRequest(
+    new Request("https://worker.test/notify", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${bobJwt}`,
+        "x-vynoza-installation-id": "inst_bob",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        notificationId: "mention_cmt_good",
+        type: "mention",
+        recipientId: "cara",
+        targetVideoId: "vid_public",
+        targetCommentId: "cmt_good",
+      }),
+    }),
+    env,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal((await replayMentionRes.json()).deduplicated, true);
+  assert.equal(fcmSentPayloads.filter((m) => m.data.type === "mention").length, 1);
+});
+
+test("Worker enforces strict auth_time, paginated revocation lookup, authenticated media signing, and filtered discover endpoints", async () => {
+  resetWorkerCachesForTest();
+  const fixtures = await generateRsaTestFixtures();
+  const db = createInMemoryD1();
+  const nowMs = 1_700_020_000_000;
+  const nowSec = Math.floor(nowMs / 1000);
+  const revokedAuthTimeSec = nowSec - 120;
+  const activeAuthTimeSec = nowSec - 10;
+
+  async function signRawJwt(claims) {
+    const enc = new TextEncoder();
+    const header = btoa(JSON.stringify({ alg: "RS256", kid: "test-key-1", typ: "JWT" }))
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_")
+      .replace(/=+$/g, "");
+    const payload = btoa(JSON.stringify(claims))
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_")
+      .replace(/=+$/g, "");
+    const sig = await crypto.subtle.sign(
+      "RSASSA-PKCS1-v1_5",
+      fixtures.firebasePrivateKey,
+      enc.encode(`${header}.${payload}`)
+    );
+    const sigB64 = btoa(String.fromCharCode(...new Uint8Array(sig)))
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_")
+      .replace(/=+$/g, "");
+    return `${header}.${payload}.${sigB64}`;
+  }
+
+  const mockFetch = async (url, init = {}) => {
+    const target = String(url);
+    if (target.includes("securetoken@system.gserviceaccount.com")) {
+      return new Response(JSON.stringify({ keys: [fixtures.firebasePublicJwk] }), {
+        status: 200,
+        headers: { "cache-control": "public, max-age=3600" },
+      });
+    }
+    if (target === "https://oauth2.googleapis.com/token") {
+      return new Response(JSON.stringify({ access_token: "sa_tok_3", expires_in: 3600 }), { status: 200 });
+    }
+    if (target.includes("/documents/users/alice/sessions?")) {
+      if (target.includes("pageToken=page_2")) {
+        return new Response(
+          JSON.stringify({
+            documents: [
+              {
+                name: `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/users/alice/sessions/inst_old_revoked`,
+                fields: {
+                  installationId: { stringValue: "inst_old_revoked" },
+                  userId: { stringValue: "alice" },
+                  revoked: { booleanValue: true },
+                  authTimeSec: { integerValue: String(revokedAuthTimeSec) },
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          documents: [
+            {
+              name: `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/users/alice/sessions/inst_page_1`,
+              fields: {
+                installationId: { stringValue: "inst_page_1" },
+                userId: { stringValue: "alice" },
+                revoked: { booleanValue: false },
+                authTimeSec: { integerValue: String(activeAuthTimeSec) },
+              },
+            },
+          ],
+          nextPageToken: "page_2",
+        }),
+        { status: 200 }
+      );
+    }
+    if (target.endsWith("/documents/users/bob/sessions/inst_bob_ok")) {
+      return new Response(
+        JSON.stringify({
+          fields: {
+            installationId: { stringValue: "inst_bob_ok" },
+            userId: { stringValue: "bob" },
+            revoked: { booleanValue: false },
+            createdAt: { timestampValue: new Date(nowMs - 5000).toISOString() },
+            lastActiveAt: { timestampValue: new Date(nowMs - 5000).toISOString() },
+            expiresAt: { timestampValue: new Date(nowMs + 30 * 86400 * 1000).toISOString() },
+            authTimeSec: { integerValue: String(activeAuthTimeSec) },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (target.endsWith("/documents/users/cara/sessions/inst_cara_ok")) {
+      return new Response(
+        JSON.stringify({
+          fields: {
+            installationId: { stringValue: "inst_cara_ok" },
+            userId: { stringValue: "cara" },
+            revoked: { booleanValue: false },
+            createdAt: { timestampValue: new Date(nowMs - 5000).toISOString() },
+            lastActiveAt: { timestampValue: new Date(nowMs - 5000).toISOString() },
+            expiresAt: { timestampValue: new Date(nowMs + 30 * 86400 * 1000).toISOString() },
+            authTimeSec: { integerValue: String(activeAuthTimeSec) },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (target.endsWith("/documents/videos/vid_followers_auth")) {
+      return new Response(
+        JSON.stringify({
+          fields: {
+            authorId: { stringValue: "alice" },
+            visibility: { stringValue: "followers" },
+            deliveryType: { stringValue: "authenticated" },
+            storagePath: { stringValue: "vynoza/videos/alice_followers_1" },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (target.endsWith("/documents/users/alice/followers/bob")) {
+      return new Response(
+        JSON.stringify({ fields: { followerId: { stringValue: "bob" }, targetUserId: { stringValue: "alice" } } }),
+        { status: 200 }
+      );
+    }
+    if (target.endsWith("/documents/users_public/alice")) {
+      return new Response(JSON.stringify({ fields: { privateAccount: { booleanValue: false } } }), { status: 200 });
+    }
+    if (target.includes("/documents/users/bob/blocked?")) {
+      return new Response(
+        JSON.stringify({
+          documents: [
+            {
+              name: `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/users/bob/blocked/dave`,
+              fields: { blockedUserId: { stringValue: "dave" } },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    if (target.endsWith("/documents/users/erin/blocked/bob")) {
+      return new Response(JSON.stringify({ fields: { blockedUserId: { stringValue: "bob" } } }), { status: 200 });
+    }
+    if (target.includes(":runQuery") && init.method === "POST") {
+      const parsed = JSON.parse(init.body);
+      const filters = parsed?.structuredQuery?.where?.compositeFilter?.filters || [];
+      const usernameFilter = filters.find((f) => f?.fieldFilter?.field?.fieldPath === "username");
+      if (usernameFilter) {
+        const uname = usernameFilter.fieldFilter.value.stringValue;
+        if (uname === "erin_v") {
+          return new Response(
+            JSON.stringify([
+              {
+                document: {
+                  name: `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/users_public/erin`,
+                  fields: {
+                    userId: { stringValue: "erin" },
+                    username: { stringValue: "erin_v" },
+                    displayName: { stringValue: "Erin" },
+                    discoverable: { booleanValue: true },
+                    privateAccount: { booleanValue: false },
+                  },
+                },
+              },
+            ]),
+            { status: 200 }
+          );
+        }
+        return new Response(
+          JSON.stringify([
+            {
+              document: {
+                name: `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/users_public/alice`,
+                fields: {
+                  userId: { stringValue: "alice" },
+                  username: { stringValue: "alice_v" },
+                  displayName: { stringValue: "Alice" },
+                  discoverable: { booleanValue: true },
+                  privateAccount: { booleanValue: false },
+                },
+              },
+            },
+          ]),
+          { status: 200 }
+        );
+      }
+      return new Response(
+        JSON.stringify([
+          {
+            document: {
+              fields: {
+                userId: { stringValue: "alice" },
+                username: { stringValue: "alice_v" },
+                displayName: { stringValue: "Alice" },
+                discoverable: { booleanValue: true },
+                privateAccount: { booleanValue: false },
+              },
+            },
+          },
+          {
+            document: {
+              fields: {
+                userId: { stringValue: "dave" },
+                username: { stringValue: "dave_v" },
+                displayName: { stringValue: "Dave" },
+                discoverable: { booleanValue: true },
+                privateAccount: { booleanValue: false },
+              },
+            },
+          },
+          {
+            document: {
+              fields: {
+                userId: { stringValue: "erin" },
+                username: { stringValue: "erin_v" },
+                displayName: { stringValue: "Erin" },
+                discoverable: { booleanValue: true },
+                privateAccount: { booleanValue: false },
+              },
+            },
+          },
+        ]),
+        { status: 200 }
+      );
+    }
+    return new Response("Not found", { status: 404 });
+  };
+
+  const env = {
+    FIREBASE_PROJECT_ID: PROJECT_ID,
+    FIRESTORE_DATABASE_ID: DATABASE_ID,
+    FIREBASE_SERVICE_ACCOUNT_EMAIL: "worker@test.iam.gserviceaccount.com",
+    FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY: fixtures.saPem,
+    CLOUDINARY_CLOUD_NAME: "idkq3e9l",
+    CLOUDINARY_API_KEY: "test_cloud_key",
+    CLOUDINARY_API_SECRET: "test_cloud_secret",
+    DB: db,
+  };
+
+  // 1. Token missing auth_time is rejected (no insecure iat fallback)
+  const missingAuthTimeJwt = await signRawJwt({
+    iss: `https://securetoken.google.com/${PROJECT_ID}`,
+    aud: PROJECT_ID,
+    sub: "bob",
+    iat: nowSec - 10,
+    exp: nowSec + 3600,
+  });
+  const missingAuthRes = await handleRequest(
+    new Request("https://worker.test/discover/creators", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${missingAuthTimeJwt}`,
+        "x-vynoza-installation-id": "inst_bob_ok",
+        "content-type": "application/json",
+      },
+      body: "{}",
+    }),
+    env,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(missingAuthRes.status, 401);
+
+  // 2. Paginated session check catches a revoked session on page 2 during /session/login
+  const aliceRevokedJwt = await signFirebaseJwt(
+    fixtures.firebasePrivateKey,
+    "alice",
+    nowSec,
+    3600,
+    revokedAuthTimeSec
+  );
+  const paginatedRevokedRes = await handleRequest(
+    new Request("https://worker.test/session/login", {
+      method: "POST",
+      headers: { authorization: `Bearer ${aliceRevokedJwt}`, "content-type": "application/json" },
+      body: JSON.stringify({ installationId: "inst_new_device", deviceName: "Spoof", appVersion: "1.0.10" }),
+    }),
+    env,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(paginatedRevokedRes.status, 403);
+  assert.equal((await paginatedRevokedRes.json()).code, "session_revoked");
+
+  // 3. Authenticated Cloudinary upload signature & playback URL gating
+  const bobJwt = await signFirebaseJwt(fixtures.firebasePrivateKey, "bob", nowSec, 3600, activeAuthTimeSec);
+  const caraJwt = await signFirebaseJwt(fixtures.firebasePrivateKey, "cara", nowSec, 3600, activeAuthTimeSec);
+
+  const sigRes = await handleRequest(
+    new Request("https://worker.test/media/upload-signature", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${bobJwt}`,
+        "x-vynoza-installation-id": "inst_bob_ok",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ visibility: "followers" }),
+    }),
+    env,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(sigRes.status, 200);
+  const sigBody = await sigRes.json();
+  assert.equal(sigBody.signed, true);
+  assert.equal(sigBody.deliveryType, "authenticated");
+
+  const allowedPlaybackRes = await handleRequest(
+    new Request("https://worker.test/media/playback-url", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${bobJwt}`,
+        "x-vynoza-installation-id": "inst_bob_ok",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ videoId: "vid_followers_auth" }),
+    }),
+    env,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(allowedPlaybackRes.status, 200);
+  const allowedPlaybackBody = await allowedPlaybackRes.json();
+  assert.equal(allowedPlaybackBody.deliveryType, "authenticated");
+  assert.match(allowedPlaybackBody.playbackUrl, /\/video\/authenticated\/s--[A-Za-z0-9_-]{8}--\/vynoza\/videos\/alice_followers_1\.mp4$/);
+
+  const forbiddenPlaybackRes = await handleRequest(
+    new Request("https://worker.test/media/playback-url", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${caraJwt}`,
+        "x-vynoza-installation-id": "inst_cara_ok",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ videoId: "vid_followers_auth" }),
+    }),
+    env,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(forbiddenPlaybackRes.status, 403);
+
+  // 4. /discover/creators and /discover/username exclude bidirectionally blocked users
+  const discoverRes = await handleRequest(
+    new Request("https://worker.test/discover/creators", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${bobJwt}`,
+        "x-vynoza-installation-id": "inst_bob_ok",
+        "content-type": "application/json",
+      },
+      body: "{}",
+    }),
+    env,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(discoverRes.status, 200);
+  const discoverIds = (await discoverRes.json()).creators.map((c) => c.userId);
+  assert.deepEqual(discoverIds, ["alice"]);
+
+  const blockedUsernameRes = await handleRequest(
+    new Request("https://worker.test/discover/username", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${bobJwt}`,
+        "x-vynoza-installation-id": "inst_bob_ok",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ username: "erin_v" }),
+    }),
+    env,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(blockedUsernameRes.status, 200);
+  assert.equal((await blockedUsernameRes.json()).creator, null);
+
+  const allowedUsernameRes = await handleRequest(
+    new Request("https://worker.test/discover/username", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${bobJwt}`,
+        "x-vynoza-installation-id": "inst_bob_ok",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ username: "@Alice_V" }),
+    }),
+    env,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(allowedUsernameRes.status, 200);
+  assert.equal((await allowedUsernameRes.json()).creator.userId, "alice");
 });

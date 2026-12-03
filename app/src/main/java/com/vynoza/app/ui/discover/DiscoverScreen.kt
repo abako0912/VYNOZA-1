@@ -107,6 +107,8 @@ fun DiscoverScreen(
       onSubmitComment = viewModel::submitComment,
       onDeleteComment = viewModel::deleteComment,
       onClearError = viewModel::clearCommentError,
+      onStartReply = viewModel::startReplyToComment,
+      onCancelReply = viewModel::cancelCommentReply,
       onOpenCreatorProfile = { authorId ->
         if (authorId.isNotBlank()) {
           viewModel.closeComments()
@@ -137,6 +139,7 @@ fun DiscoverScreen(
       onToggleSave = { viewModel.toggleSave(video = selectedVideo, currentlySaved = isSaved) },
       onShare = { launchVideoShareSheet(context, selectedVideo) },
       onOpenCreatorProfile = onOpenCreatorProfile,
+      onResolvePlaybackMedia = viewModel::resolveVideoPlaybackMedia,
     )
   }
 
@@ -316,7 +319,7 @@ fun DiscoverScreen(
                     }
                   },
                   onClick = {
-                    if (!video.playbackUrl.isNullOrBlank()) {
+                    if (video.canAttemptPlayback()) {
                       selectedVideoId = video.id
                     }
                   },
@@ -445,7 +448,7 @@ private fun VideoResultCard(
   onOpenCreatorProfile: () -> Unit,
   onClick: () -> Unit,
 ) {
-  val hasPlayback = !video.playbackUrl.isNullOrBlank()
+  val hasPlayback = video.canAttemptPlayback()
   Surface(
     shape = RoundedCornerShape(18.dp),
     color = VynozaSurfaceElevated,

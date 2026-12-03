@@ -477,6 +477,7 @@ class VideoEditorViewModel(
           clips = cur.clips,
           coverTimestampMs = cur.coverTimestampMs,
           draftId = cur.draftId,
+          userId = localStore.scopeUserId,
         )
       extracted.fold(
         onSuccess = { coverUri ->
@@ -616,7 +617,12 @@ class VideoEditorViewModel(
     _uiState.update { it.copy(isSavingDraft = true, draftStatusMessage = null, errorMessage = null) }
 
     viewModelScope.launch {
-      val materialized = StudioDraftMediaHelper.materializeDraftMedia(context, cur.toDraft())
+      val materialized =
+        StudioDraftMediaHelper.materializeDraftMedia(
+          context = context,
+          draft = cur.toDraft(),
+          userId = localStore.scopeUserId,
+        )
       val withCover =
         if (materialized.coverFrameUriString.isNullOrBlank() && materialized.clips.isNotEmpty()) {
           val extracted =
@@ -625,6 +631,7 @@ class VideoEditorViewModel(
               clips = materialized.clips,
               coverTimestampMs = materialized.coverTimestampMs,
               draftId = materialized.id,
+              userId = localStore.scopeUserId,
             ).getOrNull()
           if (extracted != null) materialized.copy(coverFrameUriString = extracted.toString()) else materialized
         } else {

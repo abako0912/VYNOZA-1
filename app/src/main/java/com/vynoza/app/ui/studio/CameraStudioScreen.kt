@@ -128,10 +128,11 @@ fun CameraStudioRoute(
   onClose: () -> Unit,
   onCaptureCompleted: (CameraCaptureOutput) -> Unit,
   onOpenDraft: (CreateStudioDraft) -> Unit = {},
+  userId: String? = null,
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
-  val localStore = remember(context) { StudioStoreProvider.get(context) }
+  val localStore = remember(context, userId) { StudioStoreProvider.get(context, userId) }
   val savedDrafts by localStore.observeDrafts().collectAsStateWithLifecycle(initialValue = emptyList())
   val scope = rememberCoroutineScope()
   val soundPreviewController = remember(context) { ExoStudioAudioPreviewController(context) }

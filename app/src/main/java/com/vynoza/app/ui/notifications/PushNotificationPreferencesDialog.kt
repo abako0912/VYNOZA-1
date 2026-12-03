@@ -18,6 +18,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material3.AlertDialog
@@ -64,11 +65,46 @@ fun PushNotificationPreferencesDialog(
   onUpdatePreferences: (pushEnabled: Boolean, likesEnabled: Boolean, commentsEnabled: Boolean, followsEnabled: Boolean) -> Unit,
   onPermissionPrompted: () -> Unit = {},
   onDismiss: () -> Unit,
+  onUpdateExpandedPreferences: (
+    (
+      pushEnabled: Boolean,
+      likesEnabled: Boolean,
+      commentsEnabled: Boolean,
+      repliesEnabled: Boolean,
+      followsEnabled: Boolean,
+      mentionsEnabled: Boolean,
+      announcementsEnabled: Boolean,
+    ) -> Unit
+  )? = null,
 ) {
   val context = LocalContext.current
   val lifecycleOwner = LocalLifecycleOwner.current
   var osEnabled by remember {
     mutableStateOf(VynozaNotificationDisplayHelper.areSystemNotificationsEnabled(context))
+  }
+
+  fun dispatchPreferencesUpdate(
+    pushEnabled: Boolean = preferences.pushEnabled,
+    likesEnabled: Boolean = preferences.likesNotificationsEnabled,
+    commentsEnabled: Boolean = preferences.commentsNotificationsEnabled,
+    repliesEnabled: Boolean = preferences.repliesNotificationsEnabled,
+    followsEnabled: Boolean = preferences.followsNotificationsEnabled,
+    mentionsEnabled: Boolean = preferences.mentionsNotificationsEnabled,
+    announcementsEnabled: Boolean = preferences.announcementsNotificationsEnabled,
+  ) {
+    if (onUpdateExpandedPreferences != null) {
+      onUpdateExpandedPreferences(
+        pushEnabled,
+        likesEnabled,
+        commentsEnabled,
+        repliesEnabled,
+        followsEnabled,
+        mentionsEnabled,
+        announcementsEnabled,
+      )
+    } else {
+      onUpdatePreferences(pushEnabled, likesEnabled, commentsEnabled, followsEnabled)
+    }
   }
 
   DisposableEffect(lifecycleOwner, context) {
@@ -180,14 +216,7 @@ fun PushNotificationPreferencesDialog(
           subtitle = stringResource(R.string.push_prefs_master_subtitle),
           checked = preferences.pushEnabled,
           enabled = true,
-          onCheckedChange = { enabled ->
-            onUpdatePreferences(
-              enabled,
-              preferences.likesNotificationsEnabled,
-              preferences.commentsNotificationsEnabled,
-              preferences.followsNotificationsEnabled,
-            )
-          },
+          onCheckedChange = { enabled -> dispatchPreferencesUpdate(pushEnabled = enabled) },
           switchTestTag = "push_pref_master_switch",
         )
 
@@ -195,15 +224,8 @@ fun PushNotificationPreferencesDialog(
           title = stringResource(R.string.push_prefs_likes_title),
           subtitle = stringResource(R.string.push_prefs_likes_subtitle),
           checked = preferences.likesNotificationsEnabled,
-          enabled = preferences.pushEnabled,
-          onCheckedChange = { enabled ->
-            onUpdatePreferences(
-              preferences.pushEnabled,
-              enabled,
-              preferences.commentsNotificationsEnabled,
-              preferences.followsNotificationsEnabled,
-            )
-          },
+          enabled = true,
+          onCheckedChange = { enabled -> dispatchPreferencesUpdate(likesEnabled = enabled) },
           switchTestTag = "push_pref_likes_switch",
         )
 
@@ -211,32 +233,55 @@ fun PushNotificationPreferencesDialog(
           title = stringResource(R.string.push_prefs_comments_title),
           subtitle = stringResource(R.string.push_prefs_comments_subtitle),
           checked = preferences.commentsNotificationsEnabled,
-          enabled = preferences.pushEnabled,
-          onCheckedChange = { enabled ->
-            onUpdatePreferences(
-              preferences.pushEnabled,
-              preferences.likesNotificationsEnabled,
-              enabled,
-              preferences.followsNotificationsEnabled,
-            )
-          },
+          enabled = true,
+          onCheckedChange = { enabled -> dispatchPreferencesUpdate(commentsEnabled = enabled) },
           switchTestTag = "push_pref_comments_switch",
+        )
+
+        PushPreferenceSwitchRow(
+          title = stringResource(R.string.push_prefs_replies_title),
+          subtitle = stringResource(R.string.push_prefs_replies_subtitle),
+          checked = preferences.repliesNotificationsEnabled,
+          enabled = true,
+          onCheckedChange = { enabled -> dispatchPreferencesUpdate(repliesEnabled = enabled) },
+          switchTestTag = "push_pref_replies_switch",
         )
 
         PushPreferenceSwitchRow(
           title = stringResource(R.string.push_prefs_follows_title),
           subtitle = stringResource(R.string.push_prefs_follows_subtitle),
           checked = preferences.followsNotificationsEnabled,
-          enabled = preferences.pushEnabled,
-          onCheckedChange = { enabled ->
-            onUpdatePreferences(
-              preferences.pushEnabled,
-              preferences.likesNotificationsEnabled,
-              preferences.commentsNotificationsEnabled,
-              enabled,
-            )
-          },
+          enabled = true,
+          onCheckedChange = { enabled -> dispatchPreferencesUpdate(followsEnabled = enabled) },
           switchTestTag = "push_pref_follows_switch",
+        )
+
+        PushPreferenceSwitchRow(
+          title = stringResource(R.string.push_prefs_mentions_title),
+          subtitle = stringResource(R.string.push_prefs_mentions_subtitle),
+          checked = preferences.mentionsNotificationsEnabled,
+          enabled = true,
+          onCheckedChange = { enabled -> dispatchPreferencesUpdate(mentionsEnabled = enabled) },
+          switchTestTag = "push_pref_mentions_switch",
+        )
+
+        PushPreferenceSwitchRow(
+          title = stringResource(R.string.push_prefs_security_title),
+          subtitle = stringResource(R.string.push_prefs_security_subtitle),
+          checked = true,
+          enabled = false,
+          locked = true,
+          onCheckedChange = {},
+          switchTestTag = "push_pref_security_switch",
+        )
+
+        PushPreferenceSwitchRow(
+          title = stringResource(R.string.push_prefs_announcements_title),
+          subtitle = stringResource(R.string.push_prefs_announcements_subtitle),
+          checked = preferences.announcementsNotificationsEnabled,
+          enabled = true,
+          onCheckedChange = { enabled -> dispatchPreferencesUpdate(announcementsEnabled = enabled) },
+          switchTestTag = "push_pref_announcements_switch",
         )
 
         Spacer(modifier = Modifier.height(2.dp))
@@ -263,6 +308,7 @@ private fun PushPreferenceSwitchRow(
   enabled: Boolean,
   onCheckedChange: (Boolean) -> Unit,
   switchTestTag: String,
+  locked: Boolean = false,
 ) {
   Surface(
     shape = RoundedCornerShape(14.dp),
@@ -279,13 +325,26 @@ private fun PushPreferenceSwitchRow(
         modifier = Modifier.weight(1f),
         verticalArrangement = Arrangement.spacedBy(2.dp),
       ) {
-        Text(
-          text = title,
-          style = MaterialTheme.typography.titleSmall,
-          color =
-            if (enabled) MaterialTheme.colorScheme.onSurface
-            else MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        Row(
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Text(
+            text = title,
+            style = MaterialTheme.typography.titleSmall,
+            color =
+              if (enabled || locked) MaterialTheme.colorScheme.onSurface
+              else MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+          if (locked) {
+            Icon(
+              imageVector = Icons.Rounded.Lock,
+              contentDescription = "Protected security setting",
+              tint = VynozaSuccess,
+              modifier = Modifier.size(14.dp),
+            )
+          }
+        }
         Text(
           text = subtitle,
           style = MaterialTheme.typography.bodySmall,
@@ -299,6 +358,8 @@ private fun PushPreferenceSwitchRow(
         colors = SwitchDefaults.colors(
           checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
           checkedTrackColor = VynozaPurplePrimary,
+          disabledCheckedThumbColor = MaterialTheme.colorScheme.onPrimary,
+          disabledCheckedTrackColor = VynozaSuccess.copy(alpha = 0.7f),
           uncheckedBorderColor = VynozaBorderSubtle,
         ),
         modifier = Modifier.testTag(switchTestTag),

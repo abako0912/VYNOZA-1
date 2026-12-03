@@ -43,11 +43,16 @@ class VynozaFirebaseMessagingService : FirebaseMessagingService() {
     }
     if (dataPayload.isEmpty()) return
 
+    val signedInUid = Firebase.auth.currentUser?.uid
+    val prefsSource = VynozaPreferencesProvider.get(applicationContext)
     val prefs =
       runBlocking {
-        VynozaPreferencesProvider.get(applicationContext).preferencesFlow.first()
+        if (!signedInUid.isNullOrBlank()) {
+          prefsSource.preferencesFlowForUser(signedInUid).first()
+        } else {
+          prefsSource.preferencesFlow.first()
+        }
       }
-    val signedInUid = Firebase.auth.currentUser?.uid
     VynozaNotificationDisplayHelper.showPushNotification(
       context = applicationContext,
       data = dataPayload,

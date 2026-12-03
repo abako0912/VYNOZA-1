@@ -7,6 +7,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -31,6 +33,7 @@ import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -62,6 +65,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vynoza.app.R
+import com.vynoza.app.data.preferences.SavedAccountSummary
 import com.vynoza.app.ui.components.VynozaWordmark
 import com.vynoza.app.ui.theme.VynozaBorderSubtle
 import com.vynoza.app.ui.theme.VynozaLavenderSoft
@@ -71,10 +75,12 @@ import com.vynoza.app.ui.theme.VynozaSuccess
 import com.vynoza.app.ui.theme.VynozaSurfaceDeep
 import com.vynoza.app.ui.theme.VynozaSurfaceElevated
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AuthScreen(
   viewModel: AuthViewModel,
   onAuthSuccess: () -> Unit,
+  savedAccounts: List<SavedAccountSummary> = emptyList(),
   modifier: Modifier = Modifier,
 ) {
   val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -185,6 +191,29 @@ fun AuthScreen(
               style = MaterialTheme.typography.titleLarge,
               color = MaterialTheme.colorScheme.onSurface,
             )
+          }
+
+          if (uiState.mode == AuthMode.SIGN_IN && savedAccounts.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+              Text(
+                text = "Saved accounts on this device",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+              FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+              ) {
+                savedAccounts.forEach { account ->
+                  FilterChip(
+                    selected = uiState.email.equals(account.email, ignoreCase = true),
+                    onClick = { viewModel.prefillEmail(account.email) },
+                    label = { Text(account.email) },
+                    modifier = Modifier.testTag("auth_saved_account_chip_${account.uid}"),
+                  )
+                }
+              }
+            }
           }
 
           if (uiState.mode == AuthMode.CREATE_ACCOUNT) {

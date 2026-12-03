@@ -33,7 +33,11 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -54,6 +58,7 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.vynoza.app.R
 import com.vynoza.app.core.model.VideoPost
+import com.vynoza.app.data.service.ProtectedPlaybackMedia
 import com.vynoza.app.ui.theme.VynozaBorderSubtle
 import com.vynoza.app.ui.theme.VynozaLavenderSoft
 import com.vynoza.app.ui.theme.VynozaObsidian
@@ -278,9 +283,23 @@ fun VynozaVideoThumbnailTile(
   commentCountTag: String = "profile_tile_comment_count_${video.id}",
   likeCountTag: String = "profile_tile_like_count_${video.id}",
   viewsCountTag: String = "profile_tile_views_count_${video.id}",
+  onResolvePlaybackMedia: (suspend (VideoPost) -> ProtectedPlaybackMedia?)? = null,
 ) {
-  val hasPlayback = !video.playbackUrl.isNullOrBlank()
-  val thumbnailUrl = remember(video.playbackUrl) { resolveCloudinaryThumbnailUrl(video.playbackUrl) }
+  val hasPlayback = video.canAttemptPlayback()
+  val directThumbUrl = remember(video.playbackUrl) { resolveCloudinaryThumbnailUrl(video.playbackUrl) }
+  var resolvedThumbUrl by remember(video.id, directThumbUrl) { mutableStateOf(directThumbUrl) }
+
+  LaunchedEffect(video.id, video.deliveryType, directThumbUrl) {
+    if (directThumbUrl != null) {
+      resolvedThumbUrl = directThumbUrl
+    } else if (video.deliveryType == "authenticated" && video.canAttemptPlayback() && onResolvePlaybackMedia != null) {
+      val media = runCatching { onResolvePlaybackMedia(video) }.getOrNull()
+      resolvedThumbUrl =
+        media?.thumbnailUrl?.takeIf { it.isNotBlank() }
+          ?: resolveCloudinaryThumbnailUrl(media?.playbackUrl)
+    }
+  }
+  val thumbnailUrl = resolvedThumbUrl
 
   Surface(
     shape = RoundedCornerShape(14.dp),

@@ -69,11 +69,17 @@ class PushNotificationsTest {
       assertNotNull(manager.getNotificationChannel(VynozaNotificationChannels.CHANNEL_LIKES))
       assertNotNull(manager.getNotificationChannel(VynozaNotificationChannels.CHANNEL_COMMENTS))
       assertNotNull(manager.getNotificationChannel(VynozaNotificationChannels.CHANNEL_FOLLOWS))
+      assertNotNull(manager.getNotificationChannel(VynozaNotificationChannels.CHANNEL_SECURITY_ALERTS))
+      assertNotNull(manager.getNotificationChannel(VynozaNotificationChannels.CHANNEL_ANNOUNCEMENTS))
       assertNotNull(manager.getNotificationChannel(VynozaNotificationChannels.CHANNEL_GENERAL))
     }
     assertEquals(VynozaNotificationChannels.CHANNEL_COMMENTS, VynozaNotificationChannels.channelIdForType("comment"))
+    assertEquals(VynozaNotificationChannels.CHANNEL_COMMENTS, VynozaNotificationChannels.channelIdForType("reply"))
+    assertEquals(VynozaNotificationChannels.CHANNEL_COMMENTS, VynozaNotificationChannels.channelIdForType("mention"))
     assertEquals(VynozaNotificationChannels.CHANNEL_LIKES, VynozaNotificationChannels.channelIdForType("like"))
     assertEquals(VynozaNotificationChannels.CHANNEL_FOLLOWS, VynozaNotificationChannels.channelIdForType("follow"))
+    assertEquals(VynozaNotificationChannels.CHANNEL_SECURITY_ALERTS, VynozaNotificationChannels.channelIdForType("security_alert"))
+    assertEquals(VynozaNotificationChannels.CHANNEL_ANNOUNCEMENTS, VynozaNotificationChannels.channelIdForType("announcement"))
   }
 
   @Test
@@ -103,6 +109,24 @@ class PushNotificationsTest {
     assertNotNull(followParsed)
     assertEquals("follow", followParsed?.type)
     assertEquals("alice", followParsed?.actorId)
+
+    val securityIntent =
+      PushDeepLinkIntents.buildMainActivityIntent(
+        context,
+        PushDeepLinkPayload(type = "security_alert", notificationId = "notif_sec"),
+      )
+    val securityParsed = PushDeepLinkIntents.extract(securityIntent)
+    assertNotNull(securityParsed)
+    assertEquals("security_alert", securityParsed?.type)
+
+    val announcementIntent =
+      PushDeepLinkIntents.buildMainActivityIntent(
+        context,
+        PushDeepLinkPayload(type = "announcement", notificationId = "notif_ann"),
+      )
+    val announcementParsed = PushDeepLinkIntents.extract(announcementIntent)
+    assertNotNull(announcementParsed)
+    assertEquals("announcement", announcementParsed?.type)
   }
 
   @Test
@@ -160,6 +184,52 @@ class PushNotificationsTest {
         signedInUid = "alice",
         preferences = prefs,
         isNotificationsScreenVisible = true,
+      )
+    )
+
+    // Security alerts remain protected and enabled even if pushEnabled is turned off
+    val disabledPushPrefs =
+      VynozaAppPreferences(
+        pushEnabled = false,
+        repliesNotificationsEnabled = false,
+        mentionsNotificationsEnabled = false,
+        announcementsNotificationsEnabled = false,
+        securityAlertsEnabled = true,
+      )
+    assertTrue(
+      VynozaNotificationDisplayHelper.shouldDisplayNotification(
+        type = "security_alert",
+        recipientId = "alice",
+        signedInUid = "alice",
+        preferences = disabledPushPrefs,
+        isNotificationsScreenVisible = false,
+      )
+    )
+    assertFalse(
+      VynozaNotificationDisplayHelper.shouldDisplayNotification(
+        type = "reply",
+        recipientId = "alice",
+        signedInUid = "alice",
+        preferences = VynozaAppPreferences(repliesNotificationsEnabled = false),
+        isNotificationsScreenVisible = false,
+      )
+    )
+    assertFalse(
+      VynozaNotificationDisplayHelper.shouldDisplayNotification(
+        type = "mention",
+        recipientId = "alice",
+        signedInUid = "alice",
+        preferences = VynozaAppPreferences(mentionsNotificationsEnabled = false),
+        isNotificationsScreenVisible = false,
+      )
+    )
+    assertFalse(
+      VynozaNotificationDisplayHelper.shouldDisplayNotification(
+        type = "announcement",
+        recipientId = "alice",
+        signedInUid = "alice",
+        preferences = VynozaAppPreferences(announcementsNotificationsEnabled = false),
+        isNotificationsScreenVisible = false,
       )
     )
 
@@ -231,11 +301,14 @@ class PushNotificationsTest {
           DataStoreVynozaPreferences(
             PreferenceDataStoreFactory.create(scope = scope1, produceFile = { file })
           )
-        store.setNotificationPreferences(
+        store.setExpandedNotificationPreferences(
           pushEnabled = true,
           likesEnabled = false,
           commentsEnabled = true,
+          repliesEnabled = false,
           followsEnabled = false,
+          mentionsEnabled = false,
+          announcementsEnabled = false,
         )
         store.setNotificationPermissionPrompted(true)
         installId1 = store.getOrCreateInstallationId()
@@ -255,7 +328,11 @@ class PushNotificationsTest {
         assertTrue(loaded.pushEnabled)
         assertFalse(loaded.likesNotificationsEnabled)
         assertTrue(loaded.commentsNotificationsEnabled)
+        assertFalse(loaded.repliesNotificationsEnabled)
         assertFalse(loaded.followsNotificationsEnabled)
+        assertFalse(loaded.mentionsNotificationsEnabled)
+        assertFalse(loaded.announcementsNotificationsEnabled)
+        assertTrue(loaded.securityAlertsEnabled)
         assertTrue(loaded.notificationPermissionPrompted)
         assertEquals(installId1, reopened.getOrCreateInstallationId())
       } finally {

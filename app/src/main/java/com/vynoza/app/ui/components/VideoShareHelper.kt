@@ -8,11 +8,18 @@ import com.vynoza.app.core.model.UserPublicProfile
 import com.vynoza.app.core.model.VideoPost
 
 fun resolveShareableVideoUrl(post: VideoPost): String? {
-  val directUrl =
-    post.playbackUrl
-      ?.trim()
-      ?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
-  if (directUrl != null) return directUrl
+  if (post.visibility == com.vynoza.app.core.model.PostVisibility.ONLY_ME.wireValue) {
+    return null
+  }
+  if (post.visibility == com.vynoza.app.core.model.PostVisibility.EVERYONE.wireValue &&
+    post.deliveryType != "authenticated"
+  ) {
+    val directUrl =
+      post.playbackUrl
+        ?.trim()
+        ?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
+    if (directUrl != null) return directUrl
+  }
   val cleanId = post.id.trim()
   return if (cleanId.isNotEmpty()) "vynoza://video/$cleanId" else null
 }

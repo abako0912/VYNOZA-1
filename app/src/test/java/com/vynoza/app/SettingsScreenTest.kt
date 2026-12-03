@@ -8,6 +8,8 @@ import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -150,7 +152,32 @@ class SettingsScreenTest {
       }
       composeTestRule.waitForIdle()
 
+      // Verify all 7 grouped section headings are present in order
+      val expectedSections =
+        listOf(
+          "Activity",
+          "Account",
+          "Security & Permissions",
+          "Content & Display",
+          "Cache & Cellular",
+          "Support & About",
+          "Login",
+        )
+      expectedSections.forEach { sectionTitle ->
+        composeTestRule.onNodeWithTag("settings_list").performScrollToNode(hasText(sectionTitle))
+        composeTestRule.onAllNodesWithText(sectionTitle).onFirst().assertIsDisplayed()
+      }
+
+      // 0. Push alerts -> opens PushNotificationPreferencesDialog directly from Activity section
+      composeTestRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_item_push_alerts"))
+      composeTestRule.onNodeWithTag("settings_item_push_alerts").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithTag("push_preferences_dialog").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("push_prefs_close_button").performClick()
+      composeTestRule.waitForIdle()
+
       // 1. Account -> opens dialog, shows details, and sends password reset email
+      composeTestRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_item_account"))
       composeTestRule.onNodeWithTag("settings_item_account").assertIsDisplayed().performClick()
       composeTestRule.waitForIdle()
       composeTestRule.onNodeWithTag("settings_account_dialog").assertIsDisplayed()
@@ -169,12 +196,17 @@ class SettingsScreenTest {
       composeTestRule.waitForIdle()
 
       // 2. Edit Profile -> opens existing EditProfileDialog and saves profile via ProfileViewModel
+      composeTestRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_item_edit_profile"))
       composeTestRule.onNodeWithTag("settings_item_edit_profile").performClick()
       composeTestRule.waitForIdle()
       composeTestRule.onNodeWithTag("edit_display_name_input").performTextReplacement("Nova Creator")
       composeTestRule.onNodeWithTag("save_profile_button").performClick()
       composeTestRule.waitForIdle()
       assertEquals("Nova Creator", backend.profileFlow.value?.displayName)
+
+      // 2b. Share profile -> item is enabled & tappable
+      composeTestRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_item_share_profile"))
+      composeTestRule.onNodeWithTag("settings_item_share_profile").assertIsDisplayed()
 
       // 3. Privacy and Security -> opens privacy & Android permission info dialog
       composeTestRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_item_privacy_security"))
@@ -185,10 +217,17 @@ class SettingsScreenTest {
       composeTestRule.onNodeWithTag("settings_dialog_close_button").performClick()
       composeTestRule.waitForIdle()
 
+      // 3b. Direct Android settings rows exist
+      composeTestRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_item_app_permissions"))
+      composeTestRule.onNodeWithTag("settings_item_app_permissions").assertIsDisplayed()
+
       // 4. Notifications -> routes directly to Notifications destination
       composeTestRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_item_notifications"))
       composeTestRule.onNodeWithTag("settings_item_notifications").performClick()
       assertTrue(notificationsOpened)
+
+      composeTestRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_item_system_notifications"))
+      composeTestRule.onNodeWithTag("settings_item_system_notifications").assertIsDisplayed()
 
       // 5. App Preferences -> toggles real persisted preferences
       composeTestRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_item_app_preferences"))

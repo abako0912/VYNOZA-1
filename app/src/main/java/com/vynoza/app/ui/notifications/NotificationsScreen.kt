@@ -28,10 +28,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Comment
+import androidx.compose.material.icons.automirrored.rounded.Reply
+import androidx.compose.material.icons.rounded.AlternateEmail
+import androidx.compose.material.icons.rounded.Campaign
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PersonAdd
+import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -84,6 +88,10 @@ fun NotificationsScreen(
   onOpenVideo: (videoId: String, commentId: String?) -> Unit = { _, _ -> },
   appPreferences: VynozaAppPreferences = VynozaAppPreferences(),
   onUpdatePushPreferences: (Boolean, Boolean, Boolean, Boolean) -> Unit = { _, _, _, _ -> },
+  onUpdateExpandedPushPreferences: (
+    (Boolean, Boolean, Boolean, Boolean, Boolean, Boolean, Boolean) -> Unit
+  )? = null,
+  onOpenSecurityAlerts: () -> Unit = {},
   onNotificationPermissionPrompted: () -> Unit = {},
   showPermissionBannerIfDisabled: Boolean = false,
   modifier: Modifier = Modifier,
@@ -127,6 +135,7 @@ fun NotificationsScreen(
     PushNotificationPreferencesDialog(
       preferences = appPreferences,
       onUpdatePreferences = onUpdatePushPreferences,
+      onUpdateExpandedPreferences = onUpdateExpandedPushPreferences,
       onPermissionPrompted = onNotificationPermissionPrompted,
       onDismiss = { showPushPrefsDialog = false },
     )
@@ -297,7 +306,12 @@ fun NotificationsScreen(
                   val type = NotificationType.fromWire(item.type)
                   val videoId = item.targetVideoId?.takeIf { it.isNotBlank() }
                   when {
-                    type == NotificationType.COMMENT && videoId != null -> {
+                    type == NotificationType.SECURITY_ALERT -> {
+                      onOpenSecurityAlerts()
+                    }
+                    (type == NotificationType.COMMENT ||
+                      type == NotificationType.REPLY ||
+                      type == NotificationType.MENTION) && videoId != null -> {
                       onOpenVideo(
                         videoId,
                         item.targetCommentId?.takeIf { it.isNotBlank() }
@@ -307,7 +321,9 @@ fun NotificationsScreen(
                     type == NotificationType.LIKE && videoId != null -> {
                       onOpenVideo(videoId, null)
                     }
-                    item.actorId.isNotBlank() && item.actorId != NotificationType.SYSTEM.wireValue -> {
+                    item.actorId.isNotBlank() &&
+                      item.actorId != NotificationType.SYSTEM.wireValue &&
+                      type != NotificationType.ANNOUNCEMENT -> {
                       onOpenCreatorProfile(item.actorId)
                     }
                   }
@@ -330,7 +346,11 @@ private fun NotificationRow(
     when (NotificationType.fromWire(notification.type)) {
       NotificationType.LIKE -> Icons.Rounded.Favorite
       NotificationType.COMMENT -> Icons.AutoMirrored.Rounded.Comment
+      NotificationType.REPLY -> Icons.AutoMirrored.Rounded.Reply
+      NotificationType.MENTION -> Icons.Rounded.AlternateEmail
       NotificationType.FOLLOW -> Icons.Rounded.PersonAdd
+      NotificationType.SECURITY_ALERT -> Icons.Rounded.Security
+      NotificationType.ANNOUNCEMENT -> Icons.Rounded.Campaign
       NotificationType.SYSTEM -> Icons.Rounded.Notifications
     }
 

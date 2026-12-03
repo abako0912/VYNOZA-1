@@ -539,8 +539,9 @@ data class AudioMixSettings(
 }
 
 enum class DraftPrivacy(val firestoreValue: String, val label: String) {
-  PUBLIC("public", "Public"),
-  PRIVATE("private", "Private"),
+  PUBLIC("public", "Everyone"),
+  FOLLOWERS("followers", "Followers"),
+  PRIVATE("private", "Only me"),
 }
 
 data class CreateStudioDraft(

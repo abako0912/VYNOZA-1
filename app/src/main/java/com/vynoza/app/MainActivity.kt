@@ -30,6 +30,8 @@ class MainActivity : ComponentActivity() {
   private var deepLinkedVideoId by mutableStateOf<String?>(null)
   private var deepLinkedCommentId by mutableStateOf<String?>(null)
   private var deepLinkedUserId by mutableStateOf<String?>(null)
+  private var deepLinkedSecurityAlerts by mutableStateOf(false)
+  private var deepLinkedNotificationsTab by mutableStateOf(false)
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
@@ -57,6 +59,7 @@ class MainActivity : ComponentActivity() {
             VynozaPushSyncRepository(
               db = firestore,
               preferencesSource = VynozaPreferencesProvider.get(appCtx),
+              appContext = appCtx,
             )
           }
         val userRepository =
@@ -64,8 +67,14 @@ class MainActivity : ComponentActivity() {
             UserRepository(db = firestore, pushDispatchScheduler = pushScheduler)
           }
         val videoRepository =
-          remember(firestore, pushScheduler) {
-            VideoRepository(db = firestore, pushDispatchScheduler = pushScheduler)
+          remember(firestore, pushScheduler, appCtx) {
+            VideoRepository(
+              db = firestore,
+              pushDispatchScheduler = pushScheduler,
+              installationIdProvider = {
+                VynozaPreferencesProvider.get(appCtx).getOrCreateInstallationId()
+              },
+            )
           }
         val notificationRepository = remember(firestore) { NotificationRepository(firestore) }
         val mediaStorageService = remember { CloudinaryMediaStorageService() }
@@ -83,6 +92,10 @@ class MainActivity : ComponentActivity() {
           onCommentDeepLinkConsumed = { deepLinkedCommentId = null },
           deepLinkedUserId = deepLinkedUserId,
           onUserDeepLinkConsumed = { deepLinkedUserId = null },
+          deepLinkedSecurityAlerts = deepLinkedSecurityAlerts,
+          onSecurityAlertsDeepLinkConsumed = { deepLinkedSecurityAlerts = false },
+          deepLinkedNotificationsTab = deepLinkedNotificationsTab,
+          onNotificationsDeepLinkConsumed = { deepLinkedNotificationsTab = false },
         )
       }
     }
@@ -99,6 +112,12 @@ class MainActivity : ComponentActivity() {
     if (pushPayload != null) {
       val type = NotificationType.fromWire(pushPayload.type)
       when {
+        type == NotificationType.SECURITY_ALERT -> {
+          deepLinkedSecurityAlerts = true
+        }
+        type == NotificationType.ANNOUNCEMENT -> {
+          deepLinkedNotificationsTab = true
+        }
         type == NotificationType.FOLLOW && !pushPayload.actorId.isNullOrBlank() -> {
           deepLinkedUserId = pushPayload.actorId
         }
@@ -106,7 +125,15 @@ class MainActivity : ComponentActivity() {
           deepLinkedVideoId = pushPayload.targetVideoId
           deepLinkedCommentId =
             pushPayload.targetCommentId
-              ?: if (type == NotificationType.COMMENT) PushDeepLinkIntents.OPEN_COMMENTS_SENTINEL else null
+              ?: if (
+                type == NotificationType.COMMENT ||
+                type == NotificationType.REPLY ||
+                type == NotificationType.MENTION
+              ) {
+                PushDeepLinkIntents.OPEN_COMMENTS_SENTINEL
+              } else {
+                null
+              }
         }
         !pushPayload.actorId.isNullOrBlank() -> {
           deepLinkedUserId = pushPayload.actorId

@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
+import com.vynoza.app.push.PushDispatchClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
@@ -16,6 +17,7 @@ import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okio.BufferedSink
 import org.json.JSONObject
@@ -45,8 +47,23 @@ sealed interface ClipValidationResult {
 }
 
 sealed interface VideoUploadResult {
-  data class Success(val secureUrl: String, val publicId: String) : VideoUploadResult
+  data class Success(
+    val secureUrl: String,
+    val publicId: String,
+    val deliveryType: String = "upload",
+  ) : VideoUploadResult
   data class Error(val message: String) : VideoUploadResult
+}
+
+data class ProtectedPlaybackMedia(
+  val playbackUrl: String,
+  val thumbnailUrl: String? = null,
+  val deliveryType: String = "upload",
+)
+
+sealed interface ImageUploadResult {
+  data class Success(val secureUrl: String, val publicId: String) : ImageUploadResult
+  data class Error(val message: String) : ImageUploadResult
 }
 
 interface MediaStorageService {
@@ -57,11 +74,44 @@ interface MediaStorageService {
     clip: LocalVideoClip,
     onProgress: (Float?) -> Unit,
   ): VideoUploadResult
+
+  suspend fun uploadVideo(
+    context: Context,
+    clip: LocalVideoClip,
+    visibility: String,
+    workerBaseUrl: String,
+    firebaseIdToken: String?,
+    installationId: String?,
+    onProgress: (Float?) -> Unit,
+  ): VideoUploadResult = uploadVideo(context, clip, onProgress)
+
+  suspend fun resolveProtectedPlaybackMedia(
+    workerBaseUrl: String,
+    firebaseIdToken: String,
+    videoId: String,
+    installationId: String? = null,
+  ): Result<ProtectedPlaybackMedia> =
+    Result.failure(IllegalStateException("Protected playback resolution unavailable."))
+
+  suspend fun uploadProfileImage(
+    context: Context,
+    uri: Uri,
+    onProgress: (Float?) -> Unit = {},
+  ): ImageUploadResult = ImageUploadResult.Error("Profile image upload is not available.")
+
+  suspend fun deleteRemoteVideoMedia(
+    workerBaseUrl: String,
+    firebaseIdToken: String,
+    videoId: String,
+    publicId: String,
+    installationId: String? = null,
+  ): Result<Boolean> = Result.success(false)
 }
 
 class CloudinaryMediaStorageService(
   private val client: OkHttpClient = defaultOkHttpClient(),
   private val uploadEndpoint: String = CLOUDINARY_VIDEO_UPLOAD_ENDPOINT,
+  private val imageUploadEndpoint: String = CLOUDINARY_IMAGE_UPLOAD_ENDPOINT,
 ) : MediaStorageService {
 
   override fun inspectLocalClip(context: Context, uri: Uri, source: ClipSource): LocalVideoClip {
@@ -153,12 +203,45 @@ class CloudinaryMediaStorageService(
     context: Context,
     clip: LocalVideoClip,
     onProgress: (Float?) -> Unit,
+  ): VideoUploadResult =
+    uploadVideo(
+      context = context,
+      clip = clip,
+      visibility = "public",
+      workerBaseUrl = "",
+      firebaseIdToken = null,
+      installationId = null,
+      onProgress = onProgress,
+    )
+
+  override suspend fun uploadVideo(
+    context: Context,
+    clip: LocalVideoClip,
+    visibility: String,
+    workerBaseUrl: String,
+    firebaseIdToken: String?,
+    installationId: String?,
+    onProgress: (Float?) -> Unit,
   ): VideoUploadResult {
     val validation = validateClipForUpload(context, clip)
     if (validation is ClipValidationResult.Invalid) {
       return VideoUploadResult.Error(validation.reason)
     }
     val valid = validation as ClipValidationResult.Valid
+
+    val cleanVisibility = visibility.trim().lowercase()
+    val requiresProtectedUpload = cleanVisibility == "followers" || cleanVisibility == "private"
+    val signedParams =
+      if (requiresProtectedUpload) {
+        requestSignedUploadParams(
+          workerBaseUrl = workerBaseUrl,
+          firebaseIdToken = firebaseIdToken.orEmpty(),
+          visibility = cleanVisibility,
+          installationId = installationId,
+        )
+      } else {
+        null
+      }
 
     val mediaType = valid.resolvedMimeType.toMediaTypeOrNull() ?: "video/mp4".toMediaType()
     val safeFileName = sanitizeFileName(clip.displayName, valid.resolvedMimeType)
@@ -172,11 +255,25 @@ class CloudinaryMediaStorageService(
         onProgress = onProgress,
       )
 
-    val request = buildUnsignedUploadRequest(fileName = safeFileName, fileBody = streamingBody)
+    val isAuthenticatedUpload = signedParams?.signed == true
+    val request =
+      if (isAuthenticatedUpload && signedParams != null) {
+        buildSignedAuthenticatedUploadRequest(
+          fileName = safeFileName,
+          fileBody = streamingBody,
+          apiKey = signedParams.apiKey,
+          timestamp = signedParams.timestamp,
+          signature = signedParams.signature,
+          folder = signedParams.folder,
+          uploadType = signedParams.uploadType,
+        )
+      } else {
+        buildUnsignedUploadRequest(fileName = safeFileName, fileBody = streamingBody)
+      }
 
     return try {
       onProgress(if (valid.sizeBytes != null && valid.sizeBytes > 0L) 0f else null)
-      executeCall(request)
+      executeCall(request, isAuthenticatedUpload = isAuthenticatedUpload)
     } catch (e: CancellationException) {
       throw e
     } catch (e: UnknownHostException) {
@@ -193,7 +290,267 @@ class CloudinaryMediaStorageService(
     }
   }
 
-  private suspend fun executeCall(request: Request): VideoUploadResult =
+  override suspend fun uploadProfileImage(
+    context: Context,
+    uri: Uri,
+    onProgress: (Float?) -> Unit,
+  ): ImageUploadResult {
+    val resolver = context.contentResolver
+    val mimeType = resolver.getType(uri)?.takeIf { it.startsWith("image/", ignoreCase = true) }
+      ?: "image/jpeg"
+    if (mimeType.lowercase() !in SUPPORTED_IMAGE_MIME_TYPES && !mimeType.startsWith("image/", ignoreCase = true)) {
+      return ImageUploadResult.Error("Please choose a valid JPEG, PNG, WebP, or HEIC image.")
+    }
+    val sizeBytes = resolveAssetLength(resolver, uri)
+    if (sizeBytes != null && sizeBytes <= 0L) {
+      return ImageUploadResult.Error("The selected image file is empty.")
+    }
+    if (sizeBytes != null && sizeBytes > MAX_IMAGE_SIZE_BYTES) {
+      return ImageUploadResult.Error("Profile image must be 10 MB or smaller.")
+    }
+
+    val mediaType = mimeType.toMediaTypeOrNull() ?: "image/jpeg".toMediaType()
+    val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType)?.takeIf { it.isNotBlank() } ?: "jpg"
+    val fileBody =
+      UriStreamingRequestBody(
+        contentResolver = resolver,
+        uri = uri,
+        mediaType = mediaType,
+        knownSizeBytes = sizeBytes,
+        maxAllowedBytes = MAX_IMAGE_SIZE_BYTES,
+        onProgress = onProgress,
+      )
+    val multipartBody =
+      MultipartBody.Builder()
+        .setType(MultipartBody.FORM)
+        .addFormDataPart("upload_preset", CLOUDINARY_AVATAR_PRESET)
+        .addFormDataPart("folder", CLOUDINARY_AVATAR_FOLDER)
+        .addFormDataPart("file", "vynoza_avatar.$ext", fileBody)
+        .build()
+
+    val request =
+      Request.Builder()
+        .url(imageUploadEndpoint)
+        .post(multipartBody)
+        .build()
+
+    return when (val result = executeCall(request)) {
+      is VideoUploadResult.Success -> ImageUploadResult.Success(result.secureUrl, result.publicId)
+      is VideoUploadResult.Error -> {
+        val msg =
+          if (result.message.contains(CLOUDINARY_UPLOAD_PRESET)) {
+            "Cloudinary image preset '$CLOUDINARY_AVATAR_PRESET' must allow unsigned image uploads."
+          } else {
+            result.message
+          }
+        ImageUploadResult.Error(msg)
+      }
+    }
+  }
+
+  override suspend fun deleteRemoteVideoMedia(
+    workerBaseUrl: String,
+    firebaseIdToken: String,
+    videoId: String,
+    publicId: String,
+    installationId: String?,
+  ): Result<Boolean> {
+    val cleanBase = PushDispatchClient.resolveConfiguredWorkerUrl(workerBaseUrl)
+      ?: return Result.success(false)
+    if (firebaseIdToken.isBlank() || publicId.isBlank() || videoId.isBlank()) {
+      return Result.success(false)
+    }
+
+    val bodyJson =
+      JSONObject().apply {
+        put("videoId", videoId)
+        put("publicId", publicId)
+      }
+    val requestBuilder =
+      Request.Builder()
+        .url("$cleanBase/media/delete")
+        .post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+        .header("Authorization", "Bearer $firebaseIdToken")
+        .header("Accept", "application/json")
+    installationId?.trim()?.takeIf { it.isNotEmpty() }?.let {
+      requestBuilder.header("X-Vynoza-Installation-Id", it)
+    }
+    val request = requestBuilder.build()
+
+    return suspendCancellableCoroutine { continuation ->
+      val call = client.newCall(request)
+      continuation.invokeOnCancellation { call.cancel() }
+      call.enqueue(
+        object : Callback {
+          override fun onFailure(call: Call, e: IOException) {
+            if (continuation.isActive) {
+              continuation.resume(Result.failure(e))
+            }
+          }
+
+          override fun onResponse(call: Call, response: Response) {
+            response.use { res ->
+              val bodyText = runCatching { res.body?.string().orEmpty() }.getOrDefault("")
+              if (!continuation.isActive) return
+              if (res.isSuccessful) {
+                val deleted = runCatching { JSONObject(bodyText).optBoolean("deleted", false) }.getOrDefault(false)
+                continuation.resume(Result.success(deleted))
+              } else {
+                continuation.resume(
+                  Result.failure(IOException("Remote media cleanup failed (${res.code})"))
+                )
+              }
+            }
+          }
+        }
+      )
+    }
+  }
+
+  private data class SignedUploadParams(
+    val signed: Boolean,
+    val apiKey: String,
+    val timestamp: String,
+    val signature: String,
+    val folder: String,
+    val uploadType: String,
+  )
+
+  private suspend fun requestSignedUploadParams(
+    workerBaseUrl: String,
+    firebaseIdToken: String,
+    visibility: String,
+    installationId: String?,
+  ): SignedUploadParams? {
+    val cleanBase = PushDispatchClient.resolveConfiguredWorkerUrl(workerBaseUrl)?.removeSuffix("/notify")
+      ?: return null
+    if (firebaseIdToken.isBlank()) return null
+
+    val bodyJson = JSONObject().apply { put("visibility", visibility) }
+    val requestBuilder =
+      Request.Builder()
+        .url("$cleanBase/media/upload-signature")
+        .post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+        .header("Authorization", "Bearer $firebaseIdToken")
+        .header("Accept", "application/json")
+    installationId?.trim()?.takeIf { it.isNotEmpty() }?.let {
+      requestBuilder.header("X-Vynoza-Installation-Id", it)
+    }
+    val request = requestBuilder.build()
+
+    return suspendCancellableCoroutine { continuation ->
+      val call = client.newCall(request)
+      continuation.invokeOnCancellation { call.cancel() }
+      call.enqueue(
+        object : Callback {
+          override fun onFailure(call: Call, e: IOException) {
+            if (continuation.isActive) continuation.resume(null)
+          }
+
+          override fun onResponse(call: Call, response: Response) {
+            response.use { res ->
+              val bodyText = runCatching { res.body?.string().orEmpty() }.getOrDefault("")
+              if (!continuation.isActive) return
+              if (!res.isSuccessful || bodyText.isBlank()) {
+                continuation.resume(null)
+                return
+              }
+              val parsed =
+                runCatching {
+                  val json = JSONObject(bodyText)
+                  if (!json.optBoolean("signed", false)) return@runCatching null
+                  val apiKey = json.optString("apiKey", "").trim()
+                  val timestamp = json.optString("timestamp", "").trim()
+                  val signature = json.optString("signature", "").trim()
+                  val folder = json.optString("folder", CLOUDINARY_UPLOAD_FOLDER).trim()
+                  val uploadType = json.optString("uploadType", "authenticated").trim()
+                  if (apiKey.isBlank() || timestamp.isBlank() || signature.isBlank()) return@runCatching null
+                  SignedUploadParams(
+                    signed = true,
+                    apiKey = apiKey,
+                    timestamp = timestamp,
+                    signature = signature,
+                    folder = folder,
+                    uploadType = uploadType,
+                  )
+                }.getOrNull()
+              continuation.resume(parsed)
+            }
+          }
+        }
+      )
+    }
+  }
+
+  override suspend fun resolveProtectedPlaybackMedia(
+    workerBaseUrl: String,
+    firebaseIdToken: String,
+    videoId: String,
+    installationId: String?,
+  ): Result<ProtectedPlaybackMedia> {
+    val cleanBase = PushDispatchClient.resolveConfiguredWorkerUrl(workerBaseUrl)?.removeSuffix("/notify")
+      ?: return Result.failure(IllegalStateException("Media authorization server is not configured."))
+    if (firebaseIdToken.isBlank() || videoId.isBlank()) {
+      return Result.failure(IllegalStateException("Sign in again to play protected videos."))
+    }
+
+    val bodyJson = JSONObject().apply { put("videoId", videoId.trim()) }
+    val requestBuilder =
+      Request.Builder()
+        .url("$cleanBase/media/playback-url")
+        .post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+        .header("Authorization", "Bearer $firebaseIdToken")
+        .header("Accept", "application/json")
+    installationId?.trim()?.takeIf { it.isNotEmpty() }?.let {
+      requestBuilder.header("X-Vynoza-Installation-Id", it)
+    }
+    val request = requestBuilder.build()
+
+    return suspendCancellableCoroutine { continuation ->
+      val call = client.newCall(request)
+      continuation.invokeOnCancellation { call.cancel() }
+      call.enqueue(
+        object : Callback {
+          override fun onFailure(call: Call, e: IOException) {
+            if (continuation.isActive) {
+              continuation.resume(Result.failure(e))
+            }
+          }
+
+          override fun onResponse(call: Call, response: Response) {
+            response.use { res ->
+              val bodyText = runCatching { res.body?.string().orEmpty() }.getOrDefault("")
+              if (!continuation.isActive) return
+              if (!res.isSuccessful) {
+                val errMsg =
+                  runCatching { JSONObject(bodyText).optString("error", "").takeIf { it.isNotBlank() } }
+                    .getOrNull() ?: "Protected playback denied (${res.code})"
+                continuation.resume(Result.failure(IOException(errMsg)))
+                return
+              }
+              val parsed =
+                runCatching {
+                  val json = JSONObject(bodyText)
+                  val url = json.optString("playbackUrl", "").trim()
+                  require(url.startsWith("https://")) { "Invalid signed playback URL." }
+                  ProtectedPlaybackMedia(
+                    playbackUrl = url,
+                    thumbnailUrl = json.optString("thumbnailUrl", "").trim().takeIf { it.startsWith("https://") },
+                    deliveryType = json.optString("deliveryType", "authenticated").trim(),
+                  )
+                }
+              continuation.resume(parsed)
+            }
+          }
+        }
+      )
+    }
+  }
+
+  private suspend fun executeCall(
+    request: Request,
+    isAuthenticatedUpload: Boolean = false,
+  ): VideoUploadResult =
     suspendCancellableCoroutine { continuation ->
       val call = client.newCall(request)
       continuation.invokeOnCancellation { call.cancel() }
@@ -235,7 +592,7 @@ class CloudinaryMediaStorageService(
                   return
                 }
               if (continuation.isActive) {
-                continuation.resume(parseCloudinaryResponse(res.code, bodyText))
+                continuation.resume(parseCloudinaryResponse(res.code, bodyText, isAuthenticatedUpload))
               }
             }
           }
@@ -261,13 +618,47 @@ class CloudinaryMediaStorageService(
       .build()
   }
 
+  internal fun buildSignedAuthenticatedUploadRequest(
+    fileName: String,
+    fileBody: RequestBody,
+    apiKey: String,
+    timestamp: String,
+    signature: String,
+    folder: String = CLOUDINARY_UPLOAD_FOLDER,
+    uploadType: String = "authenticated",
+  ): Request {
+    val multipartBody =
+      MultipartBody.Builder()
+        .setType(MultipartBody.FORM)
+        .addFormDataPart("api_key", apiKey)
+        .addFormDataPart("timestamp", timestamp)
+        .addFormDataPart("signature", signature)
+        .addFormDataPart("folder", folder)
+        .addFormDataPart("type", uploadType)
+        .addFormDataPart("file", fileName, fileBody)
+        .build()
+
+    return Request.Builder()
+      .url(uploadEndpoint)
+      .post(multipartBody)
+      .build()
+  }
+
   internal companion object {
     const val CLOUDINARY_CLOUD_NAME = "idkq3e9l"
     const val CLOUDINARY_UPLOAD_PRESET = "vynoza_videos"
     const val CLOUDINARY_UPLOAD_FOLDER = "vynoza/videos"
+    const val CLOUDINARY_AVATAR_PRESET = "vynoza_avatars"
+    const val CLOUDINARY_AVATAR_FOLDER = "vynoza/avatars"
     const val CLOUDINARY_VIDEO_UPLOAD_ENDPOINT =
       "https://api.cloudinary.com/v1_1/$CLOUDINARY_CLOUD_NAME/video/upload"
+    const val CLOUDINARY_IMAGE_UPLOAD_ENDPOINT =
+      "https://api.cloudinary.com/v1_1/$CLOUDINARY_CLOUD_NAME/image/upload"
     const val MAX_VIDEO_SIZE_BYTES = 100L * 1024L * 1024L
+    const val MAX_IMAGE_SIZE_BYTES = 10L * 1024L * 1024L
+
+    private val SUPPORTED_IMAGE_MIME_TYPES =
+      setOf("image/jpeg", "image/jpg", "image/png", "image/webp", "image/heic", "image/heif")
 
     private val SUPPORTED_EXTENSIONS =
       mapOf(
@@ -288,7 +679,11 @@ class CloudinaryMediaStorageService(
         .callTimeout(180, TimeUnit.SECONDS)
         .build()
 
-    internal fun parseCloudinaryResponse(statusCode: Int, responseBody: String): VideoUploadResult {
+    internal fun parseCloudinaryResponse(
+      statusCode: Int,
+      responseBody: String,
+      isAuthenticatedUpload: Boolean = false,
+    ): VideoUploadResult {
       val json =
         try {
           if (responseBody.isBlank()) null else JSONObject(responseBody)
@@ -302,18 +697,29 @@ class CloudinaryMediaStorageService(
         }
         val secureUrl = json.optString("secure_url", "").trim()
         val publicId = json.optString("public_id", "").trim()
-        if (!secureUrl.startsWith("https://")) {
-          return VideoUploadResult.Error("Upload succeeded without a valid HTTPS playback URL.")
-        }
         if (publicId.isEmpty()) {
           return VideoUploadResult.Error("Upload succeeded without a Cloudinary public_id.")
         }
-        if (secureUrl.length > 500 || publicId.length > 500) {
+        if (publicId.length > 500 || (!isAuthenticatedUpload && secureUrl.length > 500)) {
           return VideoUploadResult.Error(
             "Cloudinary metadata exceeded the supported 500-character storage limit."
           )
         }
-        return VideoUploadResult.Success(secureUrl = secureUrl, publicId = publicId)
+        if (isAuthenticatedUpload) {
+          return VideoUploadResult.Success(
+            secureUrl = "",
+            publicId = publicId,
+            deliveryType = "authenticated",
+          )
+        }
+        if (!secureUrl.startsWith("https://")) {
+          return VideoUploadResult.Error("Upload succeeded without a valid HTTPS playback URL.")
+        }
+        return VideoUploadResult.Success(
+          secureUrl = secureUrl,
+          publicId = publicId,
+          deliveryType = "upload",
+        )
       }
 
       val cloudinaryMessage =
@@ -324,12 +730,12 @@ class CloudinaryMediaStorageService(
             cloudinaryMessage?.startsWith("Unknown API key", ignoreCase = true) == true ->
             "Cloudinary upload failed (401): $cloudinaryMessage. " +
               "No api_key is sent in unsigned mode — verify that Cloud name '$CLOUDINARY_CLOUD_NAME' " +
-              "matches your active Cloudinary Product Environment exactly and preset '$CLOUDINARY_UPLOAD_PRESET' is Unsigned."
+              "matches your active Cloudinary Product Environment exactly and the preset is Unsigned."
           cloudinaryMessage != null -> "Cloudinary upload failed ($statusCode): $cloudinaryMessage"
-          statusCode == 400 -> "Cloudinary rejected the video file or upload preset ($statusCode)."
+          statusCode == 400 -> "Cloudinary rejected the file or upload preset ($statusCode)."
           statusCode == 401 || statusCode == 403 ->
-            "Cloudinary upload preset '$CLOUDINARY_UPLOAD_PRESET' must allow unsigned video uploads ($statusCode)."
-          statusCode == 413 -> "Video file exceeds Cloudinary's maximum upload size."
+            "Cloudinary upload preset '$CLOUDINARY_UPLOAD_PRESET' must allow unsigned uploads ($statusCode)."
+          statusCode == 413 -> "File exceeds Cloudinary's maximum upload size."
           statusCode in 500..599 -> "Cloudinary service is temporarily unavailable ($statusCode)."
           else -> "Upload failed with HTTP $statusCode."
         }
@@ -392,7 +798,7 @@ private class UriStreamingRequestBody(
   override fun writeTo(sink: BufferedSink) {
     val input =
       contentResolver.openInputStream(uri)
-        ?: throw IOException("Unable to open the selected video file for upload.")
+        ?: throw IOException("Unable to open the selected file for upload.")
 
     input.use { stream ->
       val buffer = ByteArray(BUFFER_SIZE_BYTES)
@@ -405,7 +811,7 @@ private class UriStreamingRequestBody(
         if (read == -1) break
         totalWritten += read
         if (totalWritten > maxAllowedBytes) {
-          throw IOException("Video exceeds the 100 MB upload limit.")
+          throw IOException("File exceeds the maximum upload limit.")
         }
         sink.write(buffer, 0, read)
 
@@ -422,7 +828,7 @@ private class UriStreamingRequestBody(
       }
 
       if (totalWritten == 0L) {
-        throw IOException("The selected video file is empty.")
+        throw IOException("The selected file is empty.")
       }
       onProgress(1f)
     }

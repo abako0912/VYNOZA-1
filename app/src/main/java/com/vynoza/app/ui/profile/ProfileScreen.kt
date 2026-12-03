@@ -245,6 +245,8 @@ fun ProfileScreen(
             onSubmitComment = viewModel::submitComment,
             onDeleteComment = viewModel::deleteComment,
             onClearError = viewModel::clearCommentError,
+            onStartReply = viewModel::startReplyToComment,
+            onCancelReply = viewModel::cancelCommentReply,
             onOpenCreatorProfile = { authorId ->
               if (authorId.isNotBlank() && authorId != viewModel.actorUserId) {
                 viewModel.closeComments()
@@ -280,6 +282,7 @@ fun ProfileScreen(
                 onOpenCreatorProfile(authorId)
               }
             },
+            onResolvePlaybackMedia = viewModel::resolveVideoPlaybackMedia,
           )
         }
 
@@ -328,10 +331,11 @@ fun ProfileScreen(
                     video = video,
                     isLiked = video.id in likedVideoIds,
                     onClick = {
-                      if (!video.playbackUrl.isNullOrBlank()) {
+                      if (video.canAttemptPlayback()) {
                         selectedVideoId = video.id
                       }
                     },
+                    onResolvePlaybackMedia = viewModel::resolveVideoPlaybackMedia,
                   )
                 }
               }
@@ -357,7 +361,7 @@ fun ProfileScreen(
                       viewModel.toggleSave(video = video, currentlySaved = true)
                     },
                     onClick = {
-                      if (!video.playbackUrl.isNullOrBlank()) {
+                      if (video.canAttemptPlayback()) {
                         selectedVideoId = video.id
                       }
                     },
@@ -549,7 +553,7 @@ private fun ProfileSavedVideoTile(
   onRemoveClick: () -> Unit,
   onClick: () -> Unit,
 ) {
-  val hasPlayback = !video.playbackUrl.isNullOrBlank()
+  val hasPlayback = video.canAttemptPlayback()
   val removeLabel = stringResource(R.string.unsave_video)
   Surface(
     shape = RoundedCornerShape(14.dp),
