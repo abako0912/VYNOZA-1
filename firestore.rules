@@ -38,7 +38,8 @@ service cloud.firestore {
     }
 
     function isPrivateAccountAuthor(authorId) {
-      return get(/databases/$(database)/documents/users_public/$(authorId)).data.get('privateAccount', false) == true;
+      return exists(/databases/$(database)/documents/users_public/$(authorId)) &&
+             get(/databases/$(database)/documents/users_public/$(authorId)).data.get('privateAccount', false) == true;
     }
 
     function canUserViewVideo(videoData, viewerId) {

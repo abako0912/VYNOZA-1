@@ -11,11 +11,14 @@ import com.vynoza.app.data.repository.UserRepository
 import com.vynoza.app.data.repository.VynozaUserSource
 import com.vynoza.app.data.repository.VynozaVideoSource
 import com.vynoza.app.data.service.ProtectedPlaybackMedia
+import com.vynoza.app.push.VynozaPushSyncSource
 import com.vynoza.app.ui.components.VideoCommentsDelegate
 import com.vynoza.app.ui.components.VideoCommentsUiState
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -26,6 +29,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -48,10 +52,13 @@ class HomeViewModel(
   private val videoRepository: VynozaVideoSource,
   private val userRepository: VynozaUserSource,
   private val currentUserId: String,
+  private val pushSyncSource: VynozaPushSyncSource? = null,
 ) : ViewModel() {
 
   private val _selectedTab = MutableStateFlow(HomeFeedTab.FOR_YOU)
   val selectedTab: StateFlow<HomeFeedTab> = _selectedTab.asStateFlow()
+
+  private val _refreshCounter = MutableStateFlow(0)
 
   private val _likingVideoIds = MutableStateFlow<Set<String>>(emptySet())
   val likingVideoIds: StateFlow<Set<String>> = _likingVideoIds.asStateFlow()
@@ -96,87 +103,101 @@ class HomeViewModel(
       }
 
   val feedState: StateFlow<UiState<HomeFeedData>> =
-    combine(
-      combine(
-        videoRepository.observePublicFeed(),
-        followedExclusiveVideos,
-        videoRepository.observeLikedVideoIds(currentUserId),
-        videoRepository.observeSavedVideoIds(currentUserId),
-        _optimisticSaveOverrides,
-      ) { videos, exclusiveVideos, likedVideoIds, savedVideoIds, saveOverrides ->
-        val effectiveSaved = savedVideoIds.toMutableSet()
-        saveOverrides.forEach { (id, saved) ->
-          if (saved) effectiveSaved.add(id) else effectiveSaved.remove(id)
-        }
-        listOf(videos, exclusiveVideos, likedVideoIds, effectiveSaved.toSet())
-      },
-      combine(
-        userRepository.observeFollowing(currentUserId),
-        _optimisticFollowOverrides,
-        userRepository.observeBlockedUsers(currentUserId),
-      ) { followingEdges, followOverrides, blockedUsers ->
-        val effectiveFollowed = followingEdges.mapTo(mutableSetOf()) { it.targetUserId }
-        followOverrides.forEach { (id, followed) ->
-          if (followed) effectiveFollowed.add(id) else effectiveFollowed.remove(id)
-        }
-        val blockedIds = blockedUsers.mapTo(mutableSetOf()) { it.blockedUserId }.toSet()
-        effectiveFollowed.toSet() to blockedIds
-      },
-      userRepository.observePublicProfile(currentUserId),
-      userRepository.observeDiscoverCreators(),
-      combine(_selectedTab, _deepLinkedPinnedVideo) { tab, pinned -> tab to pinned },
-    ) { mediaBundle, (followedIds, blockedIds), myProfile, creators, (tab, pinnedVideo) ->
-      @Suppress("UNCHECKED_CAST")
-      val videos = mediaBundle[0] as List<VideoPost>
-      @Suppress("UNCHECKED_CAST")
-      val exclusiveVideos = mediaBundle[1] as List<VideoPost>
-      @Suppress("UNCHECKED_CAST")
-      val likedVideoIds = mediaBundle[2] as Set<String>
-      @Suppress("UNCHECKED_CAST")
-      val savedVideoIds = mediaBundle[3] as Set<String>
+    _refreshCounter
+      .flatMapLatest {
+        combine(
+          combine(
+            videoRepository.observePublicFeed(),
+            followedExclusiveVideos,
+            videoRepository.observeLikedVideoIds(currentUserId),
+            videoRepository.observeSavedVideoIds(currentUserId),
+            _optimisticSaveOverrides,
+          ) { videos, exclusiveVideos, likedVideoIds, savedVideoIds, saveOverrides ->
+            val effectiveSaved = savedVideoIds.toMutableSet()
+            saveOverrides.forEach { (id, saved) ->
+              if (saved) effectiveSaved.add(id) else effectiveSaved.remove(id)
+            }
+            listOf(videos, exclusiveVideos, likedVideoIds, effectiveSaved.toSet())
+          },
+          combine(
+            userRepository.observeFollowing(currentUserId),
+            _optimisticFollowOverrides,
+            userRepository.observeBlockedUsers(currentUserId),
+          ) { followingEdges, followOverrides, blockedUsers ->
+            val effectiveFollowed = followingEdges.mapTo(mutableSetOf()) { it.targetUserId }
+            followOverrides.forEach { (id, followed) ->
+              if (followed) effectiveFollowed.add(id) else effectiveFollowed.remove(id)
+            }
+            val blockedIds = blockedUsers.mapTo(mutableSetOf()) { it.blockedUserId }.toSet()
+            effectiveFollowed.toSet() to blockedIds
+          },
+          userRepository.observePublicProfile(currentUserId),
+          userRepository.observeDiscoverCreators(),
+          combine(_selectedTab, _deepLinkedPinnedVideo) { tab, pinned -> tab to pinned },
+        ) { mediaBundle, (followedIds, blockedIds), myProfile, creators, (tab, pinnedVideo) ->
+          @Suppress("UNCHECKED_CAST")
+          val videos = mediaBundle[0] as List<VideoPost>
+          @Suppress("UNCHECKED_CAST")
+          val exclusiveVideos = mediaBundle[1] as List<VideoPost>
+          @Suppress("UNCHECKED_CAST")
+          val likedVideoIds = mediaBundle[2] as Set<String>
+          @Suppress("UNCHECKED_CAST")
+          val savedVideoIds = mediaBundle[3] as Set<String>
 
-      val visiblePublic =
-        (if (pinnedVideo != null && videos.none { it.id == pinnedVideo.id }) {
-          listOf(pinnedVideo) + videos
-        } else {
-          videos
-        }).filterNot { it.authorId in blockedIds }
+          val visiblePublic =
+            (if (pinnedVideo != null && videos.none { it.id == pinnedVideo.id }) {
+              listOf(pinnedVideo) + videos
+            } else {
+              videos
+            }).filterNot { it.authorId in blockedIds }
 
-      val filtered =
-        when (tab) {
-          HomeFeedTab.FOR_YOU -> visiblePublic
-          HomeFeedTab.FOLLOWING ->
-            (visiblePublic + exclusiveVideos)
-              .distinctBy { it.id }
-              .filter { (it.authorId in followedIds || it.id == pinnedVideo?.id) && it.authorId !in blockedIds }
-              .sortedByDescending { it.createdAt?.seconds ?: 0L }
+          val filtered =
+            when (tab) {
+              HomeFeedTab.FOR_YOU -> visiblePublic
+              HomeFeedTab.FOLLOWING ->
+                (visiblePublic + exclusiveVideos)
+                  .distinctBy { it.id }
+                  .filter { (it.authorId in followedIds || it.id == pinnedVideo?.id) && it.authorId !in blockedIds }
+                  .sortedByDescending { it.createdAt?.seconds ?: 0L }
+            }
+          UiState.Success(
+            HomeFeedData(
+              videos = filtered,
+              likedVideoIds = likedVideoIds,
+              savedVideoIds = savedVideoIds,
+              followedUserIds = followedIds,
+              creatorProfiles = creators.filterNot { it.userId in blockedIds }.associateBy { it.userId },
+              currentUsername = myProfile?.username,
+            )
+          ) as UiState<HomeFeedData>
         }
-      UiState.Success(
-        HomeFeedData(
-          videos = filtered,
-          likedVideoIds = likedVideoIds,
-          savedVideoIds = savedVideoIds,
-          followedUserIds = followedIds,
-          creatorProfiles = creators.filterNot { it.userId in blockedIds }.associateBy { it.userId },
-          currentUsername = myProfile?.username,
-        )
-      ) as UiState<HomeFeedData>
-    }
-      .catch { error ->
-        val firestoreError =
-          generateSequence(error) { it.cause }
-            .filterIsInstance<FirebaseFirestoreException>()
-            .firstOrNull()
-        if (firestoreError == null && error is CancellationException) throw error
-        val rootError = firestoreError ?: error
-        Log.w(TAG, "Error observing home feed", rootError)
-        emit(UiState.Error(rootError.message ?: "Failed to load feed"))
+          .onStart { emit(UiState.Loading) }
+          .catch { error ->
+            val firestoreError =
+              generateSequence(error) { it.cause }
+                .filterIsInstance<FirebaseFirestoreException>()
+                .firstOrNull()
+            if (firestoreError == null && error is CancellationException) {
+              currentCoroutineContext().ensureActive()
+            }
+            val rootError = firestoreError ?: error
+            Log.w(TAG, "Error observing home feed", rootError)
+            emit(UiState.Error(rootError.message ?: "Failed to load feed"))
+          }
       }
       .stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
         initialValue = UiState.Loading,
       )
+
+  fun retry() {
+    _actionError.value = null
+    viewModelScope.launch {
+      pushSyncSource?.syncSessionAndCheckValid(currentUserId)
+    }
+    _refreshCounter.value += 1
+  }
 
   fun selectTab(tab: HomeFeedTab) {
     _selectedTab.value = tab

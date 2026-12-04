@@ -15,6 +15,8 @@ import com.vynoza.app.ui.components.VideoCommentsUiState
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -22,8 +24,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.yield
 
 enum class ProfileContentTab {
   VIDEOS,
@@ -95,12 +99,11 @@ class ProfileViewModel(
             listOf(profile, followers, following, blocked.mapTo(mutableSetOf()) { it.blockedUserId }.toSet())
           },
           videoRepository.observeUserVideos(currentUserId),
-          videoRepository.observePublicFeed(),
           videoRepository.observeLikedVideoIds(currentUserId),
           combine(videoRepository.observeSavedVideoIds(currentUserId), extraSavedVideos) { ids, extras ->
             ids to extras
           },
-        ) { profileBundle, videos, publicVideos, likedVideoIds, (savedVideoIds, extras) ->
+        ) { profileBundle, videos, likedVideoIds, (savedVideoIds, extras) ->
           val profile = profileBundle[0] as UserPublicProfile?
           @Suppress("UNCHECKED_CAST")
           val followers = profileBundle[1] as List<com.vynoza.app.core.model.FollowerEdge>
@@ -110,7 +113,6 @@ class ProfileViewModel(
           val blockedIds = profileBundle[3] as Set<String>
 
           val knownById = LinkedHashMap<String, VideoPost>()
-          publicVideos.filterNot { it.authorId in blockedIds }.forEach { knownById[it.id] = it }
           videos.forEach { knownById[it.id] = it }
           extras.forEach { (id, post) ->
             if (id !in knownById && post.authorId !in blockedIds) knownById[id] = post
@@ -136,16 +138,19 @@ class ProfileViewModel(
             )
           ) as UiState<ProfileUiData>
         }
-      }
-      .catch { error ->
-        val firestoreError =
-          generateSequence(error) { it.cause }
-            .filterIsInstance<FirebaseFirestoreException>()
-            .firstOrNull()
-        if (firestoreError == null && error is CancellationException) throw error
-        val rootError = firestoreError ?: error
-        Log.w(TAG, "Error observing profile", rootError)
-        emit(UiState.Error(rootError.message ?: "Failed to load profile"))
+          .onStart { emit(UiState.Loading) }
+          .catch { error ->
+            val firestoreError =
+              generateSequence(error) { it.cause }
+                .filterIsInstance<FirebaseFirestoreException>()
+                .firstOrNull()
+            if (firestoreError == null && error is CancellationException) {
+              currentCoroutineContext().ensureActive()
+            }
+            val rootError = firestoreError ?: error
+            Log.w(TAG, "Error observing profile", rootError)
+            emit(UiState.Error(rootError.message ?: "Failed to load profile"))
+          }
       }
       .stateIn(
         scope = viewModelScope,
@@ -155,6 +160,7 @@ class ProfileViewModel(
 
   fun retry() {
     _actionError.value = null
+    attemptedExtraLookups.clear()
     _refreshCounter.value += 1
   }
 
@@ -247,6 +253,7 @@ class ProfileViewModel(
   private fun fetchMissingSavedVideos(videoIds: List<String>) {
     attemptedExtraLookups.addAll(videoIds)
     viewModelScope.launch {
+      yield()
       val fetched = mutableMapOf<String, VideoPost>()
       for (id in videoIds) {
         videoRepository.getVideoById(id).onSuccess { post ->

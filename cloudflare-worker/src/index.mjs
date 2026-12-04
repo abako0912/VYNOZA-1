@@ -1558,27 +1558,13 @@ async function handleDiscoverCreators(request, env, projectId, databaseId, actor
       {
         from: [{ collectionId: "users_public" }],
         where: {
-          compositeFilter: {
-            op: "AND",
-            filters: [
-              {
-                fieldFilter: {
-                  field: { fieldPath: "discoverable" },
-                  op: "EQUAL",
-                  value: { booleanValue: true },
-                },
-              },
-              {
-                fieldFilter: {
-                  field: { fieldPath: "privateAccount" },
-                  op: "EQUAL",
-                  value: { booleanValue: false },
-                },
-              },
-            ],
+          fieldFilter: {
+            field: { fieldPath: "discoverable" },
+            op: "EQUAL",
+            value: { booleanValue: true },
           },
         },
-        limit: 40,
+        limit: 60,
       },
       accessToken,
       fetchImpl
@@ -1598,6 +1584,7 @@ async function handleDiscoverCreators(request, env, projectId, databaseId, actor
       (profile) =>
         profile.userId &&
         profile.userId !== actor.uid &&
+        profile.discoverable &&
         !profile.privateAccount &&
         !blockedByActor.has(profile.userId)
     );
@@ -1653,31 +1640,10 @@ async function handleDiscoverUsername(request, env, projectId, databaseId, actor
     {
       from: [{ collectionId: "users_public" }],
       where: {
-        compositeFilter: {
-          op: "AND",
-          filters: [
-            {
-              fieldFilter: {
-                field: { fieldPath: "discoverable" },
-                op: "EQUAL",
-                value: { booleanValue: true },
-              },
-            },
-            {
-              fieldFilter: {
-                field: { fieldPath: "privateAccount" },
-                op: "EQUAL",
-                value: { booleanValue: false },
-              },
-            },
-            {
-              fieldFilter: {
-                field: { fieldPath: "username" },
-                op: "EQUAL",
-                value: { stringValue: cleanUsername },
-              },
-            },
-          ],
+        fieldFilter: {
+          field: { fieldPath: "username" },
+          op: "EQUAL",
+          value: { stringValue: cleanUsername },
         },
       },
       limit: 1,
@@ -1687,7 +1653,7 @@ async function handleDiscoverUsername(request, env, projectId, databaseId, actor
   );
 
   const match = docs.length > 0 ? serializePublicProfileDoc(docs[0]) : null;
-  if (!match || !match.userId || match.privateAccount) {
+  if (!match || !match.userId || !match.discoverable || match.privateAccount) {
     return jsonResponse(200, { creator: null });
   }
   if (match.userId === actor.uid) {

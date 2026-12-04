@@ -21,17 +21,27 @@ import com.vynoza.app.core.model.FollowerEdge
 import com.vynoza.app.core.model.UserPrivateAccount
 import com.vynoza.app.core.model.UserPublicProfile
 import com.vynoza.app.push.NoOpPushDispatchScheduler
+import com.vynoza.app.push.PushDispatchClient
 import com.vynoza.app.push.PushDispatchScheduler
 import com.vynoza.app.push.PushNotificationDispatchRequest
+import com.vynoza.app.push.SessionSyncStatus
 import com.vynoza.app.push.WorkManagerPushDispatchScheduler
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withTimeoutOrNull
 
 interface VynozaUserSource {
   fun observePublicProfile(userId: String): Flow<UserPublicProfile?>
@@ -86,11 +96,19 @@ interface VynozaUserSource {
   suspend fun unfollowCreator(currentUserId: String, targetUserId: String): Result<Unit>
 }
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class UserRepository(
   private val db: FirebaseFirestore,
   private val auth: FirebaseAuth = Firebase.auth,
   private val pushDispatchScheduler: PushDispatchScheduler = NoOpPushDispatchScheduler,
   private val installationIdProvider: suspend () -> String? = { null },
+  private val sessionSyncStatusFlow: Flow<SessionSyncStatus>? = null,
+  private val pushDispatchClient: PushDispatchClient = PushDispatchClient(),
+  private val workerBaseUrl: String = com.vynoza.app.BuildConfig.VYNOZA_PUSH_WORKER_URL,
+  private val currentUserIdProvider: () -> String? = { auth.currentUser?.uid },
+  private val idTokenProvider: suspend () -> String? = {
+    auth.currentUser?.getIdToken(false)?.await()?.token?.trim()
+  },
 ) : VynozaUserSource {
   constructor(context: Context) : this(
     db =
@@ -104,7 +122,7 @@ class UserRepository(
   )
 
   private fun requireUserId(): String =
-    auth.currentUser?.uid
+    currentUserIdProvider()
       ?: throw IllegalStateException("User must be signed in before accessing Firestore.")
 
   suspend fun ensureUserInitialized(
@@ -225,69 +243,80 @@ class UserRepository(
     )
   }
 
-  override fun observeDiscoverCreators(): Flow<List<UserPublicProfile>> = flow {
-    val uid = requireUserId()
-    val path = "users_public"
-    val workerFirst = fetchDiscoverCreatorsFromWorker(uid)
-    if (workerFirst != null) {
-      emit(workerFirst)
-      return@flow
-    }
-    emitAll(
-      db.collection("users_public")
-        .whereEqualTo("discoverable", true)
-        .whereEqualTo("privateAccount", false)
-        .limit(30)
-        .snapshots()
-        .map { snapshot ->
-          snapshot.toObjects(
-            UserPublicProfile::class.java,
-            DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
-          )
-        }
-        .catch { error ->
-          val firestoreError =
-            generateSequence(error) { it.cause }
-              .filterIsInstance<FirebaseFirestoreException>()
-              .firstOrNull()
-          val workerFiltered = fetchDiscoverCreatorsFromWorker(uid)
-          if (workerFiltered != null) {
-            emit(workerFiltered)
-          } else {
-            if (firestoreError?.code != FirebaseFirestoreException.Code.PERMISSION_DENIED) {
-              logAndRethrowIfNeeded(error, OperationType.LIST, path, uid)
-              throw error
-            }
+  override fun observeDiscoverCreators(): Flow<List<UserPublicProfile>> {
+    val syncTriggerFlow: Flow<SessionSyncStatus?> =
+      sessionSyncStatusFlow
+        ?.filter { status -> !status.isSyncing && status.isSynced }
+        ?.distinctUntilChangedBy { status -> "${status.userId}:${status.revision}" }
+        ?: flowOf(null)
+
+    return syncTriggerFlow
+      .flatMapLatest { status ->
+        flow {
+          val uid = requireUserId()
+          if (status != null && status.userId != uid) {
             emit(emptyList())
+            return@flow
           }
+          val creators =
+            withTimeoutOrNull(WORKER_DISCOVERY_TIMEOUT_MILLIS) {
+              fetchDiscoverCreatorsFromWorker(uid)
+            }
+          emit(creators ?: emptyList())
         }
-    )
+      }
+      .onStart { emit(emptyList()) }
+      .catch { error ->
+        val firestoreError =
+          generateSequence(error) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()
+        if (firestoreError == null && error is CancellationException) {
+          currentCoroutineContext().ensureActive()
+        }
+        val uid = currentUserIdProvider()
+        if (uid != null) {
+          logAndRethrowIfNeeded(error, OperationType.LIST, "users_public", uid)
+        }
+        emit(emptyList())
+      }
   }
 
-  private suspend fun fetchDiscoverCreatorsFromWorker(uid: String): List<UserPublicProfile>? {
-    if (auth.currentUser?.uid != uid) return null
+  private suspend fun fetchDiscoverCreatorsFromWorker(
+    uid: String,
+    workerBaseUrl: String = this.workerBaseUrl,
+  ): List<UserPublicProfile>? {
+    if (currentUserIdProvider() != uid) return null
     val workerUrl =
-      com.vynoza.app.push.PushDispatchClient.resolveConfiguredWorkerUrl(
-        com.vynoza.app.BuildConfig.VYNOZA_PUSH_WORKER_URL
-      ) ?: return null
-    return runCatching<List<UserPublicProfile>?> {
-      val idToken = auth.currentUser?.getIdToken(false)?.await()?.token?.trim().orEmpty()
-      val installationId = runCatching { installationIdProvider() }.getOrNull()
+      PushDispatchClient.resolveConfiguredWorkerUrl(workerBaseUrl) ?: return null
+    return try {
+      val idToken = idTokenProvider()?.trim().orEmpty()
+      if (idToken.isBlank()) return null
+      val installationId =
+        try {
+          installationIdProvider()?.trim()?.takeIf { it.isNotBlank() }
+        } catch (e: CancellationException) {
+          throw e
+        } catch (_: Exception) {
+          null
+        } ?: return null
       val rawBody =
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-          com.vynoza.app.push.PushDispatchClient().fetchDiscoverCreators(
+          pushDispatchClient.fetchDiscoverCreators(
             workerBaseUrl = workerUrl,
             firebaseIdToken = idToken,
             installationId = installationId,
           )
-        } ?: return@runCatching null
+        } ?: return null
       val json = org.json.JSONObject(rawBody)
-      val arr = json.optJSONArray("creators") ?: return@runCatching emptyList<UserPublicProfile>()
+      val arr = json.optJSONArray("creators") ?: return emptyList()
       buildList {
         for (i in 0 until arr.length()) {
           val obj = arr.optJSONObject(i) ?: continue
           val creatorId = obj.optString("userId", "").trim()
-          if (creatorId.isBlank()) continue
+          val isPrivate = obj.optBoolean("privateAccount", false)
+          val isDiscoverable = obj.optBoolean("discoverable", true)
+          if (creatorId.isBlank() || creatorId == uid || isPrivate || !isDiscoverable) continue
           add(
             UserPublicProfile(
               id = creatorId,
@@ -296,8 +325,8 @@ class UserRepository(
               displayName = obj.optString("displayName", ""),
               bio = obj.optString("bio", ""),
               avatarUrl = obj.optString("avatarUrl", "").takeIf { it.isNotBlank() },
-              discoverable = obj.optBoolean("discoverable", true),
-              privateAccount = obj.optBoolean("privateAccount", false),
+              discoverable = isDiscoverable,
+              privateAccount = isPrivate,
               followersCount = obj.optLong("followersCount", 0L),
               followingCount = obj.optLong("followingCount", 0L),
               videosCount = obj.optLong("videosCount", 0L),
@@ -305,7 +334,11 @@ class UserRepository(
           )
         }
       }
-    }.getOrNull()
+    } catch (e: CancellationException) {
+      throw e
+    } catch (_: Exception) {
+      null
+    }
   }
 
   override fun observeFollowing(userId: String): Flow<List<FollowEdge>> = flow {
@@ -721,68 +754,63 @@ class UserRepository(
     return try {
       val uid = requireUserId()
       val workerUrl =
-        com.vynoza.app.push.PushDispatchClient.resolveConfiguredWorkerUrl(
-          com.vynoza.app.BuildConfig.VYNOZA_PUSH_WORKER_URL
-        )
-      if (workerUrl != null) {
-        val idToken = runCatching { auth.currentUser?.getIdToken(false)?.await()?.token?.trim().orEmpty() }.getOrDefault("")
-        val installationId = runCatching { installationIdProvider() }.getOrNull()
-        val rawBody =
-          if (idToken.isNotBlank()) {
-            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-              com.vynoza.app.push.PushDispatchClient().lookupDiscoverableUsername(
-                workerBaseUrl = workerUrl,
-                firebaseIdToken = idToken,
-                username = clean,
-                installationId = installationId,
-              )
-            }
-          } else {
-            null
-          }
-        if (rawBody != null) {
-          val obj = org.json.JSONObject(rawBody).optJSONObject("creator")
-          if (obj == null) return Result.success(null)
-          val creatorId = obj.optString("userId", "").trim()
-          if (creatorId.isBlank()) return Result.success(null)
-          return Result.success(
-            UserPublicProfile(
-              id = creatorId,
-              userId = creatorId,
-              username = obj.optString("username", clean),
-              displayName = obj.optString("displayName", ""),
-              bio = obj.optString("bio", ""),
-              avatarUrl = obj.optString("avatarUrl", "").takeIf { it.isNotBlank() },
-              discoverable = obj.optBoolean("discoverable", true),
-              privateAccount = obj.optBoolean("privateAccount", false),
-              followersCount = obj.optLong("followersCount", 0L),
-              followingCount = obj.optLong("followingCount", 0L),
-              videosCount = obj.optLong("videosCount", 0L),
-            )
-          )
+        PushDispatchClient.resolveConfiguredWorkerUrl(workerBaseUrl) ?: return Result.success(null)
+      val idToken =
+        try {
+          idTokenProvider()?.trim().orEmpty()
+        } catch (e: CancellationException) {
+          throw e
+        } catch (_: Exception) {
+          ""
         }
-      }
-      val snap =
-        db.collection("users_public")
-          .whereEqualTo("discoverable", true)
-          .whereEqualTo("privateAccount", false)
-          .whereEqualTo("username", clean)
-          .limit(1)
-          .get()
-          .await()
-      val match =
-        snap.documents.firstOrNull()?.toObject(
-          UserPublicProfile::class.java,
-          DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
-        ) ?: return Result.success(null)
-      val resolvedId = match.userId.ifBlank { match.id }
-      if (resolvedId != uid && !canInteractWithUser(resolvedId)) {
+      val installationId =
+        try {
+          installationIdProvider()?.trim()?.takeIf { it.isNotBlank() }
+        } catch (e: CancellationException) {
+          throw e
+        } catch (_: Exception) {
+          null
+        }
+      if (idToken.isBlank() || installationId == null) {
         return Result.success(null)
       }
-      Result.success(match)
+      val rawBody =
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+          pushDispatchClient.lookupDiscoverableUsername(
+            workerBaseUrl = workerUrl,
+            firebaseIdToken = idToken,
+            username = clean,
+            installationId = installationId,
+          )
+        } ?: return Result.success(null)
+      val obj = org.json.JSONObject(rawBody).optJSONObject("creator") ?: return Result.success(null)
+      val creatorId = obj.optString("userId", "").trim()
+      val isPrivate = obj.optBoolean("privateAccount", false)
+      val isDiscoverable = obj.optBoolean("discoverable", true)
+      if (creatorId.isBlank() || isPrivate || !isDiscoverable) {
+        return Result.success(null)
+      }
+      if (creatorId != uid && !canInteractWithUser(creatorId)) {
+        return Result.success(null)
+      }
+      Result.success(
+        UserPublicProfile(
+          id = creatorId,
+          userId = creatorId,
+          username = obj.optString("username", clean),
+          displayName = obj.optString("displayName", ""),
+          bio = obj.optString("bio", ""),
+          avatarUrl = obj.optString("avatarUrl", "").takeIf { it.isNotBlank() },
+          discoverable = isDiscoverable,
+          privateAccount = isPrivate,
+          followersCount = obj.optLong("followersCount", 0L),
+          followingCount = obj.optLong("followingCount", 0L),
+          videosCount = obj.optLong("videosCount", 0L),
+        )
+      )
     } catch (e: CancellationException) {
       throw e
-    } catch (e: Exception) {
+    } catch (_: Exception) {
       Result.success(null)
     }
   }
@@ -1019,12 +1047,13 @@ class UserRepository(
         .firstOrNull()
     if (firestoreError == null && error is CancellationException) throw error
     val exceptionToLog = firestoreError ?: (error as? Exception)
-    if (exceptionToLog != null && auth.currentUser?.uid == expectedUid) {
+    if (exceptionToLog != null && currentUserIdProvider() == expectedUid) {
       handleFirestoreError(exceptionToLog, operationType, path)
     }
   }
 
   companion object {
+    private const val WORKER_DISCOVERY_TIMEOUT_MILLIS = 8000L
     private val USERNAME_REGEX = Regex("^[a-z0-9_.]+$")
     private val DOB_REGEX = Regex("^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
     private val E164_PHONE_REGEX = Regex("^\\+[1-9][0-9]{6,14}$")

@@ -2440,3 +2440,182 @@ test("Authenticated Cloudinary media rules forbid storing playbackUrl when deliv
     })
   );
 });
+
+test("Multi-mention 3-user comment transaction stays under 1000-expression limit and missing users_public author does not throw Null value error", async () => {
+  const CARA_UID = "user_cara_reg";
+  const DAVE_UID = "user_dave_reg";
+  const FRANK_UID = "user_frank_reg";
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const now = new Date(Date.now() - 10000);
+    await ctx.firestore().collection("users_public").doc(ALICE_UID).set({
+      userId: ALICE_UID,
+      username: "alice.v",
+      displayName: "Alice",
+      bio: "",
+      discoverable: true,
+      privateAccount: false,
+      followersCount: 0,
+      followingCount: 0,
+      videosCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await ctx.firestore().collection("users_public").doc(BOB_UID).set({
+      userId: BOB_UID,
+      username: "bob_v",
+      displayName: "Bob",
+      bio: "",
+      discoverable: true,
+      privateAccount: false,
+      followersCount: 0,
+      followingCount: 0,
+      videosCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await ctx.firestore().collection("users_public").doc(CARA_UID).set({
+      userId: CARA_UID,
+      username: "cara_k",
+      displayName: "Cara",
+      bio: "",
+      discoverable: true,
+      privateAccount: false,
+      followersCount: 0,
+      followingCount: 0,
+      videosCount: 1,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await ctx.firestore().collection("users_public").doc(DAVE_UID).set({
+      userId: DAVE_UID,
+      username: "dave_m",
+      displayName: "Dave",
+      bio: "",
+      discoverable: true,
+      privateAccount: false,
+      followersCount: 0,
+      followingCount: 0,
+      videosCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await ctx.firestore().collection("users_public").doc(FRANK_UID).set({
+      userId: FRANK_UID,
+      username: "frank_v",
+      displayName: "Frank",
+      bio: "",
+      discoverable: true,
+      privateAccount: false,
+      followersCount: 0,
+      followingCount: 0,
+      videosCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await ctx.firestore().collection("videos").doc("vid_cara_3m").set({
+      authorId: CARA_UID,
+      authorUsername: "cara_k",
+      caption: "Public clip for 3 mentions",
+      visibility: "public",
+      status: "ready",
+      storagePath: "vynoza/videos/cara_3m",
+      playbackUrl: "https://res.cloudinary.com/idkq3e9l/video/upload/v1/cara3m.mp4",
+      likesCount: 0,
+      commentsCount: 0,
+      sharesCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
+    // Legacy/deleted author missing users_public doc
+    await ctx.firestore().collection("videos").doc("vid_orphan_pub").set({
+      authorId: "orphan_author",
+      authorUsername: "orphan_u",
+      caption: "Legacy public video",
+      visibility: "public",
+      status: "ready",
+      storagePath: "vynoza/videos/orphan_pub",
+      playbackUrl: "https://res.cloudinary.com/idkq3e9l/video/upload/v1/orphan.mp4",
+      likesCount: 0,
+      commentsCount: 0,
+      sharesCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await ctx.firestore().collection("users").doc("orphan_author").collection("followers").doc(ALICE_UID).set({
+      followerId: ALICE_UID,
+      targetUserId: "orphan_author",
+      followerUsername: "alice.v",
+      createdAt: now,
+    });
+  });
+
+  const caraDb = testEnv.authenticatedContext(CARA_UID).firestore();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+
+  // Maximum 3 mentions in a single comment transaction must succeed cleanly (< 1000 expressions)
+  await assertSucceeds(
+    caraDb.runTransaction(async (tx) => {
+      const videoRef = caraDb.collection("videos").doc("vid_cara_3m");
+      const commentRef = videoRef.collection("comments").doc("cmt_three_ok");
+      const snap = await tx.get(videoRef);
+      const now = new Date(Date.now() - 50);
+      tx.set(commentRef, {
+        videoId: "vid_cara_3m",
+        authorId: CARA_UID,
+        authorUsername: "cara_k",
+        authorDisplayName: "Cara",
+        mentionedUserIds: [ALICE_UID, BOB_UID, FRANK_UID],
+        text: "Shoutout @alice.v, @bob_v, and @frank_v!",
+        createdAt: now,
+      });
+      tx.update(videoRef, {
+        commentsCount: snap.data().commentsCount + 1,
+        lastCommentId: "cmt_three_ok",
+        updatedAt: now,
+      });
+      for (const uid of [ALICE_UID, BOB_UID, FRANK_UID]) {
+        tx.set(caraDb.collection("users").doc(uid).collection("notifications").doc("mention_cmt_three_ok"), {
+          recipientId: uid,
+          actorId: CARA_UID,
+          actorUsername: "cara_k",
+          type: "mention",
+          targetVideoId: "vid_cara_3m",
+          targetCommentId: "cmt_three_ok",
+          message: "@cara_k mentioned you in a comment",
+          read: false,
+          createdAt: now,
+        });
+      }
+    })
+  );
+
+  // Spoofing one unmentioned target inside a 3-mention comment still fails
+  await assertFails(
+    caraDb.runTransaction(async (tx) => {
+      const videoRef = caraDb.collection("videos").doc("vid_cara_3m");
+      const commentRef = videoRef.collection("comments").doc("cmt_three_spoof");
+      const snap = await tx.get(videoRef);
+      const now = new Date(Date.now() - 40);
+      tx.set(commentRef, {
+        videoId: "vid_cara_3m",
+        authorId: CARA_UID,
+        authorUsername: "cara_k",
+        authorDisplayName: "Cara",
+        mentionedUserIds: [ALICE_UID, BOB_UID, DAVE_UID],
+        text: "Only @alice.v and @bob_v mentioned here",
+        createdAt: now,
+      });
+      tx.update(videoRef, {
+        commentsCount: snap.data().commentsCount + 1,
+        lastCommentId: "cmt_three_spoof",
+        updatedAt: now,
+      });
+    })
+  );
+
+  // Missing users_public/{authorId} on public video query / followers read does NOT fail rules evaluation
+  await assertSucceeds(bobDb.collection("videos").where("authorId", "==", "orphan_author").where("visibility", "==", "public").get());
+  await assertSucceeds(aliceDb.collection("users").doc("orphan_author").collection("followers").get());
+});

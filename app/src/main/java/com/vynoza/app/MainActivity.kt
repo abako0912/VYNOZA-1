@@ -63,17 +63,25 @@ class MainActivity : ComponentActivity() {
             )
           }
         val userRepository =
-          remember(firestore, pushScheduler) {
-            UserRepository(db = firestore, pushDispatchScheduler = pushScheduler)
+          remember(firestore, pushScheduler, appCtx, pushSyncRepository) {
+            UserRepository(
+              db = firestore,
+              pushDispatchScheduler = pushScheduler,
+              installationIdProvider = {
+                VynozaPreferencesProvider.get(appCtx).getOrCreateInstallationId()
+              },
+              sessionSyncStatusFlow = pushSyncRepository.sessionSyncStatus,
+            )
           }
         val videoRepository =
-          remember(firestore, pushScheduler, appCtx) {
+          remember(firestore, pushScheduler, appCtx, pushSyncRepository) {
             VideoRepository(
               db = firestore,
               pushDispatchScheduler = pushScheduler,
               installationIdProvider = {
                 VynozaPreferencesProvider.get(appCtx).getOrCreateInstallationId()
               },
+              sessionSyncStatusFlow = pushSyncRepository.sessionSyncStatus,
             )
           }
         val notificationRepository = remember(firestore) { NotificationRepository(firestore) }

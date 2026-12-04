@@ -240,7 +240,7 @@ fun DiscoverScreen(
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
           VynozaErrorCard(
             message = state.message,
-            onRetry = { viewModel.selectFilter(selectedFilter) },
+            onRetry = viewModel::retry,
           )
         }
       }

@@ -1382,47 +1382,57 @@ test("Worker enforces strict auth_time, paginated revocation lookup, authenticat
     }
     if (target.includes(":runQuery") && init.method === "POST") {
       const parsed = JSON.parse(init.body);
-      const filters = parsed?.structuredQuery?.where?.compositeFilter?.filters || [];
-      const usernameFilter = filters.find((f) => f?.fieldFilter?.field?.fieldPath === "username");
-      if (usernameFilter) {
-        const uname = usernameFilter.fieldFilter.value.stringValue;
-        if (uname === "erin_v") {
-          return new Response(
-            JSON.stringify([
-              {
-                document: {
-                  name: `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/users_public/erin`,
-                  fields: {
-                    userId: { stringValue: "erin" },
-                    username: { stringValue: "erin_v" },
-                    displayName: { stringValue: "Erin" },
-                    discoverable: { booleanValue: true },
-                    privateAccount: { booleanValue: false },
-                  },
-                },
-              },
-            ]),
-            { status: 200 }
-          );
-        }
-        return new Response(
-          JSON.stringify([
-            {
-              document: {
-                name: `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/users_public/alice`,
-                fields: {
-                  userId: { stringValue: "alice" },
-                  username: { stringValue: "alice_v" },
-                  displayName: { stringValue: "Alice" },
-                  discoverable: { booleanValue: true },
-                  privateAccount: { booleanValue: false },
-                },
-              },
+      assert.equal(parsed?.structuredQuery?.where?.compositeFilter, undefined);
+      const fieldFilter = parsed?.structuredQuery?.where?.fieldFilter;
+      const fieldPath = fieldFilter?.field?.fieldPath;
+      if (fieldPath === "username") {
+        const uname = fieldFilter?.value?.stringValue;
+        const usernameDocs = {
+          erin_v: {
+            name: `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/users_public/erin`,
+            fields: {
+              userId: { stringValue: "erin" },
+              username: { stringValue: "erin_v" },
+              displayName: { stringValue: "Erin" },
+              discoverable: { booleanValue: true },
+              privateAccount: { booleanValue: false },
             },
-          ]),
-          { status: 200 }
-        );
+          },
+          alice_v: {
+            name: `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/users_public/alice`,
+            fields: {
+              userId: { stringValue: "alice" },
+              username: { stringValue: "alice_v" },
+              displayName: { stringValue: "Alice" },
+              discoverable: { booleanValue: true },
+              privateAccount: { booleanValue: false },
+            },
+          },
+          priv_user: {
+            name: `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/users_public/priv_user`,
+            fields: {
+              userId: { stringValue: "priv_user" },
+              username: { stringValue: "priv_user" },
+              displayName: { stringValue: "Private" },
+              discoverable: { booleanValue: true },
+              privateAccount: { booleanValue: true },
+            },
+          },
+          legacy_ok: {
+            name: `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/users_public/legacy_ok`,
+            fields: {
+              userId: { stringValue: "legacy_ok" },
+              username: { stringValue: "legacy_ok" },
+              displayName: { stringValue: "Legacy" },
+              discoverable: { booleanValue: true },
+            },
+          },
+        };
+        const found = usernameDocs[uname];
+        return new Response(JSON.stringify(found ? [{ document: found }] : []), { status: 200 });
       }
+      assert.equal(fieldPath, "discoverable");
+      assert.equal(fieldFilter?.value?.booleanValue, true);
       return new Response(
         JSON.stringify([
           {
@@ -1433,6 +1443,27 @@ test("Worker enforces strict auth_time, paginated revocation lookup, authenticat
                 displayName: { stringValue: "Alice" },
                 discoverable: { booleanValue: true },
                 privateAccount: { booleanValue: false },
+              },
+            },
+          },
+          {
+            document: {
+              fields: {
+                userId: { stringValue: "priv_user" },
+                username: { stringValue: "priv_user" },
+                displayName: { stringValue: "Private" },
+                discoverable: { booleanValue: true },
+                privateAccount: { booleanValue: true },
+              },
+            },
+          },
+          {
+            document: {
+              fields: {
+                userId: { stringValue: "legacy_ok" },
+                username: { stringValue: "legacy_ok" },
+                displayName: { stringValue: "Legacy" },
+                discoverable: { booleanValue: true },
               },
             },
           },
@@ -1574,7 +1605,22 @@ test("Worker enforces strict auth_time, paginated revocation lookup, authenticat
   );
   assert.equal(forbiddenPlaybackRes.status, 403);
 
-  // 4. /discover/creators and /discover/username exclude bidirectionally blocked users
+  // 4. /discover/creators and /discover/username exclude privateAccount, blocked users, and handle legacy docs cleanly
+  const missingInstallRes = await handleRequest(
+    new Request("https://worker.test/discover/creators", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${bobJwt}`,
+        "content-type": "application/json",
+      },
+      body: "{}",
+    }),
+    env,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(missingInstallRes.status, 401);
+  assert.equal((await missingInstallRes.json()).code, "missing_installation_id");
+
   const discoverRes = await handleRequest(
     new Request("https://worker.test/discover/creators", {
       method: "POST",
@@ -1590,7 +1636,23 @@ test("Worker enforces strict auth_time, paginated revocation lookup, authenticat
   );
   assert.equal(discoverRes.status, 200);
   const discoverIds = (await discoverRes.json()).creators.map((c) => c.userId);
-  assert.deepEqual(discoverIds, ["alice"]);
+  assert.deepEqual(discoverIds, ["alice", "legacy_ok"]);
+
+  const privateUsernameRes = await handleRequest(
+    new Request("https://worker.test/discover/username", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${bobJwt}`,
+        "x-vynoza-installation-id": "inst_bob_ok",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ username: "priv_user" }),
+    }),
+    env,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(privateUsernameRes.status, 200);
+  assert.equal((await privateUsernameRes.json()).creator, null);
 
   const blockedUsernameRes = await handleRequest(
     new Request("https://worker.test/discover/username", {

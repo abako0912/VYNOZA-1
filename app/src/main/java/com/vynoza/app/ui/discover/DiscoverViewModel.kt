@@ -10,16 +10,22 @@ import com.vynoza.app.core.model.VideoPost
 import com.vynoza.app.data.repository.VynozaUserSource
 import com.vynoza.app.data.repository.VynozaVideoSource
 import com.vynoza.app.data.service.ProtectedPlaybackMedia
+import com.vynoza.app.push.VynozaPushSyncSource
 import com.vynoza.app.ui.components.VideoCommentsDelegate
 import com.vynoza.app.ui.components.VideoCommentsUiState
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -38,11 +44,15 @@ data class DiscoverData(
   val currentUsername: String = "vynoza_user",
 )
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class DiscoverViewModel(
   private val userRepository: VynozaUserSource,
   private val videoRepository: VynozaVideoSource,
   private val currentUserId: String,
+  private val pushSyncSource: VynozaPushSyncSource? = null,
 ) : ViewModel() {
+
+  private val _refreshCounter = MutableStateFlow(0)
 
   private val _searchQuery = MutableStateFlow("")
   val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
@@ -76,90 +86,104 @@ class DiscoverViewModel(
   val commentsState: StateFlow<VideoCommentsUiState> = commentsDelegate.uiState
 
   val discoverState: StateFlow<UiState<DiscoverData>> =
-    combine(
-      userRepository.observeDiscoverCreators(),
-      videoRepository.observePublicFeed(),
-      combine(
-        userRepository.observeFollowing(currentUserId),
-        _optimisticFollowOverrides,
-        userRepository.observeBlockedUsers(currentUserId),
-      ) { followingEdges, followOverrides, blockedUsers ->
-        val effectiveFollowed = followingEdges.mapTo(mutableSetOf()) { it.targetUserId }
-        followOverrides.forEach { (id, followed) ->
-          if (followed) effectiveFollowed.add(id) else effectiveFollowed.remove(id)
-        }
-        effectiveFollowed.toSet() to blockedUsers.mapTo(mutableSetOf()) { it.blockedUserId }.toSet()
-      },
-      userRepository.observePublicProfile(currentUserId),
-      combine(
-        videoRepository.observeLikedVideoIds(currentUserId),
-        videoRepository.observeSavedVideoIds(currentUserId),
-        _searchQuery,
-        _filter,
-      ) { likedIds, savedIds, q, f ->
-        listOf(likedIds, savedIds.toSet(), q, f)
-      },
-    ) { creators, videos, (effectiveFollowedIds, blockedIds), myProfile, combinedExtras ->
-      @Suppress("UNCHECKED_CAST")
-      val likedVideoIds = combinedExtras[0] as Set<String>
-      @Suppress("UNCHECKED_CAST")
-      val savedVideoIds = combinedExtras[1] as Set<String>
-      val query = combinedExtras[2] as String
-      val activeFilter = combinedExtras[3] as DiscoverFilter
-      val normalizedQuery = query.trim().lowercase()
-      val filteredCreators =
-        if (activeFilter == DiscoverFilter.VIDEOS) {
-          emptyList()
-        } else {
-          creators
-            .filter { it.userId != currentUserId && it.userId !in blockedIds }
-            .filter { creator ->
-              normalizedQuery.isEmpty() ||
-                creator.username.lowercase().contains(normalizedQuery) ||
-                creator.displayName.lowercase().contains(normalizedQuery) ||
-                creator.bio.lowercase().contains(normalizedQuery)
+    _refreshCounter
+      .flatMapLatest {
+        combine(
+          userRepository.observeDiscoverCreators(),
+          videoRepository.observePublicFeed(),
+          combine(
+            userRepository.observeFollowing(currentUserId),
+            _optimisticFollowOverrides,
+            userRepository.observeBlockedUsers(currentUserId),
+          ) { followingEdges, followOverrides, blockedUsers ->
+            val effectiveFollowed = followingEdges.mapTo(mutableSetOf()) { it.targetUserId }
+            followOverrides.forEach { (id, followed) ->
+              if (followed) effectiveFollowed.add(id) else effectiveFollowed.remove(id)
             }
-        }
-
-      val filteredVideos =
-        if (activeFilter == DiscoverFilter.CREATORS) {
-          emptyList()
-        } else {
-          videos
-            .filterNot { it.authorId in blockedIds }
-            .filter { video ->
-              normalizedQuery.isEmpty() ||
-                video.caption.lowercase().contains(normalizedQuery) ||
-                video.authorUsername.lowercase().contains(normalizedQuery)
+            effectiveFollowed.toSet() to blockedUsers.mapTo(mutableSetOf()) { it.blockedUserId }.toSet()
+          },
+          userRepository.observePublicProfile(currentUserId),
+          combine(
+            videoRepository.observeLikedVideoIds(currentUserId),
+            videoRepository.observeSavedVideoIds(currentUserId),
+            _searchQuery,
+            _filter,
+          ) { likedIds, savedIds, q, f ->
+            listOf(likedIds, savedIds.toSet(), q, f)
+          },
+        ) { creators, videos, (effectiveFollowedIds, blockedIds), myProfile, combinedExtras ->
+          @Suppress("UNCHECKED_CAST")
+          val likedVideoIds = combinedExtras[0] as Set<String>
+          @Suppress("UNCHECKED_CAST")
+          val savedVideoIds = combinedExtras[1] as Set<String>
+          val query = combinedExtras[2] as String
+          val activeFilter = combinedExtras[3] as DiscoverFilter
+          val normalizedQuery = query.trim().lowercase()
+          val filteredCreators =
+            if (activeFilter == DiscoverFilter.VIDEOS) {
+              emptyList()
+            } else {
+              creators
+                .filter { it.userId != currentUserId && it.userId !in blockedIds }
+                .filter { creator ->
+                  normalizedQuery.isEmpty() ||
+                    creator.username.lowercase().contains(normalizedQuery) ||
+                    creator.displayName.lowercase().contains(normalizedQuery) ||
+                    creator.bio.lowercase().contains(normalizedQuery)
+                }
             }
-        }
 
-      UiState.Success(
-        DiscoverData(
-          creators = filteredCreators,
-          videos = filteredVideos,
-          followedUserIds = effectiveFollowedIds,
-          likedVideoIds = likedVideoIds,
-          savedVideoIds = savedVideoIds,
-          currentUsername = myProfile?.username ?: "vynoza_user",
-        )
-      ) as UiState<DiscoverData>
-    }
-      .catch { error ->
-        val firestoreError =
-          generateSequence(error) { it.cause }
-            .filterIsInstance<FirebaseFirestoreException>()
-            .firstOrNull()
-        if (firestoreError == null && error is CancellationException) throw error
-        val rootError = firestoreError ?: error
-        Log.w(TAG, "Error observing discover data", rootError)
-        emit(UiState.Error(rootError.message ?: "Failed to load Discover"))
+          val filteredVideos =
+            if (activeFilter == DiscoverFilter.CREATORS) {
+              emptyList()
+            } else {
+              videos
+                .filterNot { it.authorId in blockedIds }
+                .filter { video ->
+                  normalizedQuery.isEmpty() ||
+                    video.caption.lowercase().contains(normalizedQuery) ||
+                    video.authorUsername.lowercase().contains(normalizedQuery)
+                }
+            }
+
+          UiState.Success(
+            DiscoverData(
+              creators = filteredCreators,
+              videos = filteredVideos,
+              followedUserIds = effectiveFollowedIds,
+              likedVideoIds = likedVideoIds,
+              savedVideoIds = savedVideoIds,
+              currentUsername = myProfile?.username ?: "vynoza_user",
+            )
+          ) as UiState<DiscoverData>
+        }
+          .onStart { emit(UiState.Loading) }
+          .catch { error ->
+            val firestoreError =
+              generateSequence(error) { it.cause }
+                .filterIsInstance<FirebaseFirestoreException>()
+                .firstOrNull()
+            if (firestoreError == null && error is CancellationException) {
+              currentCoroutineContext().ensureActive()
+            }
+            val rootError = firestoreError ?: error
+            Log.w(TAG, "Error observing discover data", rootError)
+            emit(UiState.Error(rootError.message ?: "Failed to load Discover"))
+          }
       }
       .stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
         initialValue = UiState.Loading,
       )
+
+  fun retry() {
+    _actionError.value = null
+    viewModelScope.launch {
+      pushSyncSource?.syncSessionAndCheckValid(currentUserId)
+    }
+    _refreshCounter.value += 1
+  }
 
   fun updateQuery(query: String) {
     _searchQuery.value = query

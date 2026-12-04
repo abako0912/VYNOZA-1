@@ -25,21 +25,28 @@ import com.vynoza.app.push.NoOpPushDispatchScheduler
 import com.vynoza.app.push.PushDispatchClient
 import com.vynoza.app.push.PushDispatchScheduler
 import com.vynoza.app.push.PushNotificationDispatchRequest
+import com.vynoza.app.push.SessionSyncStatus
 import com.vynoza.app.push.WorkManagerPushDispatchScheduler
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 
 interface VynozaVideoSource {
@@ -130,6 +137,12 @@ class VideoRepository(
   private val mediaStorageService: MediaStorageService = CloudinaryMediaStorageService(),
   private val installationIdProvider: suspend () -> String? = { null },
   private val pushDispatchClient: PushDispatchClient = PushDispatchClient(),
+  private val sessionSyncStatusFlow: Flow<SessionSyncStatus>? = null,
+  private val workerBaseUrl: String = BuildConfig.VYNOZA_PUSH_WORKER_URL,
+  private val currentUserIdProvider: () -> String? = { auth.currentUser?.uid },
+  private val idTokenProvider: suspend () -> String? = {
+    auth.currentUser?.getIdToken(false)?.await()?.token?.trim()
+  },
 ) : VynozaVideoSource {
   constructor(context: Context) : this(
     db =
@@ -145,52 +158,43 @@ class VideoRepository(
   private val playbackMediaCache = java.util.concurrent.ConcurrentHashMap<String, com.vynoza.app.data.service.ProtectedPlaybackMedia>()
 
   private fun requireUserId(): String =
-    auth.currentUser?.uid
+    currentUserIdProvider()
       ?: throw IllegalStateException("User must be signed in before accessing videos.")
 
   override fun observePublicFeed(): Flow<List<VideoPost>> = flow {
     val uid = requireUserId()
+    val syncTriggerFlow: Flow<SessionSyncStatus?> =
+      sessionSyncStatusFlow
+        ?.filter { status -> status.userId == uid && !status.isSyncing && status.isSynced }
+        ?.distinctUntilChangedBy { status -> status.revision }
+        ?: flowOf(null)
+
     val discoverableCreatorsFlow =
-      flow {
-        val workerFirst = fetchWorkerDiscoverCreatorIds(uid)
-        if (workerFirst != null) {
-          emit(workerFirst)
-          return@flow
+      syncTriggerFlow
+        .flatMapLatest { status ->
+          flow {
+            if (status != null && status.userId != uid) {
+              emit(emptyList())
+              return@flow
+            }
+            val ids =
+              withTimeoutOrNull(WORKER_DISCOVERY_TIMEOUT_MILLIS) {
+                fetchWorkerDiscoverCreatorIds(uid)
+              }
+            emit(ids ?: emptyList())
+          }
         }
-        emitAll(
-          db.collection("users_public")
-            .whereEqualTo("discoverable", true)
-            .whereEqualTo("privateAccount", false)
-            .limit(30)
-            .snapshots()
-            .map { snapshot ->
-              snapshot.documents.mapNotNull { doc ->
-                val authorId = doc.getString("userId")?.takeIf { it.isNotBlank() } ?: doc.id
-                val isPrivate = doc.getBoolean("privateAccount") == true
-                if (authorId.isBlank() || isPrivate) null else authorId
-              }
-            }
-            .catch { error ->
-              val firestoreError =
-                generateSequence(error) { it.cause }
-                  .filterIsInstance<FirebaseFirestoreException>()
-                  .firstOrNull()
-              if (firestoreError == null && error is CancellationException) throw error
-              val workerCreators = fetchWorkerDiscoverCreatorIds(uid)
-              if (workerCreators != null) {
-                emit(workerCreators)
-              } else {
-                if (firestoreError?.code != FirebaseFirestoreException.Code.PERMISSION_DENIED) {
-                  val exceptionToLog = firestoreError ?: (error as? Exception)
-                  if (exceptionToLog != null && auth.currentUser?.uid == uid) {
-                    handleFirestoreError(exceptionToLog, OperationType.LIST, "users_public")
-                  }
-                }
-                emit(emptyList())
-              }
-            }
-        )
-      }
+        .onStart { emit(emptyList()) }
+        .catch { error ->
+          val firestoreError =
+            generateSequence(error) { it.cause }
+              .filterIsInstance<FirebaseFirestoreException>()
+              .firstOrNull()
+          if (firestoreError == null && error is CancellationException) {
+            currentCoroutineContext().ensureActive()
+          }
+          emit(emptyList())
+        }
 
     val followingIdsFlow =
       db.collection("users")
@@ -203,7 +207,9 @@ class VideoRepository(
             generateSequence(error) { it.cause }
               .filterIsInstance<FirebaseFirestoreException>()
               .firstOrNull()
-          if (firestoreError == null && error is CancellationException) throw error
+          if (firestoreError == null && error is CancellationException) {
+            currentCoroutineContext().ensureActive()
+          }
           emit(emptySet())
         }
 
@@ -218,7 +224,9 @@ class VideoRepository(
             generateSequence(error) { it.cause }
               .filterIsInstance<FirebaseFirestoreException>()
               .firstOrNull()
-          if (firestoreError == null && error is CancellationException) throw error
+          if (firestoreError == null && error is CancellationException) {
+            currentCoroutineContext().ensureActive()
+          }
           emit(emptySet())
         }
 
@@ -244,23 +252,37 @@ class VideoRepository(
         } else {
           val perAuthorFlows =
             authorIds.map { authorId ->
-              db.collection("videos")
-                .whereEqualTo("authorId", authorId)
-                .whereEqualTo("visibility", "public")
-                .limit(10)
+              val authorQuery =
+                if (authorId == uid) {
+                  db.collection("videos")
+                    .whereEqualTo("authorId", authorId)
+                    .limit(20)
+                } else {
+                  db.collection("videos")
+                    .whereEqualTo("authorId", authorId)
+                    .whereEqualTo("visibility", "public")
+                    .limit(10)
+                }
+              authorQuery
                 .snapshots()
                 .map { snapshot ->
-                  snapshot.toObjects(
-                    VideoPost::class.java,
-                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
-                  )
+                  snapshot
+                    .toObjects(
+                      VideoPost::class.java,
+                      DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+                    )
+                    .let { posts ->
+                      if (authorId == uid) posts.filter { it.visibility == PostVisibility.EVERYONE.wireValue } else posts
+                    }
                 }
                 .catch { error ->
                   val firestoreError =
                     generateSequence(error) { it.cause }
                       .filterIsInstance<FirebaseFirestoreException>()
                       .firstOrNull()
-                  if (firestoreError == null && error is CancellationException) throw error
+                  if (firestoreError == null && error is CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                  }
                   if (firestoreError?.code != FirebaseFirestoreException.Code.PERMISSION_DENIED) {
                     val exceptionToLog = firestoreError ?: (error as? Exception)
                     if (exceptionToLog != null && auth.currentUser?.uid == uid) {
@@ -1264,57 +1286,63 @@ class VideoRepository(
 
   internal suspend fun resolveDiscoverableMentionUserId(
     handle: String,
-    workerBaseUrl: String = BuildConfig.VYNOZA_PUSH_WORKER_URL,
+    workerBaseUrl: String = this.workerBaseUrl,
     idTokenOverride: String? = null,
   ): String? {
     val clean = handle.trim().removePrefix("@").lowercase()
     if (clean.length !in 3..30 || !USERNAME_REGEX.matches(clean)) return null
-    val workerUrl = PushDispatchClient.resolveConfiguredWorkerUrl(workerBaseUrl)
-    if (workerUrl != null) {
-      val idToken =
-        idTokenOverride?.trim()
-          ?: runCatching { auth.currentUser?.getIdToken(false)?.await()?.token?.trim().orEmpty() }.getOrDefault("")
-      val installationId = runCatching { installationIdProvider() }.getOrNull()
-      val rawBody =
-        if (idToken.isNotBlank()) {
-          kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            pushDispatchClient.lookupDiscoverableUsername(
-              workerBaseUrl = workerUrl,
-              firebaseIdToken = idToken,
-              username = clean,
-              installationId = installationId,
-            )
-          }
-        } else {
-          null
+    val workerUrl = PushDispatchClient.resolveConfiguredWorkerUrl(workerBaseUrl) ?: return null
+    val idToken =
+      idTokenOverride?.trim()
+        ?: try {
+          idTokenProvider()?.trim().orEmpty()
+        } catch (e: CancellationException) {
+          throw e
+        } catch (_: Exception) {
+          ""
         }
-      if (rawBody != null) {
-        val creator = runCatching { org.json.JSONObject(rawBody).optJSONObject("creator") }.getOrNull()
-        return creator?.optString("userId", "")?.trim()?.takeIf { it.isNotBlank() }
+    val installationId =
+      try {
+        installationIdProvider()?.trim()?.takeIf { it.isNotBlank() }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (_: Exception) {
+        null
       }
-    }
-
-    return runCatching<String?> {
-      val snap =
-        db.collection("users_public")
-          .whereEqualTo("discoverable", true)
-          .whereEqualTo("privateAccount", false)
-          .whereEqualTo("username", clean)
-          .limit(1)
-          .get()
-          .await()
-      val doc = snap.documents.firstOrNull() ?: return@runCatching null
-      doc.getString("userId")?.takeIf { it.isNotBlank() } ?: doc.id
-    }.getOrNull()
+    if (idToken.isBlank() || installationId == null) return null
+    val rawBody =
+      kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        pushDispatchClient.lookupDiscoverableUsername(
+          workerBaseUrl = workerUrl,
+          firebaseIdToken = idToken,
+          username = clean,
+          installationId = installationId,
+        )
+      } ?: return null
+    val creator = runCatching { org.json.JSONObject(rawBody).optJSONObject("creator") }.getOrNull()
+    val isPrivate = creator?.optBoolean("privateAccount", false) == true
+    val isDiscoverable = creator?.optBoolean("discoverable", true) ?: true
+    if (isPrivate || !isDiscoverable) return null
+    return creator?.optString("userId", "")?.trim()?.takeIf { it.isNotBlank() }
   }
 
-  private suspend fun fetchWorkerDiscoverCreatorIds(uid: String): List<String>? {
-    if (auth.currentUser?.uid != uid) return null
-    val workerUrl = PushDispatchClient.resolveConfiguredWorkerUrl(BuildConfig.VYNOZA_PUSH_WORKER_URL)
-      ?: return null
-    return runCatching<List<String>?> {
-      val idToken = auth.currentUser?.getIdToken(false)?.await()?.token?.trim().orEmpty()
-      val installationId = runCatching { installationIdProvider() }.getOrNull()
+  internal suspend fun fetchWorkerDiscoverCreatorIds(
+    uid: String,
+    workerBaseUrl: String = this.workerBaseUrl,
+  ): List<String>? {
+    if (currentUserIdProvider() != uid) return null
+    val workerUrl = PushDispatchClient.resolveConfiguredWorkerUrl(workerBaseUrl) ?: return null
+    return try {
+      val idToken = idTokenProvider()?.trim().orEmpty()
+      if (idToken.isBlank()) return null
+      val installationId =
+        try {
+          installationIdProvider()?.trim()?.takeIf { it.isNotBlank() }
+        } catch (e: CancellationException) {
+          throw e
+        } catch (_: Exception) {
+          null
+        } ?: return null
       val body =
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
           pushDispatchClient.fetchDiscoverCreators(
@@ -1322,18 +1350,23 @@ class VideoRepository(
             firebaseIdToken = idToken,
             installationId = installationId,
           )
-        } ?: return@runCatching null
+        } ?: return null
       val json = org.json.JSONObject(body)
-      val arr = json.optJSONArray("creators") ?: return@runCatching emptyList<String>()
+      val arr = json.optJSONArray("creators") ?: return emptyList()
       buildList {
         for (i in 0 until arr.length()) {
           val obj = arr.optJSONObject(i) ?: continue
           val creatorId = obj.optString("userId", "").trim()
           val isPrivate = obj.optBoolean("privateAccount", false)
-          if (creatorId.isNotBlank() && !isPrivate) add(creatorId)
+          val isDiscoverable = obj.optBoolean("discoverable", true)
+          if (creatorId.isNotBlank() && !isPrivate && isDiscoverable) add(creatorId)
         }
       }
-    }.getOrNull()
+    } catch (e: CancellationException) {
+      throw e
+    } catch (_: Exception) {
+      null
+    }
   }
 
   suspend fun publishVideoPost(
@@ -1435,6 +1468,7 @@ class VideoRepository(
     deleteVideoPostWithCleanup(userId = userId, videoId = videoId)
 
   internal companion object {
+    const val WORKER_DISCOVERY_TIMEOUT_MILLIS = 8000L
     const val MAX_COMMENT_LENGTH = 500
     val VALID_ID_REGEX = Regex("^[a-zA-Z0-9_\\-]+$")
     val USERNAME_REGEX = Regex("^[a-z0-9_.]+$")

@@ -158,7 +158,7 @@ fun HomeScreen(
         ) {
           VynozaErrorCard(
             message = state.message,
-            onRetry = { viewModel.selectTab(selectedTab) },
+            onRetry = viewModel::retry,
           )
         }
       }

@@ -23,11 +23,26 @@ import com.vynoza.app.data.preferences.VynozaPreferencesProvider
 import com.vynoza.app.data.preferences.VynozaPreferencesSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import java.util.concurrent.TimeUnit
 
+data class SessionSyncStatus(
+  val userId: String? = null,
+  val isSyncing: Boolean = false,
+  val isSynced: Boolean = false,
+  val revision: Int = 0,
+)
+
 interface VynozaPushSyncSource {
+  val sessionSyncStatus: StateFlow<SessionSyncStatus>
+    get() = DEFAULT_SESSION_SYNC_STATUS
+
   suspend fun syncSession(userId: String)
   suspend fun syncSessionAndCheckValid(userId: String): Boolean {
     syncSession(userId)
@@ -63,6 +78,11 @@ interface VynozaPushSyncSource {
 
   suspend fun revokeDeviceSession(userId: String, targetInstallationId: String): Result<Unit> =
     Result.success(Unit)
+
+  companion object {
+    internal val DEFAULT_SESSION_SYNC_STATUS: StateFlow<SessionSyncStatus> =
+      MutableStateFlow(SessionSyncStatus(isSyncing = false, isSynced = true, revision = 1))
+  }
 }
 
 class VynozaPushSyncRepository(
@@ -74,6 +94,12 @@ class VynozaPushSyncRepository(
     FirebaseMessaging.getInstance().token.await()
   },
   private val appContext: Context? = null,
+  private val workerBaseUrl: String = BuildConfig.VYNOZA_PUSH_WORKER_URL,
+  private val currentUserIdProvider: () -> String? = { auth.currentUser?.uid },
+  private val idTokenProvider: suspend () -> String? = {
+    auth.currentUser?.getIdToken(false)?.await()?.token?.trim()
+  },
+  private val syncCloudPreferencesOnSession: Boolean = true,
 ) : VynozaPushSyncSource {
 
   constructor(context: Context) : this(
@@ -85,30 +111,86 @@ class VynozaPushSyncRepository(
     appContext = context.applicationContext,
   )
 
+  private val sessionSyncMutex = Mutex()
+  private var lastSyncedSessionKey: String? = null
+  private val _sessionSyncStatus =
+    MutableStateFlow(
+      SessionSyncStatus(
+        userId = auth.currentUser?.uid,
+        isSyncing = false,
+        isSynced = false,
+        revision = 0,
+      )
+    )
+  override val sessionSyncStatus: StateFlow<SessionSyncStatus> = _sessionSyncStatus.asStateFlow()
+
   override suspend fun syncSession(userId: String) {
     syncSessionAndCheckValid(userId)
   }
 
   override suspend fun syncSessionAndCheckValid(userId: String): Boolean {
-    if (auth.currentUser?.uid != userId) return true
-    flushPendingTokenRemovals(targetUserId = userId)
-    syncPreferencesFromCloud(userId)
-    val loginOutcome = reportDeviceLogin(userId)
-    if (loginOutcome is PushDispatchOutcome.PermanentFailure &&
-      loginOutcome.code in SESSION_INVALIDATION_CODES
-    ) {
-      return false
+    if (currentUserIdProvider() != userId) return true
+    return sessionSyncMutex.withLock {
+      if (currentUserIdProvider() != userId) return@withLock true
+      val installationId = runCatching { preferencesSource.getOrCreateInstallationId() }.getOrNull().orEmpty()
+      val sessionKey = "$userId:$installationId"
+      val currentStatus = _sessionSyncStatus.value
+      if (installationId.isNotBlank() && lastSyncedSessionKey == sessionKey && currentStatus.isSynced) {
+        flushPendingTokenRemovals(targetUserId = userId)
+        syncTokenForUser(userId)
+        return@withLock true
+      }
+
+      _sessionSyncStatus.value =
+        SessionSyncStatus(
+          userId = userId,
+          isSyncing = true,
+          isSynced = false,
+          revision = currentStatus.revision,
+        )
+
+      flushPendingTokenRemovals(targetUserId = userId)
+      val workerUrl = PushDispatchClient.resolveConfiguredWorkerUrl(workerBaseUrl)
+      val loginOutcome = if (workerUrl != null) reportDeviceLogin(userId) else PushDispatchOutcome.Success
+      if (loginOutcome is PushDispatchOutcome.PermanentFailure &&
+        loginOutcome.code in SESSION_INVALIDATION_CODES
+      ) {
+        lastSyncedSessionKey = null
+        _sessionSyncStatus.value =
+          SessionSyncStatus(
+            userId = null,
+            isSyncing = false,
+            isSynced = false,
+            revision = currentStatus.revision + 1,
+          )
+        return@withLock false
+      }
+
+      val succeeded = loginOutcome is PushDispatchOutcome.Success
+      if (succeeded && installationId.isNotBlank()) {
+        lastSyncedSessionKey = sessionKey
+      }
+      _sessionSyncStatus.value =
+        SessionSyncStatus(
+          userId = userId,
+          isSyncing = false,
+          isSynced = succeeded,
+          revision = currentStatus.revision + 1,
+        )
+      if (syncCloudPreferencesOnSession) {
+        syncPreferencesFromCloud(userId)
+      }
+      syncTokenForUser(userId)
+      true
     }
-    syncTokenForUser(userId)
-    return true
   }
 
   private suspend fun reportDeviceLogin(userId: String): PushDispatchOutcome? {
-    if (auth.currentUser?.uid != userId) return null
-    val workerUrl = PushDispatchClient.resolveConfiguredWorkerUrl(BuildConfig.VYNOZA_PUSH_WORKER_URL)
+    if (currentUserIdProvider() != userId) return null
+    val workerUrl = PushDispatchClient.resolveConfiguredWorkerUrl(workerBaseUrl)
       ?: return null
     return try {
-      val idToken = auth.currentUser?.getIdToken(false)?.await()?.token?.trim().orEmpty()
+      val idToken = idTokenProvider()?.trim().orEmpty()
       if (idToken.isBlank()) return null
       val installationId = preferencesSource.getOrCreateInstallationId()
       val deviceName = buildDeviceLabel()
@@ -178,6 +260,14 @@ class VynozaPushSyncRepository(
 
   override suspend fun removeCurrentDeviceToken(userId: String) {
     if (userId.isBlank() || auth.currentUser?.uid != userId) return
+    lastSyncedSessionKey = null
+    _sessionSyncStatus.value =
+      SessionSyncStatus(
+        userId = null,
+        isSyncing = false,
+        isSynced = false,
+        revision = _sessionSyncStatus.value.revision + 1,
+      )
     val installationId =
       runCatching { preferencesSource.getOrCreateInstallationId() }
         .getOrNull()

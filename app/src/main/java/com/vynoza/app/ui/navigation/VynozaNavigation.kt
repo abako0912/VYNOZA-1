@@ -689,7 +689,9 @@ internal fun VynozaMainShell(
                 viewModel(
                   key = "home_$currentUserId",
                   factory = viewModelFactory {
-                    initializer { HomeViewModel(videoSource, userSource, currentUserId) }
+                    initializer {
+                      HomeViewModel(videoSource, userSource, currentUserId, pushSyncSource)
+                    }
                   },
                 )
               HomeScreen(
@@ -710,7 +712,9 @@ internal fun VynozaMainShell(
                 viewModel(
                   key = "discover_$currentUserId",
                   factory = viewModelFactory {
-                    initializer { DiscoverViewModel(userSource, videoSource, currentUserId) }
+                    initializer {
+                      DiscoverViewModel(userSource, videoSource, currentUserId, pushSyncSource)
+                    }
                   },
                 )
               DiscoverScreen(
