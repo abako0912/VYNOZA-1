@@ -43,6 +43,8 @@ data class PublicProfileUiData(
   val currentUsername: String? = null,
   val canLoadMore: Boolean = false,
   val isLoadingMore: Boolean = false,
+  val currentUserProfile: UserPublicProfile? = null,
+  val creatorProfiles: Map<String, UserPublicProfile> = emptyMap(),
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -84,6 +86,7 @@ class PublicProfileViewModel(
       scope = viewModelScope,
       videoRepository = videoRepository,
       currentUserId = currentUserId,
+      userRepository = userRepository,
     )
   val commentsState: StateFlow<VideoCommentsUiState> = commentsDelegate.uiState
 
@@ -216,7 +219,8 @@ class PublicProfileViewModel(
         }
         likedIds to effectiveSaved.toSet()
       },
-    ) { (profileAndFollowers, videosAndLimit, isLoadingMore), socialBundle, (likedIds, savedIds) ->
+      userRepository.observeCachedProfiles(),
+    ) { (profileAndFollowers, videosAndLimit, isLoadingMore), socialBundle, (likedIds, savedIds), cachedProfiles ->
       @Suppress("UNCHECKED_CAST")
       val followingEdges = socialBundle[0] as List<com.vynoza.app.core.model.FollowEdge>
       val followOverride = socialBundle[1] as Boolean?
@@ -230,7 +234,8 @@ class PublicProfileViewModel(
       } else {
         val (videos, activeLimit) = videosAndLimit
         val isOwnProfile = targetUserId == currentUserId
-        val isBlocked = !isOwnProfile && blockedUsers.any { it.blockedUserId == targetUserId }
+        val blockedIds = blockedUsers.mapTo(mutableSetOf()) { it.blockedUserId }
+        val isBlocked = !isOwnProfile && targetUserId in blockedIds
         val persistedFollowing = !isBlocked && followingEdges.any { it.targetUserId == targetUserId }
         val effectiveFollowing = if (isOwnProfile || isBlocked) false else (followOverride ?: persistedFollowing)
         val isPrivateRestricted = !isOwnProfile && !isBlocked && profile.privateAccount && !persistedFollowing
@@ -243,6 +248,16 @@ class PublicProfileViewModel(
             profile.videosCount.coerceAtLeast(visibleVideos.size.toLong())
           }
         val effectiveFollowersCount = maxOf(profile.followersCount, followers.size.toLong())
+        val creatorProfilesMap =
+          cachedProfiles
+            .filterKeys { it !in blockedIds }
+            .toMutableMap()
+        if (myProfile != null) {
+          creatorProfilesMap[currentUserId] = myProfile
+        }
+        if (!isBlocked) {
+          creatorProfilesMap[profile.userId] = profile
+        }
 
         UiState.Success(
           PublicProfileUiData(
@@ -259,6 +274,8 @@ class PublicProfileViewModel(
             currentUsername = myProfile?.username,
             canLoadMore = canLoadMore,
             isLoadingMore = isLoadingMore,
+            currentUserProfile = myProfile,
+            creatorProfiles = creatorProfilesMap.toMap(),
           )
         )
       }
@@ -281,6 +298,7 @@ class PublicProfileViewModel(
 
   fun retry() {
     _actionError.value = null
+    userRepository.invalidateProfileCache(targetUserId)
     _refreshCounter.value += 1
   }
 

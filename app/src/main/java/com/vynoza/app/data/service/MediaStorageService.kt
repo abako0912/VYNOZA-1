@@ -296,11 +296,8 @@ class CloudinaryMediaStorageService(
     onProgress: (Float?) -> Unit,
   ): ImageUploadResult {
     val resolver = context.contentResolver
-    val mimeType = resolver.getType(uri)?.takeIf { it.startsWith("image/", ignoreCase = true) }
-      ?: "image/jpeg"
-    if (mimeType.lowercase() !in SUPPORTED_IMAGE_MIME_TYPES && !mimeType.startsWith("image/", ignoreCase = true)) {
-      return ImageUploadResult.Error("Please choose a valid JPEG, PNG, WebP, or HEIC image.")
-    }
+    val mimeType = resolveImageMimeType(resolver, uri)
+      ?: return ImageUploadResult.Error("Please choose a valid JPEG, PNG, WebP, or HEIC image.")
     val sizeBytes = resolveAssetLength(resolver, uri)
     if (sizeBytes != null && sizeBytes <= 0L) {
       return ImageUploadResult.Error("The selected image file is empty.")
@@ -310,7 +307,14 @@ class CloudinaryMediaStorageService(
     }
 
     val mediaType = mimeType.toMediaTypeOrNull() ?: "image/jpeg".toMediaType()
-    val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType)?.takeIf { it.isNotBlank() } ?: "jpg"
+    val ext =
+      when (mimeType.lowercase()) {
+        "image/png" -> "png"
+        "image/webp" -> "webp"
+        "image/heic" -> "heic"
+        "image/heif" -> "heif"
+        else -> MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType)?.takeIf { it.isNotBlank() } ?: "jpg"
+      }
     val fileBody =
       UriStreamingRequestBody(
         contentResolver = resolver,
@@ -320,31 +324,53 @@ class CloudinaryMediaStorageService(
         maxAllowedBytes = MAX_IMAGE_SIZE_BYTES,
         onProgress = onProgress,
       )
-    val multipartBody =
-      MultipartBody.Builder()
-        .setType(MultipartBody.FORM)
-        .addFormDataPart("upload_preset", CLOUDINARY_AVATAR_PRESET)
-        .addFormDataPart("folder", CLOUDINARY_AVATAR_FOLDER)
-        .addFormDataPart("file", "vynoza_avatar.$ext", fileBody)
-        .build()
-
     val request =
-      Request.Builder()
-        .url(imageUploadEndpoint)
-        .post(multipartBody)
-        .build()
+      buildUnsignedAvatarUploadRequest(
+        fileName = "vynoza_avatar.$ext",
+        fileBody = fileBody,
+      )
 
-    return when (val result = executeCall(request)) {
-      is VideoUploadResult.Success -> ImageUploadResult.Success(result.secureUrl, result.publicId)
-      is VideoUploadResult.Error -> {
-        val msg =
-          if (result.message.contains(CLOUDINARY_UPLOAD_PRESET)) {
-            "Cloudinary image preset '$CLOUDINARY_AVATAR_PRESET' must allow unsigned image uploads."
-          } else {
-            result.message
-          }
-        ImageUploadResult.Error(msg)
+    return try {
+      onProgress(if (sizeBytes != null && sizeBytes > 0L) 0f else null)
+      when (
+        val result =
+          executeCall(
+            request = request,
+            isAuthenticatedUpload = false,
+            expectedPreset = CLOUDINARY_AVATAR_PRESET,
+          )
+      ) {
+        is VideoUploadResult.Success -> ImageUploadResult.Success(result.secureUrl, result.publicId)
+        is VideoUploadResult.Error -> {
+          val lowerMsg = result.message.lowercase()
+          val isPresetIssue =
+            lowerMsg.contains("upload preset not found") ||
+              lowerMsg.contains("whitelisted") ||
+              lowerMsg.contains("unsigned") ||
+              lowerMsg.contains(CLOUDINARY_AVATAR_PRESET)
+          val msg =
+            if (isPresetIssue) {
+              "Cloudinary upload failed: Upload preset '$CLOUDINARY_AVATAR_PRESET' was not found or is not set to Unsigned for Image uploads in cloud '$CLOUDINARY_CLOUD_NAME'."
+            } else {
+              result.message
+            }
+          ImageUploadResult.Error(msg)
+        }
       }
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: UnknownHostException) {
+      ImageUploadResult.Error("No internet connection. Reconnect and try uploading again.")
+    } catch (e: SocketTimeoutException) {
+      ImageUploadResult.Error("Profile image upload timed out. Please try again.")
+    } catch (e: IOException) {
+      ImageUploadResult.Error(
+        e.message?.takeIf { it.isNotBlank() } ?: "Network error while uploading profile picture."
+      )
+    } catch (e: Exception) {
+      ImageUploadResult.Error(
+        e.localizedMessage ?: "Unexpected error while uploading profile picture to Cloudinary."
+      )
     }
   }
 
@@ -550,6 +576,7 @@ class CloudinaryMediaStorageService(
   private suspend fun executeCall(
     request: Request,
     isAuthenticatedUpload: Boolean = false,
+    expectedPreset: String = CLOUDINARY_UPLOAD_PRESET,
   ): VideoUploadResult =
     suspendCancellableCoroutine { continuation ->
       val call = client.newCall(request)
@@ -592,7 +619,14 @@ class CloudinaryMediaStorageService(
                   return
                 }
               if (continuation.isActive) {
-                continuation.resume(parseCloudinaryResponse(res.code, bodyText, isAuthenticatedUpload))
+                continuation.resume(
+                  parseCloudinaryResponse(
+                    statusCode = res.code,
+                    responseBody = bodyText,
+                    isAuthenticatedUpload = isAuthenticatedUpload,
+                    expectedPreset = expectedPreset,
+                  )
+                )
               }
             }
           }
@@ -614,6 +648,24 @@ class CloudinaryMediaStorageService(
 
     return Request.Builder()
       .url(uploadEndpoint)
+      .post(multipartBody)
+      .build()
+  }
+
+  internal fun buildUnsignedAvatarUploadRequest(
+    fileName: String,
+    fileBody: RequestBody,
+  ): Request {
+    val multipartBody =
+      MultipartBody.Builder()
+        .setType(MultipartBody.FORM)
+        .addFormDataPart("upload_preset", CLOUDINARY_AVATAR_PRESET)
+        .addFormDataPart("folder", CLOUDINARY_AVATAR_FOLDER)
+        .addFormDataPart("file", fileName, fileBody)
+        .build()
+
+    return Request.Builder()
+      .url(imageUploadEndpoint)
       .post(multipartBody)
       .build()
   }
@@ -683,6 +735,7 @@ class CloudinaryMediaStorageService(
       statusCode: Int,
       responseBody: String,
       isAuthenticatedUpload: Boolean = false,
+      expectedPreset: String = CLOUDINARY_UPLOAD_PRESET,
     ): VideoUploadResult {
       val json =
         try {
@@ -734,7 +787,7 @@ class CloudinaryMediaStorageService(
           cloudinaryMessage != null -> "Cloudinary upload failed ($statusCode): $cloudinaryMessage"
           statusCode == 400 -> "Cloudinary rejected the file or upload preset ($statusCode)."
           statusCode == 401 || statusCode == 403 ->
-            "Cloudinary upload preset '$CLOUDINARY_UPLOAD_PRESET' must allow unsigned uploads ($statusCode)."
+            "Cloudinary upload preset '$expectedPreset' must allow unsigned uploads ($statusCode)."
           statusCode == 413 -> "File exceeds Cloudinary's maximum upload size."
           statusCode in 500..599 -> "Cloudinary service is temporarily unavailable ($statusCode)."
           else -> "Upload failed with HTTP $statusCode."
@@ -750,6 +803,36 @@ class CloudinaryMediaStorageService(
       } catch (_: Exception) {
         null
       }
+    }
+
+    private fun resolveImageMimeType(contentResolver: ContentResolver, uri: Uri): String? {
+      val providerType = contentResolver.getType(uri)?.trim()?.takeIf { it.isNotEmpty() }
+      if (providerType != null &&
+        !providerType.equals("application/octet-stream", ignoreCase = true) &&
+        !providerType.equals("image/*", ignoreCase = true)
+      ) {
+        if (!providerType.startsWith("image/", ignoreCase = true)) {
+          return null
+        }
+        return providerType
+      }
+      val ext =
+        MimeTypeMap.getFileExtensionFromUrl(uri.toString()).lowercase().takeIf { it.isNotBlank() }
+      if (ext != null) {
+        val mapped =
+          when (ext) {
+            "jpg", "jpeg" -> "image/jpeg"
+            "png" -> "image/png"
+            "webp" -> "image/webp"
+            "heic" -> "image/heic"
+            "heif" -> "image/heif"
+            else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+          }
+        if (mapped != null) {
+          return if (mapped.startsWith("image/", ignoreCase = true)) mapped else null
+        }
+      }
+      return "image/jpeg"
     }
 
     private fun resolveVideoMimeType(contentResolver: ContentResolver, clip: LocalVideoClip): String? {

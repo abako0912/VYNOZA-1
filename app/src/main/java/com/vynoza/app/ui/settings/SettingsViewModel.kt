@@ -32,11 +32,13 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -533,10 +535,17 @@ class SettingsViewModel(
 
     viewModelScope.launch {
       try {
+        val previousAvatarUrl =
+          publicProfile.value?.avatarUrl
+            ?: repo.observeCachedProfiles().value[uid]?.avatarUrl
+            ?: withTimeoutOrNull(300L) { repo.observePublicProfile(uid).firstOrNull()?.avatarUrl }
         when (val upload = storage.uploadProfileImage(context, imageUri)) {
           is ImageUploadResult.Success -> {
             repo.updateAvatarUrl(uid, upload.secureUrl)
               .onSuccess {
+                AccountCacheCleaner.evictImageUrl(context, previousAvatarUrl)
+                AccountCacheCleaner.evictImageUrl(context, upload.secureUrl)
+                repo.invalidateProfileCache(uid)
                 _accountActionIsError.value = false
                 _accountActionMessage.value = "Profile picture updated."
                 onSuccess()
@@ -558,6 +567,14 @@ class SettingsViewModel(
   }
 
   fun removeAvatar(onSuccess: () -> Unit = {}) {
+    removeAvatarInternal(context = null, onSuccess = onSuccess)
+  }
+
+  fun removeAvatar(context: Context, onSuccess: () -> Unit = {}) {
+    removeAvatarInternal(context = context, onSuccess = onSuccess)
+  }
+
+  private fun removeAvatarInternal(context: Context?, onSuccess: () -> Unit) {
     val uid = uidOrNull ?: return
     val repo = userRepository ?: return
     if (_isAccountActionBusy.value) return
@@ -567,8 +584,16 @@ class SettingsViewModel(
 
     viewModelScope.launch {
       try {
+        val previousAvatarUrl =
+          publicProfile.value?.avatarUrl
+            ?: repo.observeCachedProfiles().value[uid]?.avatarUrl
+            ?: withTimeoutOrNull(300L) { repo.observePublicProfile(uid).firstOrNull()?.avatarUrl }
         repo.updateAvatarUrl(uid, null)
           .onSuccess {
+            if (context != null) {
+              AccountCacheCleaner.evictImageUrl(context, previousAvatarUrl)
+            }
+            repo.invalidateProfileCache(uid)
             _accountActionIsError.value = false
             _accountActionMessage.value = "Profile picture removed."
             onSuccess()
@@ -672,7 +697,7 @@ class SettingsViewModel(
                 _phoneVerificationState.value.copy(
                   isVerifyingCode = false,
                   isError = true,
-                  statusMessage = res.message,
+                  statusMessage = formatPhoneVerificationError(res.message),
                 )
             }
           }
@@ -684,7 +709,7 @@ class SettingsViewModel(
             pendingPhoneE164 = formattedE164,
             isSendingCode = false,
             isError = true,
-            statusMessage = errorMsg,
+            statusMessage = formatPhoneVerificationError(errorMsg),
           )
       },
     )
@@ -710,7 +735,7 @@ class SettingsViewModel(
             _phoneVerificationState.value.copy(
               isVerifyingCode = false,
               isError = true,
-              statusMessage = res.message,
+              statusMessage = formatPhoneVerificationError(res.message),
             )
         }
       }
@@ -1000,6 +1025,16 @@ class SettingsViewModel(
       if (combined.length !in 7..15) return null
       return "+$combined"
     }
+
+    fun formatPhoneVerificationError(rawMessage: String): String =
+      if (
+        rawMessage.contains("BILLING_NOT_ENABLED", ignoreCase = true) ||
+        rawMessage.contains("ERROR_BILLING_NOT_ENABLED", ignoreCase = true)
+      ) {
+        com.vynoza.app.data.service.FirebaseVynozaAuthService.BILLING_NOT_ENABLED_FRIENDLY_MESSAGE
+      } else {
+        rawMessage
+      }
 
     fun formatStorageBytes(bytes: Long): String {
       val safe = bytes.coerceAtLeast(0L)

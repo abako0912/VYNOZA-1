@@ -45,6 +45,7 @@ data class HomeFeedData(
   val followedUserIds: Set<String> = emptySet(),
   val creatorProfiles: Map<String, UserPublicProfile> = emptyMap(),
   val currentUsername: String? = null,
+  val currentUserProfile: UserPublicProfile? = null,
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -79,11 +80,15 @@ class HomeViewModel(
   val actorUserId: String
     get() = currentUserId
 
+  @Volatile private var lastRequestedAuthorIds: Set<String> = emptySet()
+  @Volatile private var lastVisibleAuthorIds: Set<String> = emptySet()
+
   private val commentsDelegate =
     VideoCommentsDelegate(
       scope = viewModelScope,
       videoRepository = videoRepository,
       currentUserId = currentUserId,
+      userRepository = userRepository,
     )
   val commentsState: StateFlow<VideoCommentsUiState> = commentsDelegate.uiState
 
@@ -132,9 +137,14 @@ class HomeViewModel(
             effectiveFollowed.toSet() to blockedIds
           },
           userRepository.observePublicProfile(currentUserId),
-          userRepository.observeDiscoverCreators(),
+          combine(
+            userRepository.observeDiscoverCreators(),
+            userRepository.observeCachedProfiles(),
+          ) { creators, cachedProfiles ->
+            creators to cachedProfiles
+          },
           combine(_selectedTab, _deepLinkedPinnedVideo) { tab, pinned -> tab to pinned },
-        ) { mediaBundle, (followedIds, blockedIds), myProfile, creators, (tab, pinnedVideo) ->
+        ) { mediaBundle, (followedIds, blockedIds), myProfile, (creators, cachedProfiles), (tab, pinnedVideo) ->
           @Suppress("UNCHECKED_CAST")
           val videos = mediaBundle[0] as List<VideoPost>
           @Suppress("UNCHECKED_CAST")
@@ -160,14 +170,43 @@ class HomeViewModel(
                   .filter { (it.authorId in followedIds || it.id == pinnedVideo?.id) && it.authorId !in blockedIds }
                   .sortedByDescending { it.createdAt?.seconds ?: 0L }
             }
+          val creatorProfilesMap =
+            creators
+              .filterNot { it.userId in blockedIds }
+              .associateBy { it.userId }
+              .toMutableMap()
+          cachedProfiles.forEach { (uid, profile) ->
+            if (uid !in blockedIds) {
+              creatorProfilesMap[uid] = profile
+            }
+          }
+          if (myProfile != null) {
+            creatorProfilesMap[currentUserId] = myProfile
+          }
+
+          val visibleAuthorIds =
+            filtered
+              .asSequence()
+              .map { it.authorId.trim() }
+              .filter { it.isNotEmpty() && it != currentUserId && it !in blockedIds }
+              .toSet()
+          lastVisibleAuthorIds = visibleAuthorIds
+          if (visibleAuthorIds.isNotEmpty() && visibleAuthorIds != lastRequestedAuthorIds) {
+            lastRequestedAuthorIds = visibleAuthorIds
+            viewModelScope.launch {
+              userRepository.prefetchPublicProfiles(visibleAuthorIds, forceRefresh = false)
+            }
+          }
+
           UiState.Success(
             HomeFeedData(
               videos = filtered,
               likedVideoIds = likedVideoIds,
               savedVideoIds = savedVideoIds,
               followedUserIds = followedIds,
-              creatorProfiles = creators.filterNot { it.userId in blockedIds }.associateBy { it.userId },
+              creatorProfiles = creatorProfilesMap.toMap(),
               currentUsername = myProfile?.username,
+              currentUserProfile = myProfile,
             )
           ) as UiState<HomeFeedData>
         }
@@ -191,8 +230,18 @@ class HomeViewModel(
         initialValue = UiState.Loading,
       )
 
+  fun refreshStaleAuthorProfiles(forceRefresh: Boolean = false) {
+    val targets = lastVisibleAuthorIds
+    if (targets.isEmpty()) return
+    viewModelScope.launch {
+      userRepository.prefetchPublicProfiles(targets, forceRefresh = forceRefresh)
+    }
+  }
+
   fun retry() {
     _actionError.value = null
+    lastRequestedAuthorIds = emptySet()
+    userRepository.invalidateProfileCache()
     viewModelScope.launch {
       pushSyncSource?.syncSessionAndCheckValid(currentUserId)
     }

@@ -268,7 +268,12 @@ class FirebaseVynozaAuthService(
         .setActivity(activity)
         .setCallbacks(callbacks)
         .build()
-    PhoneAuthProvider.verifyPhoneNumber(options)
+    try {
+      PhoneAuthProvider.verifyPhoneNumber(options)
+    } catch (e: Exception) {
+      Log.w(TAG, "Phone verification invocation failed", e)
+      onVerificationFailed(mapFirebaseAuthError(e, "Phone verification failed."))
+    }
   }
 
   override suspend fun updatePhoneWithCredential(credential: PhoneAuthCredential): AuthOperationResult {
@@ -314,33 +319,47 @@ class FirebaseVynozaAuthService(
     return value
   }
 
-  private fun mapFirebaseAuthError(exception: Exception, fallback: String): String {
-    if (exception is FirebaseAuthRecentLoginRequiredException) {
-      return "For your security, please re-enter your current password before making this change."
-    }
-    if (exception is FirebaseAuthException) {
-      return when (exception.errorCode) {
-        "ERROR_OPERATION_NOT_ALLOWED" ->
-          "This sign-in method is not enabled yet in Firebase Console (Authentication -> Sign-in method)."
-        "ERROR_INVALID_EMAIL" -> "Please enter a valid email address."
-        "ERROR_WRONG_PASSWORD", "ERROR_INVALID_CREDENTIAL" ->
-          "Incorrect email or password."
-        "ERROR_USER_NOT_FOUND" -> "No account exists for that email address."
-        "ERROR_EMAIL_ALREADY_IN_USE" -> "An account with this email already exists."
-        "ERROR_CREDENTIAL_ALREADY_IN_USE" -> "This phone number is already linked to another account."
-        "ERROR_INVALID_VERIFICATION_CODE" -> "The SMS verification code is incorrect."
-        "ERROR_SESSION_EXPIRED" -> "The verification code expired. Please request a new SMS code."
-        "ERROR_INVALID_PHONE_NUMBER" -> "Please enter a valid phone number including country code."
-        "ERROR_WEAK_PASSWORD" -> "Password must be at least 8 characters long."
-        "ERROR_USER_DISABLED" -> "This account has been disabled."
-        "ERROR_TOO_MANY_REQUESTS" -> "Too many attempts. Please wait a moment and try again."
-        else -> exception.localizedMessage ?: fallback
-      }
-    }
-    return exception.localizedMessage ?: fallback
-  }
-
-  private companion object {
+  internal companion object {
     const val TAG = "VynozaAuth"
+    const val BILLING_NOT_ENABLED_FRIENDLY_MESSAGE =
+      "SMS verification is temporarily unavailable because billing is not enabled for this Firebase project. Please try again later once SMS billing is configured."
+
+    internal fun mapFirebaseAuthError(exception: Exception, fallback: String): String {
+      if (exception is FirebaseAuthRecentLoginRequiredException) {
+        return "For your security, please re-enter your current password before making this change."
+      }
+      val authCode = (exception as? FirebaseAuthException)?.errorCode
+      val billingDisabled =
+        authCode.equals("ERROR_BILLING_NOT_ENABLED", ignoreCase = true) ||
+          generateSequence<Throwable>(exception) { it.cause }
+            .any { throwable ->
+              val msg = throwable.message.orEmpty()
+              msg.contains("BILLING_NOT_ENABLED", ignoreCase = true) ||
+                msg.contains("ERROR_BILLING_NOT_ENABLED", ignoreCase = true)
+            }
+      if (billingDisabled) {
+        return BILLING_NOT_ENABLED_FRIENDLY_MESSAGE
+      }
+      if (exception is FirebaseAuthException) {
+        return when (exception.errorCode) {
+          "ERROR_OPERATION_NOT_ALLOWED" ->
+            "This sign-in method is not enabled yet in Firebase Console (Authentication -> Sign-in method)."
+          "ERROR_INVALID_EMAIL" -> "Please enter a valid email address."
+          "ERROR_WRONG_PASSWORD", "ERROR_INVALID_CREDENTIAL" ->
+            "Incorrect email or password."
+          "ERROR_USER_NOT_FOUND" -> "No account exists for that email address."
+          "ERROR_EMAIL_ALREADY_IN_USE" -> "An account with this email already exists."
+          "ERROR_CREDENTIAL_ALREADY_IN_USE" -> "This phone number is already linked to another account."
+          "ERROR_INVALID_VERIFICATION_CODE" -> "The SMS verification code is incorrect."
+          "ERROR_SESSION_EXPIRED" -> "The verification code expired. Please request a new SMS code."
+          "ERROR_INVALID_PHONE_NUMBER" -> "Please enter a valid phone number including country code."
+          "ERROR_WEAK_PASSWORD" -> "Password must be at least 8 characters long."
+          "ERROR_USER_DISABLED" -> "This account has been disabled."
+          "ERROR_TOO_MANY_REQUESTS" -> "Too many attempts. Please wait a moment and try again."
+          else -> exception.localizedMessage ?: fallback
+        }
+      }
+      return exception.localizedMessage ?: fallback
+    }
   }
 }

@@ -56,7 +56,9 @@ import com.google.firebase.Timestamp
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.vynoza.app.R
 import com.vynoza.app.core.model.UiState
+import com.vynoza.app.core.model.UserPublicProfile
 import com.vynoza.app.core.model.VideoComment
+import com.vynoza.app.data.repository.VynozaUserSource
 import com.vynoza.app.data.repository.VynozaVideoSource
 import com.vynoza.app.ui.theme.VynozaBorderSubtle
 import com.vynoza.app.ui.theme.VynozaLavenderSoft
@@ -75,6 +77,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -88,6 +91,7 @@ data class VideoCommentsUiState(
   val replyingTo: VideoComment? = null,
   val draftText: String = "",
   val comments: List<VideoComment> = emptyList(),
+  val authorProfiles: Map<String, UserPublicProfile> = emptyMap(),
   val isLoading: Boolean = false,
   val loadError: String? = null,
   val actionError: String? = null,
@@ -100,6 +104,7 @@ class VideoCommentsDelegate(
   private val scope: CoroutineScope,
   private val videoRepository: VynozaVideoSource,
   private val currentUserId: String,
+  private val userRepository: VynozaUserSource? = null,
 ) {
   private val _activeVideoId = MutableStateFlow<String?>(null)
   private val _highlightedCommentId = MutableStateFlow<String?>(null)
@@ -110,6 +115,13 @@ class VideoCommentsDelegate(
   private val _deletingCommentIds = MutableStateFlow<Set<String>>(emptySet())
   private val _actionError = MutableStateFlow<String?>(null)
 
+  @Volatile private var forceRefreshNextCommentBatch: Boolean = false
+  @Volatile private var lastPrefetchedVideoId: String? = null
+  @Volatile private var lastPrefetchedAuthorIds: Set<String> = emptySet()
+
+  private val cachedAuthorProfiles: StateFlow<Map<String, UserPublicProfile>> =
+    userRepository?.observeCachedProfiles() ?: MutableStateFlow(emptyMap())
+
   private val commentsStreamState: StateFlow<UiState<List<VideoComment>>> =
     combine(_activeVideoId, _refreshCounter) { videoId, _ -> videoId }
       .flatMapLatest { videoId ->
@@ -118,6 +130,9 @@ class VideoCommentsDelegate(
         } else {
           videoRepository
             .observeVideoComments(videoId)
+            .onEach { comments ->
+              triggerCommentAuthorPrefetch(videoId, comments)
+            }
             .map<List<VideoComment>, UiState<List<VideoComment>>> { UiState.Success(it) }
             .onStart { emit(UiState.Loading) }
             .catch { error ->
@@ -144,17 +159,20 @@ class VideoCommentsDelegate(
       },
       _draftText,
       commentsStreamState,
-      _actionError,
+      combine(_actionError, cachedAuthorProfiles) { error, profiles ->
+        error to profiles
+      },
       combine(_isSubmitting, _deletingCommentIds) { submitting, deletingIds ->
         submitting to deletingIds
       },
-    ) { (activeVideoId, highlightedCommentId, replyingTo), draftText, streamState, actionError, (isSubmitting, deletingIds) ->
+    ) { (activeVideoId, highlightedCommentId, replyingTo), draftText, streamState, (actionError, authorProfiles), (isSubmitting, deletingIds) ->
       VideoCommentsUiState(
         activeVideoId = activeVideoId,
         highlightedCommentId = highlightedCommentId,
         replyingTo = replyingTo,
         draftText = draftText,
         comments = (streamState as? UiState.Success)?.data.orEmpty(),
+        authorProfiles = authorProfiles,
         isLoading = activeVideoId != null && streamState is UiState.Loading,
         loadError = (streamState as? UiState.Error)?.message,
         actionError = actionError,
@@ -167,11 +185,44 @@ class VideoCommentsDelegate(
       initialValue = VideoCommentsUiState(),
     )
 
+  private fun triggerCommentAuthorPrefetch(videoId: String, comments: List<VideoComment>) {
+    val repo = userRepository ?: return
+    val distinctAuthors =
+      comments
+        .asSequence()
+        .map { it.authorId.trim() }
+        .filter { it.isNotEmpty() }
+        .distinct()
+        .toList()
+    if (distinctAuthors.isEmpty()) return
+
+    val sameVideo = lastPrefetchedVideoId == videoId
+    val shouldForce = forceRefreshNextCommentBatch
+    val targets =
+      if (shouldForce || !sameVideo) {
+        distinctAuthors
+      } else {
+        distinctAuthors.filter { it !in lastPrefetchedAuthorIds }
+      }
+    if (targets.isEmpty()) return
+
+    forceRefreshNextCommentBatch = false
+    lastPrefetchedVideoId = videoId
+    lastPrefetchedAuthorIds =
+      if (sameVideo) lastPrefetchedAuthorIds + distinctAuthors else distinctAuthors.toSet()
+
+    scope.launch {
+      repo.prefetchPublicProfiles(targets, forceRefresh = shouldForce)
+    }
+  }
+
   fun openComments(videoId: String, highlightCommentId: String? = null) {
     if (videoId.isBlank()) return
     val cleanHighlight = highlightCommentId?.takeIf { it.isNotBlank() }
     _highlightedCommentId.value = cleanHighlight
     if (_activeVideoId.value != videoId) {
+      forceRefreshNextCommentBatch = true
+      lastPrefetchedAuthorIds = emptySet()
       _draftText.value = ""
       _replyingTo.value = null
       _actionError.value = null
@@ -185,6 +236,8 @@ class VideoCommentsDelegate(
     _replyingTo.value = null
     _draftText.value = ""
     _actionError.value = null
+    lastPrefetchedVideoId = null
+    lastPrefetchedAuthorIds = emptySet()
   }
 
   fun startReply(comment: VideoComment) {
@@ -197,6 +250,9 @@ class VideoCommentsDelegate(
   }
 
   fun retryLoad() {
+    forceRefreshNextCommentBatch = true
+    lastPrefetchedAuthorIds = emptySet()
+    userRepository?.invalidateProfileCache()
     _refreshCounter.value += 1
   }
 
@@ -300,6 +356,8 @@ fun CommentsBottomSheet(
   onOpenCreatorProfile: (String) -> Unit = {},
   onStartReply: (VideoComment) -> Unit = {},
   onCancelReply: () -> Unit = {},
+  currentUserProfile: UserPublicProfile? = null,
+  creatorProfiles: Map<String, UserPublicProfile> = emptyMap(),
 ) {
   val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
   val displayedCount =
@@ -437,18 +495,33 @@ fun CommentsBottomSheet(
               verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
               items(state.comments, key = { it.id }) { comment ->
+                val liveAuthorProfile =
+                  when {
+                    comment.authorId == currentUserId && currentUserProfile != null -> currentUserProfile
+                    else -> creatorProfiles[comment.authorId] ?: state.authorProfiles[comment.authorId]
+                  }
+                val displayComment =
+                  if (liveAuthorProfile != null) {
+                    comment.copy(
+                      authorAvatarUrl = liveAuthorProfile.avatarUrl,
+                      authorDisplayName = liveAuthorProfile.displayName.ifBlank { comment.authorDisplayName },
+                      authorUsername = liveAuthorProfile.username.ifBlank { comment.authorUsername },
+                    )
+                  } else {
+                    comment
+                  }
                 CommentItemRow(
-                  comment = comment,
-                  isOwnedByCurrentUser = comment.authorId == currentUserId,
-                  isHighlighted = comment.id == state.highlightedCommentId,
-                  isDeleting = comment.id in state.deletingCommentIds,
+                  comment = displayComment,
+                  isOwnedByCurrentUser = displayComment.authorId == currentUserId,
+                  isHighlighted = displayComment.id == state.highlightedCommentId,
+                  isDeleting = displayComment.id in state.deletingCommentIds,
                   onAuthorClick = {
-                    if (comment.authorId.isNotBlank()) {
-                      onOpenCreatorProfile(comment.authorId)
+                    if (displayComment.authorId.isNotBlank()) {
+                      onOpenCreatorProfile(displayComment.authorId)
                     }
                   },
-                  onReplyClick = { onStartReply(comment) },
-                  onDeleteClick = { onDeleteComment(comment) },
+                  onReplyClick = { onStartReply(displayComment) },
+                  onDeleteClick = { onDeleteComment(displayComment) },
                 )
               }
             }

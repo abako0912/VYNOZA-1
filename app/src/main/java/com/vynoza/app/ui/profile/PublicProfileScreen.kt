@@ -350,6 +350,8 @@ fun PublicProfileScreen(
                 onOpenCreatorProfile(authorId)
               }
             },
+            currentUserProfile = data.currentUserProfile,
+            creatorProfiles = data.creatorProfiles,
           )
         }
 
@@ -371,6 +373,8 @@ fun PublicProfileScreen(
                 viewModel.showActionError(shareVideoUnavailableMsg)
               }
             },
+            creatorAvatarUrl = profile.avatarUrl,
+            creatorDisplayName = profile.displayName,
             onResolvePlaybackMedia = viewModel::resolveVideoPlaybackMedia,
           )
         }
@@ -462,6 +466,11 @@ fun PublicProfileScreen(
                     commentCountTag = "public_profile_tile_comment_count_${video.id}",
                     likeCountTag = "public_profile_tile_like_count_${video.id}",
                     viewsCountTag = "public_profile_tile_views_count_${video.id}",
+                    creatorAvatarUrl = profile.avatarUrl,
+                    creatorDisplayName = profile.displayName,
+                    creatorUsername = profile.username,
+                    showCreatorBadge = true,
+                    avatarTag = "public_profile_video_avatar_${video.id}",
                     onResolvePlaybackMedia = viewModel::resolveVideoPlaybackMedia,
                   )
                 }

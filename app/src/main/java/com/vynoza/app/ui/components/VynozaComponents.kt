@@ -35,6 +35,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -49,6 +50,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.SemanticsPropertyKey
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -95,6 +97,8 @@ fun VynozaWordmark(modifier: Modifier = Modifier) {
   }
 }
 
+val VynozaAvatarUrlSemanticsKey = SemanticsPropertyKey<String?>("VynozaAvatarUrl")
+
 @Composable
 fun VynozaCreatorAvatar(
   displayName: String,
@@ -112,16 +116,19 @@ fun VynozaCreatorAvatar(
           colors = listOf(VynozaSurfaceHigh, VynozaPurplePrimary.copy(alpha = 0.45f))
         )
       )
-      .border(1.5.dp, VynozaPurpleBright.copy(alpha = 0.55f), CircleShape),
+      .border(1.5.dp, VynozaPurpleBright.copy(alpha = 0.55f), CircleShape)
+      .semantics { this[VynozaAvatarUrlSemanticsKey] = avatarUrl },
     contentAlignment = Alignment.Center,
   ) {
     if (!avatarUrl.isNullOrBlank()) {
-      AsyncImage(
-        model = avatarUrl,
-        contentDescription = "$displayName avatar",
-        contentScale = ContentScale.Crop,
-        modifier = Modifier.matchParentSize(),
-      )
+      key(avatarUrl) {
+        AsyncImage(
+          model = avatarUrl,
+          contentDescription = "$displayName avatar",
+          contentScale = ContentScale.Crop,
+          modifier = Modifier.matchParentSize(),
+        )
+      }
     } else {
       Text(
         text = initial,
@@ -283,6 +290,11 @@ fun VynozaVideoThumbnailTile(
   commentCountTag: String = "profile_tile_comment_count_${video.id}",
   likeCountTag: String = "profile_tile_like_count_${video.id}",
   viewsCountTag: String = "profile_tile_views_count_${video.id}",
+  creatorAvatarUrl: String? = null,
+  creatorDisplayName: String? = null,
+  creatorUsername: String? = null,
+  showCreatorBadge: Boolean = false,
+  avatarTag: String? = null,
   onResolvePlaybackMedia: (suspend (VideoPost) -> ProtectedPlaybackMedia?)? = null,
 ) {
   val hasPlayback = video.canAttemptPlayback()
@@ -392,9 +404,33 @@ fun VynozaVideoThumbnailTile(
       }
 
       Column(
-        modifier = Modifier.align(Alignment.BottomStart).padding(8.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
+        modifier = Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(8.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp),
       ) {
+        if (showCreatorBadge) {
+          val cleanHandle = creatorUsername?.trim()?.takeIf { it.isNotEmpty() } ?: video.authorUsername
+          val cleanDisplay = creatorDisplayName?.trim()?.takeIf { it.isNotEmpty() } ?: cleanHandle
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+          ) {
+            VynozaCreatorAvatar(
+              displayName = cleanDisplay,
+              avatarUrl = creatorAvatarUrl,
+              size = 18.dp,
+              modifier = if (avatarTag != null) Modifier.testTag(avatarTag) else Modifier,
+            )
+            if (cleanHandle.isNotBlank()) {
+              Text(
+                text = "@$cleanHandle",
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                color = VynozaLavenderSoft,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+          }
+        }
         video.viewsCount?.let { views ->
           Row(
             verticalAlignment = Alignment.CenterVertically,

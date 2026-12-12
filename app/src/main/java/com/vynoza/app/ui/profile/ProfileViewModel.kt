@@ -42,6 +42,7 @@ data class ProfileUiData(
   val savedVideos: List<VideoPost> = emptyList(),
   val likedVideoIds: Set<String> = emptySet(),
   val savedVideoIds: Set<String> = emptySet(),
+  val creatorProfiles: Map<String, UserPublicProfile> = emptyMap(),
 )
 
 data class EditProfileStatus(
@@ -78,11 +79,15 @@ class ProfileViewModel(
   val actorUserId: String
     get() = currentUserId
 
+  @Volatile private var lastRequestedSavedAuthorIds: Set<String> = emptySet()
+  @Volatile private var lastSavedAuthorIds: Set<String> = emptySet()
+
   private val commentsDelegate =
     VideoCommentsDelegate(
       scope = viewModelScope,
       videoRepository = videoRepository,
       currentUserId = currentUserId,
+      userRepository = userRepository,
     )
   val commentsState: StateFlow<VideoCommentsUiState> = commentsDelegate.uiState
 
@@ -103,7 +108,8 @@ class ProfileViewModel(
           combine(videoRepository.observeSavedVideoIds(currentUserId), extraSavedVideos) { ids, extras ->
             ids to extras
           },
-        ) { profileBundle, videos, likedVideoIds, (savedVideoIds, extras) ->
+          userRepository.observeCachedProfiles(),
+        ) { profileBundle, videos, likedVideoIds, (savedVideoIds, extras), cachedProfiles ->
           val profile = profileBundle[0] as UserPublicProfile?
           @Suppress("UNCHECKED_CAST")
           val followers = profileBundle[1] as List<com.vynoza.app.core.model.FollowerEdge>
@@ -124,6 +130,27 @@ class ProfileViewModel(
           }
 
           val resolvedSavedVideos = savedVideoIds.mapNotNull { knownById[it] }.filterNot { it.authorId in blockedIds }
+          val creatorProfilesMap =
+            cachedProfiles
+              .filterKeys { it !in blockedIds }
+              .toMutableMap()
+          if (profile != null) {
+            creatorProfilesMap[currentUserId] = profile
+          }
+          val savedAuthorIds =
+            resolvedSavedVideos
+              .asSequence()
+              .map { it.authorId.trim() }
+              .filter { it.isNotEmpty() && it != currentUserId && it !in blockedIds }
+              .toSet()
+          lastSavedAuthorIds = savedAuthorIds
+          if (savedAuthorIds.isNotEmpty() && savedAuthorIds != lastRequestedSavedAuthorIds) {
+            lastRequestedSavedAuthorIds = savedAuthorIds
+            viewModelScope.launch {
+              userRepository.prefetchPublicProfiles(savedAuthorIds, forceRefresh = false)
+            }
+          }
+
           val effectiveFollowersCount = maxOf(profile?.followersCount ?: 0L, followers.size.toLong())
           val effectiveFollowingCount = maxOf(profile?.followingCount ?: 0L, following.size.toLong())
           UiState.Success(
@@ -135,6 +162,7 @@ class ProfileViewModel(
               savedVideos = resolvedSavedVideos,
               likedVideoIds = likedVideoIds,
               savedVideoIds = savedVideoIds.toSet(),
+              creatorProfiles = creatorProfilesMap.toMap(),
             )
           ) as UiState<ProfileUiData>
         }
@@ -158,9 +186,19 @@ class ProfileViewModel(
         initialValue = UiState.Loading,
       )
 
+  fun refreshStaleAuthorProfiles(forceRefresh: Boolean = false) {
+    val targets = lastSavedAuthorIds
+    if (targets.isEmpty()) return
+    viewModelScope.launch {
+      userRepository.prefetchPublicProfiles(targets, forceRefresh = forceRefresh)
+    }
+  }
+
   fun retry() {
     _actionError.value = null
     attemptedExtraLookups.clear()
+    lastRequestedSavedAuthorIds = emptySet()
+    userRepository.invalidateProfileCache()
     _refreshCounter.value += 1
   }
 

@@ -11,6 +11,7 @@ import java.io.File
 object AccountCacheCleaner {
   val TRANSIENT_CACHE_DIRS = listOf("image_cache", "exoplayer", "studio", "videos", "templates")
 
+  @OptIn(coil.annotation.ExperimentalCoilApi::class)
   fun clearTransientMediaCaches(context: Context) {
     val appCtx = context.applicationContext
     runCatching {
@@ -25,6 +26,17 @@ object AccountCacheCleaner {
           runCatching { child.deleteRecursively() }
         }
       }
+    }
+  }
+
+  fun evictImageUrl(context: Context, imageUrl: String?) {
+    val cleanUrl = imageUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return
+    val appCtx = context.applicationContext
+    runCatching {
+      val loader = Coil.imageLoader(appCtx)
+      loader.memoryCache?.remove(coil.memory.MemoryCache.Key(cleanUrl))
+      @OptIn(coil.annotation.ExperimentalCoilApi::class)
+      loader.diskCache?.remove(cleanUrl)
     }
   }
 }

@@ -44,6 +44,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -108,6 +109,10 @@ fun ProfileScreen(
   val commentsState by viewModel.commentsState.collectAsStateWithLifecycle()
   var showEditDialog by remember { mutableStateOf(false) }
   var selectedVideoId by remember { mutableStateOf<String?>(null) }
+
+  LaunchedEffect(Unit) {
+    viewModel.refreshStaleAuthorProfiles()
+  }
 
   Column(
     modifier = modifier
@@ -179,6 +184,7 @@ fun ProfileScreen(
         val savedVideos = state.data.savedVideos
         val likedVideoIds = state.data.likedVideoIds
         val savedVideoIds = state.data.savedVideoIds
+        val creatorProfiles = state.data.creatorProfiles
         val allAvailableVideos = videos + savedVideos
         val selectedVideo = allAvailableVideos.firstOrNull { it.id == selectedVideoId }
 
@@ -254,12 +260,17 @@ fun ProfileScreen(
                 onOpenCreatorProfile(authorId)
               }
             },
+            currentUserProfile = profile,
+            creatorProfiles = creatorProfiles,
           )
         }
 
         if (selectedVideo != null && commentsState.activeVideoId == null) {
           val isLiked = selectedVideo.id in likedVideoIds
           val isSaved = selectedVideo.id in savedVideoIds
+          val selectedCreatorProfile =
+            creatorProfiles[selectedVideo.authorId]
+              ?: if (selectedVideo.authorId == viewModel.actorUserId) profile else null
           VynozaVideoPlayerDialog(
             post = selectedVideo,
             onDismiss = { selectedVideoId = null },
@@ -282,6 +293,8 @@ fun ProfileScreen(
                 onOpenCreatorProfile(authorId)
               }
             },
+            creatorAvatarUrl = selectedCreatorProfile?.avatarUrl,
+            creatorDisplayName = selectedCreatorProfile?.displayName ?: selectedVideo.authorUsername,
             onResolvePlaybackMedia = viewModel::resolveVideoPlaybackMedia,
           )
         }
@@ -335,6 +348,11 @@ fun ProfileScreen(
                         selectedVideoId = video.id
                       }
                     },
+                    creatorAvatarUrl = profile?.avatarUrl,
+                    creatorDisplayName = profile?.displayName ?: video.authorUsername,
+                    creatorUsername = profile?.username ?: video.authorUsername,
+                    showCreatorBadge = true,
+                    avatarTag = "profile_video_avatar_${video.id}",
                     onResolvePlaybackMedia = viewModel::resolveVideoPlaybackMedia,
                   )
                 }
@@ -354,8 +372,14 @@ fun ProfileScreen(
                 }
               } else {
                 items(savedVideos, key = { "saved_${it.id}" }) { video ->
+                  val savedCreatorProfile =
+                    creatorProfiles[video.authorId]
+                      ?: if (video.authorId == viewModel.actorUserId) profile else null
                   ProfileSavedVideoTile(
                     video = video,
+                    authorAvatarUrl = savedCreatorProfile?.avatarUrl,
+                    authorDisplayName = savedCreatorProfile?.displayName ?: video.authorUsername,
+                    authorUsername = savedCreatorProfile?.username?.ifBlank { video.authorUsername } ?: video.authorUsername,
                     isRemoving = video.id in savingVideoIds,
                     onRemoveClick = {
                       viewModel.toggleSave(video = video, currentlySaved = true)
@@ -410,6 +434,7 @@ private fun ProfileHeaderCard(
         displayName = profile?.displayName ?: "Vynoza",
         avatarUrl = profile?.avatarUrl,
         size = 72.dp,
+        modifier = Modifier.testTag("profile_header_avatar"),
       )
       Spacer(modifier = Modifier.height(10.dp))
       Text(
@@ -549,6 +574,9 @@ private fun ProfileContentTabItem(
 @Composable
 private fun ProfileSavedVideoTile(
   video: VideoPost,
+  authorAvatarUrl: String?,
+  authorDisplayName: String,
+  authorUsername: String,
   isRemoving: Boolean,
   onRemoveClick: () -> Unit,
   onClick: () -> Unit,
@@ -609,14 +637,28 @@ private fun ProfileSavedVideoTile(
         )
       }
 
-      Column(modifier = Modifier.align(Alignment.BottomStart)) {
-        Text(
-          text = "@${video.authorUsername}",
-          style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-          color = VynozaLavenderSoft,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-        )
+      Column(
+        modifier = Modifier.align(Alignment.BottomStart).fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+      ) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+          VynozaCreatorAvatar(
+            displayName = authorDisplayName,
+            avatarUrl = authorAvatarUrl,
+            size = 18.dp,
+            modifier = Modifier.testTag("profile_saved_avatar_${video.id}"),
+          )
+          Text(
+            text = "@$authorUsername",
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+            color = VynozaLavenderSoft,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
         Text(
           text = video.caption.ifBlank { "Saved clip" },
           style = MaterialTheme.typography.labelSmall,

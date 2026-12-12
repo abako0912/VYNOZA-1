@@ -41,6 +41,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -92,6 +93,10 @@ fun DiscoverScreen(
   val commentsState by viewModel.commentsState.collectAsStateWithLifecycle()
   var selectedVideoId by remember { mutableStateOf<String?>(null) }
 
+  LaunchedEffect(Unit) {
+    viewModel.refreshStaleAuthorProfiles()
+  }
+
   val successData = (discoverState as? UiState.Success)?.data
   val selectedVideo = successData?.videos?.firstOrNull { it.id == selectedVideoId }
   val activeCommentVideo = successData?.videos?.firstOrNull { it.id == commentsState.activeVideoId }
@@ -115,12 +120,17 @@ fun DiscoverScreen(
           onOpenCreatorProfile(authorId)
         }
       },
+      currentUserProfile = successData?.currentUserProfile,
+      creatorProfiles = successData?.creatorProfiles.orEmpty(),
     )
   }
 
   if (selectedVideo != null && commentsState.activeVideoId == null) {
     val isLiked = selectedVideo.id in successData.likedVideoIds
     val isSaved = selectedVideo.id in successData.savedVideoIds
+    val selectedCreatorProfile =
+      successData.creatorProfiles[selectedVideo.authorId]
+        ?: if (selectedVideo.authorId == viewModel.actorUserId) successData.currentUserProfile else null
     VynozaVideoPlayerDialog(
       post = selectedVideo,
       onDismiss = { selectedVideoId = null },
@@ -139,6 +149,8 @@ fun DiscoverScreen(
       onToggleSave = { viewModel.toggleSave(video = selectedVideo, currentlySaved = isSaved) },
       onShare = { launchVideoShareSheet(context, selectedVideo) },
       onOpenCreatorProfile = onOpenCreatorProfile,
+      creatorAvatarUrl = selectedCreatorProfile?.avatarUrl,
+      creatorDisplayName = selectedCreatorProfile?.displayName ?: selectedVideo.authorUsername,
       onResolvePlaybackMedia = viewModel::resolveVideoPlaybackMedia,
     )
   }
@@ -301,8 +313,13 @@ fun DiscoverScreen(
               items(data.videos, key = { "video_${it.id}" }) { video ->
                 val isLiked = video.id in data.likedVideoIds
                 val isLikeInFlight = video.id in likingVideoIds
+                val authorProfile =
+                  data.creatorProfiles[video.authorId]
+                    ?: if (video.authorId == viewModel.actorUserId) data.currentUserProfile else null
                 VideoResultCard(
                   video = video,
+                  authorAvatarUrl = authorProfile?.avatarUrl,
+                  authorDisplayName = authorProfile?.displayName ?: video.authorUsername,
                   isLiked = isLiked,
                   isLikeInFlight = isLikeInFlight,
                   onToggleLike = {
@@ -441,6 +458,8 @@ private fun CreatorResultRow(
 @Composable
 private fun VideoResultCard(
   video: VideoPost,
+  authorAvatarUrl: String?,
+  authorDisplayName: String,
   isLiked: Boolean,
   isLikeInFlight: Boolean,
   onToggleLike: () -> Unit,
@@ -473,17 +492,30 @@ private fun VideoResultCard(
         )
       }
       Column(modifier = Modifier.weight(1f)) {
-        Text(
-          text = "@${video.authorUsername}",
-          style = MaterialTheme.typography.labelLarge,
-          color = VynozaLavenderSoft,
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
           modifier =
             Modifier
               .clip(RoundedCornerShape(6.dp))
               .clickable(enabled = video.authorId.isNotBlank(), onClick = onOpenCreatorProfile)
               .padding(vertical = 4.dp, horizontal = 2.dp)
               .testTag("discover_video_author_${video.id}"),
-        )
+        ) {
+          VynozaCreatorAvatar(
+            displayName = authorDisplayName,
+            avatarUrl = authorAvatarUrl,
+            size = 20.dp,
+            modifier = Modifier.testTag("discover_video_avatar_${video.id}"),
+          )
+          Text(
+            text = "@${video.authorUsername}",
+            style = MaterialTheme.typography.labelLarge,
+            color = VynozaLavenderSoft,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
         Spacer(modifier = Modifier.height(4.dp))
         Text(
           text = video.caption.ifBlank { "Untitled clip" },

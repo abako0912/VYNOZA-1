@@ -112,8 +112,15 @@ fun HomeScreen(
     }
   }
 
+  LaunchedEffect(isScreenVisible) {
+    if (isScreenVisible) {
+      viewModel.refreshStaleAuthorProfiles()
+    }
+  }
+
+  val successFeedData = (feedState as? UiState.Success)?.data
   val activeCommentVideo =
-    (feedState as? UiState.Success)?.data?.videos?.firstOrNull {
+    successFeedData?.videos?.firstOrNull {
       it.id == commentsState.activeVideoId
     }
 
@@ -136,6 +143,8 @@ fun HomeScreen(
           onOpenCreatorProfile(authorId)
         }
       },
+      currentUserProfile = successFeedData?.currentUserProfile,
+      creatorProfiles = successFeedData?.creatorProfiles.orEmpty(),
     )
   }
 
@@ -208,8 +217,9 @@ fun HomeScreen(
             modifier = Modifier.fillMaxSize().testTag("home_vertical_feed"),
           ) { page ->
             val post = videos[page]
-            val creatorProfile = data.creatorProfiles[post.authorId]
             val isOwnVideo = post.authorId == viewModel.actorUserId
+            val creatorProfile =
+              data.creatorProfiles[post.authorId] ?: if (isOwnVideo) data.currentUserProfile else null
             val isFollowingCreator = post.authorId in data.followedUserIds
             val isFollowInFlight = post.authorId in followingUserIds
             val isLiked = post.id in data.likedVideoIds

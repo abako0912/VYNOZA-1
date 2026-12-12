@@ -388,6 +388,7 @@ internal fun VynozaMainShell(
     val previousUserId = runCatching { resolvedPreferencesSource.getLastActiveUserId() }.getOrNull()
     if (!previousUserId.isNullOrBlank() && previousUserId != currentUserId) {
       AccountCacheCleaner.clearTransientMediaCaches(appContext)
+      userSource.invalidateProfileCache()
     }
     runCatching { resolvedPreferencesSource.setLastActiveUserId(currentUserId) }
   }
@@ -397,6 +398,7 @@ internal fun VynozaMainShell(
   }
 
   fun performCleanSignOut() {
+    userSource.invalidateProfileCache()
     if (pushSyncSource == null) {
       AccountCacheCleaner.clearTransientMediaCaches(appContext)
       authService.signOut()

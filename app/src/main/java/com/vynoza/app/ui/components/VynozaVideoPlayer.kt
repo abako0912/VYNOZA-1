@@ -292,6 +292,8 @@ fun VynozaVideoPlayerDialog(
   onToggleSave: (() -> Unit)? = null,
   onShare: (() -> Unit)? = null,
   onOpenCreatorProfile: ((String) -> Unit)? = null,
+  creatorAvatarUrl: String? = null,
+  creatorDisplayName: String? = null,
   onResolvePlaybackMedia: (suspend (VideoPost) -> ProtectedPlaybackMedia?)? = null,
 ) {
   val directUrl =
@@ -344,20 +346,39 @@ fun VynozaVideoPlayerDialog(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
           ) {
-            Text(
-              text = "@${post.authorUsername}",
-              style = MaterialTheme.typography.titleMedium,
-              color = VynozaLavenderSoft,
-              modifier =
-                Modifier
-                  .clip(RoundedCornerShape(8.dp))
-                  .clickable(enabled = onOpenCreatorProfile != null && post.authorId.isNotBlank()) {
-                    onDismiss()
-                    onOpenCreatorProfile?.invoke(post.authorId)
-                  }
-                  .padding(vertical = 4.dp, horizontal = 4.dp)
-                  .testTag("player_dialog_author_${post.id}"),
-            )
+            Row(
+              modifier = Modifier.weight(1f),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              VynozaCreatorAvatar(
+                displayName = creatorDisplayName?.takeIf { it.isNotBlank() } ?: post.authorUsername,
+                avatarUrl = creatorAvatarUrl,
+                size = 28.dp,
+                modifier =
+                  Modifier
+                    .clip(CircleShape)
+                    .clickable(enabled = onOpenCreatorProfile != null && post.authorId.isNotBlank()) {
+                      onDismiss()
+                      onOpenCreatorProfile?.invoke(post.authorId)
+                    }
+                    .testTag("player_dialog_avatar_${post.id}"),
+              )
+              Text(
+                text = "@${post.authorUsername}",
+                style = MaterialTheme.typography.titleMedium,
+                color = VynozaLavenderSoft,
+                modifier =
+                  Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(enabled = onOpenCreatorProfile != null && post.authorId.isNotBlank()) {
+                      onDismiss()
+                      onOpenCreatorProfile?.invoke(post.authorId)
+                    }
+                    .padding(vertical = 4.dp, horizontal = 4.dp)
+                    .testTag("player_dialog_author_${post.id}"),
+              )
+            }
             IconButton(onClick = onDismiss) {
               Icon(
                 imageVector = Icons.Rounded.Close,

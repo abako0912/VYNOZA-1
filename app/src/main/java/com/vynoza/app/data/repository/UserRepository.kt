@@ -27,11 +27,20 @@ import com.vynoza.app.push.PushNotificationDispatchRequest
 import com.vynoza.app.push.SessionSyncStatus
 import com.vynoza.app.push.WorkManagerPushDispatchScheduler
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.filter
@@ -42,9 +51,13 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.ConcurrentHashMap
 
 interface VynozaUserSource {
   fun observePublicProfile(userId: String): Flow<UserPublicProfile?>
+  fun observeCachedProfiles(): StateFlow<Map<String, UserPublicProfile>> = EMPTY_PROFILE_CACHE
+  suspend fun prefetchPublicProfiles(userIds: Collection<String>, forceRefresh: Boolean = false) {}
+  fun invalidateProfileCache(userId: String? = null) {}
   fun observePrivateAccount(userId: String): Flow<UserPrivateAccount?> = flowOf(null)
   fun observeDiscoverCreators(): Flow<List<UserPublicProfile>>
   fun observeFollowing(userId: String): Flow<List<FollowEdge>>
@@ -94,6 +107,11 @@ interface VynozaUserSource {
   ): Result<Unit>
 
   suspend fun unfollowCreator(currentUserId: String, targetUserId: String): Result<Unit>
+
+  private companion object {
+    val EMPTY_PROFILE_CACHE: StateFlow<Map<String, UserPublicProfile>> =
+      MutableStateFlow(emptyMap())
+  }
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -121,9 +139,124 @@ class UserRepository(
     },
   )
 
+  private data class CachedProfileEntry(
+    val profile: UserPublicProfile,
+    val fetchedAtMs: Long,
+  )
+
+  private val profileCache = ConcurrentHashMap<String, CachedProfileEntry>()
+  private val _cachedProfilesFlow = MutableStateFlow<Map<String, UserPublicProfile>>(emptyMap())
+  private val _discoverRefreshTrigger = MutableStateFlow(0)
+  private val profileFetchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private val inFlightProfileFetches = ConcurrentHashMap<String, Deferred<UserPublicProfile?>>()
+  private val missingOrBlockedCooldown = ConcurrentHashMap<String, Long>()
+
   private fun requireUserId(): String =
     currentUserIdProvider()
       ?: throw IllegalStateException("User must be signed in before accessing Firestore.")
+
+  override fun observeCachedProfiles(): StateFlow<Map<String, UserPublicProfile>> =
+    _cachedProfilesFlow.asStateFlow()
+
+  override fun invalidateProfileCache(userId: String?) {
+    val target = userId?.trim()?.takeIf { it.isNotEmpty() }
+    if (target != null) {
+      profileCache[target]?.let { existing ->
+        profileCache[target] = existing.copy(fetchedAtMs = 0L)
+      }
+      missingOrBlockedCooldown.remove(target)
+    } else {
+      profileCache.keys.toList().forEach { key ->
+        profileCache[key]?.let { existing ->
+          profileCache[key] = existing.copy(fetchedAtMs = 0L)
+        }
+      }
+      missingOrBlockedCooldown.clear()
+    }
+    _discoverRefreshTrigger.value += 1
+  }
+
+  private fun cacheProfiles(profiles: List<UserPublicProfile>, fetchedAtMs: Long = System.currentTimeMillis()) {
+    if (profiles.isEmpty()) return
+    var changed = false
+    profiles.forEach { profile ->
+      val key = profile.userId.ifBlank { profile.id }.trim()
+      if (key.isBlank()) return@forEach
+      missingOrBlockedCooldown.remove(key)
+      val normalized =
+        if (profile.userId == key && profile.id == key) profile
+        else profile.copy(id = key, userId = key)
+      val previous = profileCache[key]
+      if (previous?.profile != normalized || previous.fetchedAtMs < fetchedAtMs) {
+        profileCache[key] = CachedProfileEntry(profile = normalized, fetchedAtMs = fetchedAtMs)
+        changed = true
+      }
+    }
+    if (changed) {
+      _cachedProfilesFlow.value =
+        profileCache.entries.associate { (k, v) -> k to v.profile }
+    }
+  }
+
+  override suspend fun prefetchPublicProfiles(
+    userIds: Collection<String>,
+    forceRefresh: Boolean,
+  ) {
+    if (currentUserIdProvider().isNullOrBlank() || userIds.isEmpty()) return
+    val now = System.currentTimeMillis()
+    val candidates =
+      userIds
+        .asSequence()
+        .map { it.trim() }
+        .filter { it.isNotBlank() && PROFILE_ID_REGEX.matches(it) }
+        .distinct()
+        .filter { id ->
+          val cached = profileCache[id]
+          val blockedUntil = missingOrBlockedCooldown[id] ?: 0L
+          val cacheFresh = cached != null && (now - cached.fetchedAtMs) < PROFILE_CACHE_TTL_MS
+          val inCooldown = (now - blockedUntil) < MISSING_PROFILE_COOLDOWN_MS
+          forceRefresh || (!cacheFresh && !inCooldown)
+        }
+        .take(MAX_PREFETCH_BATCH_SIZE)
+        .toList()
+    if (candidates.isEmpty()) return
+
+    val fetchedProfiles = mutableListOf<UserPublicProfile>()
+    val tasks =
+      candidates.map { targetId ->
+        val deferred =
+          inFlightProfileFetches.computeIfAbsent(targetId) {
+            profileFetchScope.async {
+              try {
+                val snap = db.collection("users_public").document(targetId).get().await()
+                if (snap.exists()) {
+                  snap.toObject(
+                    UserPublicProfile::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+                  )
+                } else {
+                  missingOrBlockedCooldown[targetId] = System.currentTimeMillis()
+                  null
+                }
+              } catch (e: CancellationException) {
+                throw e
+              } catch (_: Exception) {
+                missingOrBlockedCooldown[targetId] = System.currentTimeMillis()
+                null
+              } finally {
+                inFlightProfileFetches.remove(targetId)
+              }
+            }
+          }
+        targetId to deferred
+      }
+    tasks.forEach { (_, deferred) ->
+      deferred.await()?.let { fetchedProfiles.add(it) }
+    }
+    if (fetchedProfiles.isNotEmpty()) {
+      cacheProfiles(fetchedProfiles, fetchedAtMs = System.currentTimeMillis())
+    }
+  }
 
   suspend fun ensureUserInitialized(
     userId: String,
@@ -206,7 +339,9 @@ class UserRepository(
             snapshot.toObject(
               UserPublicProfile::class.java,
               DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
-            )
+            )?.also { loaded ->
+              cacheProfiles(listOf(loaded))
+            }
           } else {
             null
           }
@@ -250,8 +385,10 @@ class UserRepository(
         ?.distinctUntilChangedBy { status -> "${status.userId}:${status.revision}" }
         ?: flowOf(null)
 
-    return syncTriggerFlow
-      .flatMapLatest { status ->
+    return combine(syncTriggerFlow, _discoverRefreshTrigger) { status, refreshRev ->
+      status to refreshRev
+    }
+      .flatMapLatest { (status, _) ->
         flow {
           val uid = requireUserId()
           if (status != null && status.userId != uid) {
@@ -262,7 +399,17 @@ class UserRepository(
             withTimeoutOrNull(WORKER_DISCOVERY_TIMEOUT_MILLIS) {
               fetchDiscoverCreatorsFromWorker(uid)
             }
+          if (!creators.isNullOrEmpty()) {
+            cacheProfiles(creators)
+          }
           emit(creators ?: emptyList())
+        }
+      }
+      .combine(_cachedProfilesFlow) { creators, cachedMap ->
+        if (creators.isEmpty()) {
+          emptyList()
+        } else {
+          creators.map { creator -> cachedMap[creator.userId] ?: creator }
         }
       }
       .onStart { emit(emptyList()) }
@@ -494,6 +641,16 @@ class UserRepository(
           )
         )
         .await()
+      val updatedCached =
+        profileCache[uid]?.profile?.copy(
+          displayName = trimmedDisplay,
+          username = normalizedUsername,
+          bio = trimmedBio,
+        )
+      if (updatedCached != null) {
+        cacheProfiles(listOf(updatedCached))
+      }
+      _discoverRefreshTrigger.value += 1
       Result.success(Unit)
     } catch (e: CancellationException) {
       throw e
@@ -521,6 +678,14 @@ class UserRepository(
           "updatedAt" to FieldValue.serverTimestamp(),
         )
       db.collection("users_public").document(uid).update(payload).await()
+
+      val existingCached = profileCache[uid]?.profile
+      if (existingCached != null) {
+        cacheProfiles(listOf(existingCached.copy(avatarUrl = cleanUrl)))
+      } else {
+        invalidateProfileCache(uid)
+      }
+      _discoverRefreshTrigger.value += 1
 
       runCatching {
         val parsed = cleanUrl?.let { android.net.Uri.parse(it) }
@@ -721,6 +886,11 @@ class UserRepository(
           }
         }
       }.await()
+      profileCache.remove(target.userId)
+      missingOrBlockedCooldown[target.userId] = System.currentTimeMillis()
+      _cachedProfilesFlow.value =
+        profileCache.entries.associate { (k, v) -> k to v.profile }
+      _discoverRefreshTrigger.value += 1
       Result.success(Unit)
     } catch (e: CancellationException) {
       throw e
@@ -793,7 +963,7 @@ class UserRepository(
       if (creatorId != uid && !canInteractWithUser(creatorId)) {
         return Result.success(null)
       }
-      Result.success(
+      val resolvedProfile =
         UserPublicProfile(
           id = creatorId,
           userId = creatorId,
@@ -807,7 +977,8 @@ class UserRepository(
           followingCount = obj.optLong("followingCount", 0L),
           videosCount = obj.optLong("videosCount", 0L),
         )
-      )
+      cacheProfiles(listOf(resolvedProfile))
+      Result.success(resolvedProfile)
     } catch (e: CancellationException) {
       throw e
     } catch (_: Exception) {
@@ -1054,6 +1225,10 @@ class UserRepository(
 
   companion object {
     private const val WORKER_DISCOVERY_TIMEOUT_MILLIS = 8000L
+    private const val PROFILE_CACHE_TTL_MS = 30_000L
+    private const val MISSING_PROFILE_COOLDOWN_MS = 60_000L
+    private const val MAX_PREFETCH_BATCH_SIZE = 30
+    private val PROFILE_ID_REGEX = Regex("^[a-zA-Z0-9_\\-]{1,128}$")
     private val USERNAME_REGEX = Regex("^[a-z0-9_.]+$")
     private val DOB_REGEX = Regex("^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
     private val E164_PHONE_REGEX = Regex("^\\+[1-9][0-9]{6,14}$")

@@ -42,6 +42,8 @@ data class DiscoverData(
   val likedVideoIds: Set<String> = emptySet(),
   val savedVideoIds: Set<String> = emptySet(),
   val currentUsername: String = "vynoza_user",
+  val currentUserProfile: UserPublicProfile? = null,
+  val creatorProfiles: Map<String, UserPublicProfile> = emptyMap(),
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -77,11 +79,15 @@ class DiscoverViewModel(
   val actorUserId: String
     get() = currentUserId
 
+  @Volatile private var lastRequestedAuthorIds: Set<String> = emptySet()
+  @Volatile private var lastVisibleAuthorIds: Set<String> = emptySet()
+
   private val commentsDelegate =
     VideoCommentsDelegate(
       scope = viewModelScope,
       videoRepository = videoRepository,
       currentUserId = currentUserId,
+      userRepository = userRepository,
     )
   val commentsState: StateFlow<VideoCommentsUiState> = commentsDelegate.uiState
 
@@ -89,7 +95,12 @@ class DiscoverViewModel(
     _refreshCounter
       .flatMapLatest {
         combine(
-          userRepository.observeDiscoverCreators(),
+          combine(
+            userRepository.observeDiscoverCreators(),
+            userRepository.observeCachedProfiles(),
+          ) { creators, cachedProfiles ->
+            creators to cachedProfiles
+          },
           videoRepository.observePublicFeed(),
           combine(
             userRepository.observeFollowing(currentUserId),
@@ -111,7 +122,7 @@ class DiscoverViewModel(
           ) { likedIds, savedIds, q, f ->
             listOf(likedIds, savedIds.toSet(), q, f)
           },
-        ) { creators, videos, (effectiveFollowedIds, blockedIds), myProfile, combinedExtras ->
+        ) { (creators, cachedProfiles), videos, (effectiveFollowedIds, blockedIds), myProfile, combinedExtras ->
           @Suppress("UNCHECKED_CAST")
           val likedVideoIds = combinedExtras[0] as Set<String>
           @Suppress("UNCHECKED_CAST")
@@ -119,11 +130,12 @@ class DiscoverViewModel(
           val query = combinedExtras[2] as String
           val activeFilter = combinedExtras[3] as DiscoverFilter
           val normalizedQuery = query.trim().lowercase()
+          val overlaidCreators = creators.map { creator -> cachedProfiles[creator.userId] ?: creator }
           val filteredCreators =
             if (activeFilter == DiscoverFilter.VIDEOS) {
               emptyList()
             } else {
-              creators
+              overlaidCreators
                 .filter { it.userId != currentUserId && it.userId !in blockedIds }
                 .filter { creator ->
                   normalizedQuery.isEmpty() ||
@@ -146,6 +158,34 @@ class DiscoverViewModel(
                 }
             }
 
+          val creatorProfilesMap =
+            overlaidCreators
+              .filterNot { it.userId in blockedIds }
+              .associateBy { it.userId }
+              .toMutableMap()
+          cachedProfiles.forEach { (uid, profile) ->
+            if (uid !in blockedIds) {
+              creatorProfilesMap[uid] = profile
+            }
+          }
+          if (myProfile != null) {
+            creatorProfilesMap[currentUserId] = myProfile
+          }
+
+          val visibleAuthorIds =
+            filteredVideos
+              .asSequence()
+              .map { it.authorId.trim() }
+              .filter { it.isNotEmpty() && it != currentUserId && it !in blockedIds }
+              .toSet()
+          lastVisibleAuthorIds = visibleAuthorIds
+          if (visibleAuthorIds.isNotEmpty() && visibleAuthorIds != lastRequestedAuthorIds) {
+            lastRequestedAuthorIds = visibleAuthorIds
+            viewModelScope.launch {
+              userRepository.prefetchPublicProfiles(visibleAuthorIds, forceRefresh = false)
+            }
+          }
+
           UiState.Success(
             DiscoverData(
               creators = filteredCreators,
@@ -154,6 +194,8 @@ class DiscoverViewModel(
               likedVideoIds = likedVideoIds,
               savedVideoIds = savedVideoIds,
               currentUsername = myProfile?.username ?: "vynoza_user",
+              currentUserProfile = myProfile,
+              creatorProfiles = creatorProfilesMap.toMap(),
             )
           ) as UiState<DiscoverData>
         }
@@ -177,8 +219,18 @@ class DiscoverViewModel(
         initialValue = UiState.Loading,
       )
 
+  fun refreshStaleAuthorProfiles(forceRefresh: Boolean = false) {
+    val targets = lastVisibleAuthorIds
+    if (targets.isEmpty()) return
+    viewModelScope.launch {
+      userRepository.prefetchPublicProfiles(targets, forceRefresh = forceRefresh)
+    }
+  }
+
   fun retry() {
     _actionError.value = null
+    lastRequestedAuthorIds = emptySet()
+    userRepository.invalidateProfileCache()
     viewModelScope.launch {
       pushSyncSource?.syncSessionAndCheckValid(currentUserId)
     }

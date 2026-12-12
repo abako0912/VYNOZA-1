@@ -288,7 +288,7 @@ fun SettingsScreen(
         onRefreshEmailVerification = settingsViewModel::refreshAfterEmailVerification,
         onChangePassword = settingsViewModel::changePassword,
         onUploadAvatar = settingsViewModel::uploadAndSaveAvatar,
-        onRemoveAvatar = settingsViewModel::removeAvatar,
+        onRemoveAvatar = { onDone -> settingsViewModel.removeAvatar(context, onDone) },
         onUpdateDob = settingsViewModel::updateDateOfBirth,
         onStartPhoneOtp = settingsViewModel::startPhoneVerification,
         onSubmitPhoneOtp = settingsViewModel::submitPhoneOtpCode,
