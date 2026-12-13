@@ -56,12 +56,29 @@ object AudiusLicenseEvaluator {
 
     val attribution = formatAttribution(track)
     if (!track.isStreamable || track.streamUrl.isBlank()) {
+      val sourceName =
+        if (track.source == com.vynoza.app.core.studio.MusicSource.VYNOZA_LIBRARY) {
+          "VYNOZA Library"
+        } else {
+          "Audius"
+        }
       return MusicLicenseDecision(
         eligibility = MusicEmbedEligibility.BLOCKED_STREAM_RESTRICTED,
         canEmbed = false,
         badgeLabel = "Restricted",
         explanation =
-          "This track's streaming is restricted by the artist on Audius and cannot be previewed or mixed.",
+          "This track's streaming is unavailable on $sourceName and cannot be previewed or mixed.",
+        attributionText = attribution,
+      )
+    }
+
+    if (track.source == com.vynoza.app.core.studio.MusicSource.VYNOZA_LIBRARY) {
+      return MusicLicenseDecision(
+        eligibility = MusicEmbedEligibility.ELIGIBLE,
+        canEmbed = true,
+        badgeLabel = "VYNOZA • Mix OK",
+        explanation =
+          "Included in the VYNOZA Music Library for Creator Studio previewing, trimming, and video export.",
         attributionText = attribution,
       )
     }

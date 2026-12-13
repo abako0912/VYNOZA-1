@@ -53,7 +53,9 @@ class MediaExtractorWaveformSampler(
       val headers =
         buildMap {
           put("User-Agent", "VYNOZA-Android")
-          AudiusMusicRepository.sanitizeApiKey(apiKey)?.let { put("x-api-key", it) }
+          if (AudiusMusicRepository.isAudiusHost(streamUrl)) {
+            AudiusMusicRepository.sanitizeApiKey(apiKey)?.let { put("x-api-key", it) }
+          }
         }
       extractor.setDataSource(streamUrl, headers)
       var audioTrackIndex = -1

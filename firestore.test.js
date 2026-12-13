@@ -2619,3 +2619,175 @@ test("Multi-mention 3-user comment transaction stays under 1000-expression limit
   await assertSucceeds(bobDb.collection("videos").where("authorId", "==", "orphan_author").where("visibility", "==", "public").get());
   await assertSucceeds(aliceDb.collection("users").doc("orphan_author").collection("followers").get());
 });
+
+test("VYNOZA Music Library (/music_tracks & /library_admins): public published reads, draft privacy, and owner-only writes", async () => {
+  const OWNER_UID = "owner_library_uid";
+  const CLAIM_OWNER_UID = "owner_claim_uid";
+  const now = new Date(Date.now() - 2000);
+  const validHash = "b".repeat(64);
+  const validUrl = "https://res.cloudinary.com/idkq3e9l/video/upload/v1/vynoza/music/vyz_pub_1.mp3";
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("library_admins").doc(OWNER_UID).set({
+      enabled: true,
+      createdAt: now,
+    });
+    await ctx.firestore().collection("music_tracks").doc("vyz_pub_1").set({
+      trackId: "vyz_pub_1",
+      title: "Public Anthem",
+      artistName: "VYNOZA Sound",
+      genre: "Electronic",
+      mood: "Energetic",
+      durationSeconds: 120,
+      fileSizeBytes: 3_000_000,
+      mimeType: "audio/mpeg",
+      sha256: validHash,
+      streamUrl: validUrl,
+      cloudinaryPublicId: "vynoza/music/vyz_pub_1",
+      published: true,
+      playCount: 15,
+      uploadedByUid: OWNER_UID,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await ctx.firestore().collection("music_tracks").doc("vyz_draft_1").set({
+      trackId: "vyz_draft_1",
+      title: "Secret Draft",
+      artistName: "VYNOZA Sound",
+      genre: "Hip-Hop/Rap",
+      mood: "Dark",
+      durationSeconds: 90,
+      fileSizeBytes: 2_500_000,
+      mimeType: "audio/mpeg",
+      sha256: "c".repeat(64),
+      streamUrl: "https://res.cloudinary.com/idkq3e9l/video/upload/v1/vynoza/music/vyz_draft_1.mp3",
+      cloudinaryPublicId: "vynoza/music/vyz_draft_1",
+      published: false,
+      playCount: 0,
+      uploadedByUid: OWNER_UID,
+      createdAt: now,
+      updatedAt: now,
+    });
+  });
+
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const ownerDb = testEnv.authenticatedContext(OWNER_UID).firestore();
+  const claimOwnerDb = testEnv.authenticatedContext(CLAIM_OWNER_UID, { vynozaAdmin: true }).firestore();
+
+  // 1. Unauthenticated access denied
+  await assertFails(unauthDb.collection("music_tracks").doc("vyz_pub_1").get());
+  await assertFails(unauthDb.collection("music_tracks").where("published", "==", true).get());
+  await assertFails(unauthDb.collection("library_admins").doc(OWNER_UID).get());
+
+  // 2. Regular signed-in user can read/query published tracks, cannot read drafts, cannot write library_admins or music_tracks
+  await assertSucceeds(aliceDb.collection("music_tracks").doc("vyz_pub_1").get());
+  await assertSucceeds(aliceDb.collection("music_tracks").where("published", "==", true).get());
+  await assertFails(aliceDb.collection("music_tracks").doc("vyz_draft_1").get());
+  await assertFails(aliceDb.collection("music_tracks").get());
+  await assertFails(aliceDb.collection("library_admins").doc(OWNER_UID).get());
+  await assertFails(aliceDb.collection("library_admins").doc(ALICE_UID).set({ enabled: true }));
+  await assertFails(
+    aliceDb.collection("music_tracks").doc("vyz_pub_1").update({
+      title: "Hijacked Title",
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+  await assertFails(aliceDb.collection("music_tracks").doc("vyz_pub_1").delete());
+
+  // 3. Library owner (via library_admins roster or vynozaAdmin custom claim) can read drafts and create/update/delete valid tracks
+  await assertSucceeds(ownerDb.collection("music_tracks").doc("vyz_draft_1").get());
+  await assertSucceeds(claimOwnerDb.collection("music_tracks").doc("vyz_draft_1").get());
+
+  const newTrackData = {
+    trackId: "vyz_owner_new",
+    title: "Owner Groove",
+    artistName: "VYNOZA Sound",
+    genre: "Pop",
+    mood: "Happy",
+    durationSeconds: 75,
+    fileSizeBytes: 1_500_000,
+    mimeType: "audio/mpeg",
+    sha256: "d".repeat(64),
+    streamUrl: "https://res.cloudinary.com/idkq3e9l/video/upload/v1/vynoza/music/vyz_owner_new.mp3",
+    cloudinaryPublicId: "vynoza/music/vyz_owner_new",
+    published: true,
+    playCount: 0,
+    uploadedByUid: OWNER_UID,
+    createdAt: now,
+    updatedAt: now,
+  };
+  await assertSucceeds(ownerDb.collection("music_tracks").doc("vyz_owner_new").set(newTrackData));
+
+  // Reject non-Cloudinary streamUrl, wrong music path, wrong publicId, and non-audio MIME even from owner
+  await assertFails(
+    ownerDb.collection("music_tracks").doc("vyz_bad_url").set({
+      ...newTrackData,
+      trackId: "vyz_bad_url",
+      cloudinaryPublicId: "vynoza/music/vyz_bad_url",
+      streamUrl: "https://example.com/bad.mp3",
+    })
+  );
+  await assertFails(
+    ownerDb.collection("music_tracks").doc("vyz_bad_path").set({
+      ...newTrackData,
+      trackId: "vyz_bad_path",
+      cloudinaryPublicId: "vynoza/music/vyz_bad_path",
+      streamUrl: "https://res.cloudinary.com/idkq3e9l/video/upload/v1/vynoza/videos/vyz_bad_path.mp4",
+    })
+  );
+  await assertFails(
+    ownerDb.collection("music_tracks").doc("vyz_bad_pub").set({
+      ...newTrackData,
+      trackId: "vyz_bad_pub",
+      cloudinaryPublicId: "vynoza/videos/vyz_bad_pub",
+      streamUrl: "https://res.cloudinary.com/idkq3e9l/video/upload/v1/vynoza/music/vyz_bad_pub.mp3",
+    })
+  );
+  await assertFails(
+    ownerDb.collection("music_tracks").doc("vyz_bad_mime").set({
+      ...newTrackData,
+      trackId: "vyz_bad_mime",
+      mimeType: "video/mp4",
+      cloudinaryPublicId: "vynoza/music/vyz_bad_mime",
+      streamUrl: "https://res.cloudinary.com/idkq3e9l/video/upload/v1/vynoza/music/vyz_bad_mime.mp3",
+    })
+  );
+
+  // Owner can edit metadata while keeping immutable fields intact
+  await assertSucceeds(
+    ownerDb.collection("music_tracks").doc("vyz_owner_new").update({
+      title: "Owner Groove (Remastered)",
+      published: false,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Owner cannot tamper with createdAt, sha256, cloudinaryPublicId, or streamUrl on update
+  await assertFails(
+    ownerDb.collection("music_tracks").doc("vyz_owner_new").update({
+      createdAt: new Date(Date.now() - 500),
+      updatedAt: new Date(Date.now() - 400),
+    })
+  );
+  await assertFails(
+    ownerDb.collection("music_tracks").doc("vyz_owner_new").update({
+      sha256: "e".repeat(64),
+      updatedAt: new Date(Date.now() - 400),
+    })
+  );
+  await assertFails(
+    ownerDb.collection("music_tracks").doc("vyz_owner_new").update({
+      cloudinaryPublicId: "vynoza/music/vyz_hijack",
+      updatedAt: new Date(Date.now() - 400),
+    })
+  );
+  await assertFails(
+    ownerDb.collection("music_tracks").doc("vyz_owner_new").update({
+      streamUrl: "https://res.cloudinary.com/idkq3e9l/video/upload/v1/vynoza/music/vyz_hijack.mp3",
+      updatedAt: new Date(Date.now() - 400),
+    })
+  );
+
+  await assertSucceeds(ownerDb.collection("music_tracks").doc("vyz_owner_new").delete());
+});

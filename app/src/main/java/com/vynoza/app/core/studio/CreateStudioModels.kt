@@ -6,7 +6,18 @@ import java.util.UUID
 // Music Studio Models
 // ---------------------------------------------------------------------------
 
+enum class MusicSource(val wireValue: String) {
+  AUDIUS("audius"),
+  VYNOZA_LIBRARY("vynoza_library");
+
+  companion object {
+    fun fromWire(raw: String?): MusicSource =
+      entries.firstOrNull { it.wireValue.equals(raw?.trim(), ignoreCase = true) } ?: AUDIUS
+  }
+}
+
 enum class MusicDiscoverySection(val label: String) {
+  VYNOZA_LIBRARY("VYNOZA"),
   TRENDING("Trending"),
   RECOMMENDATIONS("For You"),
   FAVORITES("Favorites"),
@@ -30,6 +41,7 @@ data class MusicTrack(
   val streamUrl: String,
   val playCount: Long = 0L,
   val permalink: String = "",
+  val source: MusicSource = MusicSource.AUDIUS,
 ) {
   val durationMs: Long
     get() = durationSeconds.coerceAtLeast(1) * 1000L

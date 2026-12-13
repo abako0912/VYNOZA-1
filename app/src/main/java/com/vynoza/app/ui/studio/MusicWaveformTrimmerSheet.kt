@@ -191,12 +191,18 @@ fun MusicWaveformTrimmerSheet(
             tint = VynozaLavenderSoft,
             modifier = Modifier.size(16.dp),
           )
+          val sourcePrefix =
+            if (track.source == com.vynoza.app.core.studio.MusicSource.VYNOZA_LIBRARY) {
+              "VYNOZA stream"
+            } else {
+              "Audius stream"
+            }
           Text(
             text =
               if (isWaveformRealDecoded) {
-                "Audius stream • ${track.license} • Waveform sampled from audio"
+                "$sourcePrefix • ${track.license} • Waveform sampled from audio"
               } else {
-                "Audius stream • ${track.license} • Streamed on demand, never saved offline"
+                "$sourcePrefix • ${track.license} • Streamed on demand, never saved offline"
               },
             style = MaterialTheme.typography.labelSmall,
             color = VynozaTextSecondary,

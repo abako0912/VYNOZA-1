@@ -106,9 +106,12 @@ import com.vynoza.app.core.studio.CreateStudioDraft
 import com.vynoza.app.core.studio.RecordingDurationOption
 import com.vynoza.app.core.studio.StudioEffectCatalog
 import com.vynoza.app.data.music.AudiusMusicRepository
+import com.vynoza.app.data.music.CompositeMusicRepository
 import com.vynoza.app.data.music.ExoStudioAudioPreviewController
 import com.vynoza.app.data.music.MediaExtractorWaveformSampler
 import com.vynoza.app.data.music.StudioAudioPreviewController
+import com.vynoza.app.data.music.VynozaMusicRepository
+import com.vynoza.app.data.music.VynozaMusicSource
 import com.vynoza.app.data.studio.CameraXStudioController
 import com.vynoza.app.data.studio.StudioCameraController
 import com.vynoza.app.data.studio.StudioMediaProcessor
@@ -129,6 +132,7 @@ fun CameraStudioRoute(
   onCaptureCompleted: (CameraCaptureOutput) -> Unit,
   onOpenDraft: (CreateStudioDraft) -> Unit = {},
   userId: String? = null,
+  vynozaMusicSource: VynozaMusicSource? = null,
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
@@ -143,9 +147,12 @@ fun CameraStudioRoute(
       soundPreviewController = soundPreviewController,
     )
   }
-  val musicViewModel = remember(context, soundPreviewController) {
+  val resolvedVynozaMusic = remember(context, vynozaMusicSource) {
+    vynozaMusicSource ?: VynozaMusicRepository(context)
+  }
+  val musicViewModel = remember(context, soundPreviewController, resolvedVynozaMusic) {
     MusicStudioViewModel(
-      musicRepository = AudiusMusicRepository(),
+      musicRepository = CompositeMusicRepository(AudiusMusicRepository(), resolvedVynozaMusic),
       localStore = localStore,
       previewController = soundPreviewController,
       waveformExtractor = MediaExtractorWaveformSampler(),

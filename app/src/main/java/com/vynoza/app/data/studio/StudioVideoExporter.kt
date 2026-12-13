@@ -241,14 +241,24 @@ class OkHttpTransientAudiusAudioFetcher(
             .url(track.streamUrl)
             .header("User-Agent", "VYNOZA-Android")
             .get()
-        if (!apiKey.isNullOrBlank()) {
-          builder.header("x-api-key", apiKey)
+        val isAudiusStream =
+          track.source == com.vynoza.app.core.studio.MusicSource.AUDIUS ||
+            AudiusMusicRepository.isAudiusHost(track.streamUrl)
+        val cleanKey = AudiusMusicRepository.sanitizeApiKey(apiKey)
+        if (isAudiusStream && !cleanKey.isNullOrBlank()) {
+          builder.header("x-api-key", cleanKey)
         }
+        val sourceLabel =
+          if (track.source == com.vynoza.app.core.studio.MusicSource.VYNOZA_LIBRARY) {
+            "VYNOZA Library"
+          } else {
+            "Audius"
+          }
         httpClient.newCall(builder.build()).execute().use { response ->
           if (!response.isSuccessful) {
-            throw IOException("Unable to fetch licensed Audius audio stream (HTTP ${response.code}).")
+            throw IOException("Unable to fetch $sourceLabel audio stream (HTTP ${response.code}).")
           }
-          val body = response.body ?: throw IOException("Empty Audius audio stream response.")
+          val body = response.body ?: throw IOException("Empty $sourceLabel audio stream response.")
           targetFile.parentFile?.mkdirs()
           body.byteStream().use { input ->
             FileOutputStream(targetFile).use { output ->
@@ -257,7 +267,7 @@ class OkHttpTransientAudiusAudioFetcher(
           }
         }
         if (!targetFile.exists() || targetFile.length() <= 0L) {
-          throw IOException("Downloaded Audius audio buffer is empty.")
+          throw IOException("Downloaded $sourceLabel audio buffer is empty.")
         }
         targetFile
       }
@@ -418,8 +428,9 @@ class StudioVideoExporter(
       onProgress(0.03f)
       val musicFileUri: Uri? =
         if (plan.includeBackgroundMusic && request.selectedMusic != null) {
+          val ext = resolveTransientAudioExtension(request.selectedMusic.track.streamUrl)
           val tempAudio =
-            StudioFilePaths.createTempCameraFile(context, "audius_mix_tmp", "mp3")
+            StudioFilePaths.createTempCameraFile(context, "studio_mix_tmp", ext)
           transientAudioFile = tempAudio
           audioFetcher.downloadTransientAudio(context, request.selectedMusic.track, tempAudio).getOrThrow()
           Uri.fromFile(tempAudio)
@@ -604,6 +615,17 @@ class StudioVideoExporter(
         else -> listOf(CinematicPortraitGlEffect(TemplateParameters()))
       }
     return listOf(baseScaling) + styleEffects
+  }
+
+  companion object {
+    internal fun resolveTransientAudioExtension(streamUrl: String): String {
+      val path = runCatching { Uri.parse(streamUrl).lastPathSegment.orEmpty() }.getOrDefault("")
+      val ext = path.substringAfterLast('.', "").lowercase()
+      return when (ext) {
+        "mp3", "m4a", "aac", "ogg", "opus", "wav", "flac" -> ext
+        else -> "mp3"
+      }
+    }
   }
 }
 

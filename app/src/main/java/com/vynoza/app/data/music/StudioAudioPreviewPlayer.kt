@@ -10,6 +10,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import com.vynoza.app.core.studio.MusicSource
 import com.vynoza.app.core.studio.MusicTrack
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -56,9 +57,33 @@ class ExoStudioAudioPreviewController(
   private var tickerJob: Job? = null
   private var player: ExoPlayer? = null
   private var currentVolume: Float = 1f
+  private var activeTrackSource: MusicSource = MusicSource.AUDIUS
 
   private val _state = MutableStateFlow(AudioPreviewPlaybackState())
   override val state: StateFlow<AudioPreviewPlaybackState> = _state.asStateFlow()
+
+  @OptIn(UnstableApi::class)
+  private val genericMediaSourceFactory: DefaultMediaSourceFactory by lazy {
+    val genericDataSourceFactory =
+      DefaultHttpDataSource.Factory()
+        .setUserAgent("VYNOZA-Android")
+        .setAllowCrossProtocolRedirects(true)
+    DefaultMediaSourceFactory(genericDataSourceFactory)
+  }
+
+  @OptIn(UnstableApi::class)
+  private val audiusMediaSourceFactory: DefaultMediaSourceFactory by lazy {
+    val audiusDataSourceFactory =
+      DefaultHttpDataSource.Factory()
+        .setUserAgent("VYNOZA-Android")
+        .setAllowCrossProtocolRedirects(true)
+        .apply {
+          AudiusMusicRepository.sanitizeApiKey(apiKey)?.let { key ->
+            setDefaultRequestProperties(mapOf("x-api-key" to key))
+          }
+        }
+    DefaultMediaSourceFactory(audiusDataSourceFactory)
+  }
 
   @OptIn(UnstableApi::class)
   private fun getOrCreatePlayer(): ExoPlayer {
@@ -68,17 +93,8 @@ class ExoStudioAudioPreviewController(
         .setUsage(C.USAGE_MEDIA)
         .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
         .build()
-    val httpDataSourceFactory =
-      DefaultHttpDataSource.Factory()
-        .setUserAgent("VYNOZA-Android")
-        .setAllowCrossProtocolRedirects(true)
-        .apply {
-          AudiusMusicRepository.sanitizeApiKey(apiKey)?.let { key ->
-            setDefaultRequestProperties(mapOf("x-api-key" to key))
-          }
-        }
     return ExoPlayer.Builder(appContext)
-      .setMediaSourceFactory(DefaultMediaSourceFactory(httpDataSourceFactory))
+      .setMediaSourceFactory(genericMediaSourceFactory)
       .setAudioAttributes(audioAttrs, true)
       .build()
       .also { exo ->
@@ -104,11 +120,13 @@ class ExoStudioAudioPreviewController(
             }
 
             override fun onPlayerError(error: PlaybackException) {
+              val sourceLabel =
+                if (activeTrackSource == MusicSource.VYNOZA_LIBRARY) "VYNOZA Library" else "Audius"
               _state.update {
                 it.copy(
                   isPlaying = false,
                   isBuffering = false,
-                  errorMessage = "Audio preview unavailable on Audius right now (${error.errorCodeName}).",
+                  errorMessage = "Audio preview unavailable on $sourceLabel right now (${error.errorCodeName}).",
                 )
               }
             }
@@ -118,14 +136,22 @@ class ExoStudioAudioPreviewController(
       }
   }
 
+  @OptIn(UnstableApi::class)
   override fun playPreview(track: MusicTrack, startMs: Long, endMs: Long) {
+    activeTrackSource = track.source
     if (!track.isStreamable || track.streamUrl.isBlank()) {
+      val sourceReason =
+        if (track.source == MusicSource.VYNOZA_LIBRARY) {
+          "\"${track.title}\" is not published or available for streaming yet."
+        } else {
+          "\"${track.title}\" is not streamable under its artist license."
+        }
       _state.update {
         it.copy(
           activeTrackId = track.id,
           isPlaying = false,
           isBuffering = false,
-          errorMessage = "\"${track.title}\" is not streamable under its artist license.",
+          errorMessage = sourceReason,
         )
       }
       return
@@ -148,7 +174,13 @@ class ExoStudioAudioPreviewController(
     }
 
     if (!sameTrack) {
-      exo.setMediaItem(MediaItem.fromUri(track.streamUrl))
+      val factory =
+        if (track.source == MusicSource.AUDIUS || AudiusMusicRepository.isAudiusHost(track.streamUrl)) {
+          audiusMediaSourceFactory
+        } else {
+          genericMediaSourceFactory
+        }
+      exo.setMediaSource(factory.createMediaSource(MediaItem.fromUri(track.streamUrl)))
       exo.prepare()
     }
     exo.seekTo(safeStart)

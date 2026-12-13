@@ -104,6 +104,7 @@ class MusicStudioViewModel(
     }
     internalState.update { it.copy(activeSection = section, selectionError = null) }
     when (section) {
+      MusicDiscoverySection.VYNOZA_LIBRARY -> loadVynozaLibrary()
       MusicDiscoverySection.TRENDING -> loadTrending()
       MusicDiscoverySection.RECOMMENDATIONS -> loadRecommendations()
       MusicDiscoverySection.SEARCH -> {
@@ -116,15 +117,22 @@ class MusicStudioViewModel(
   }
 
   fun selectCategory(category: AudiusDiscoveryCategory) {
+    val keepVynoza = internalState.value.activeSection == MusicDiscoverySection.VYNOZA_LIBRARY
+    val targetSection =
+      if (keepVynoza) MusicDiscoverySection.VYNOZA_LIBRARY else MusicDiscoverySection.TRENDING
     internalState.update {
       it.copy(
         selectedCategory = category,
-        activeSection = MusicDiscoverySection.TRENDING,
+        activeSection = targetSection,
         selectionError = null,
       )
     }
-    lastBrowseSection = MusicDiscoverySection.TRENDING
-    loadTrending(category)
+    lastBrowseSection = targetSection
+    if (keepVynoza) {
+      loadVynozaLibrary(category)
+    } else {
+      loadTrending(category)
+    }
   }
 
   fun onSearchQueryChanged(query: String) {
@@ -177,6 +185,7 @@ class MusicStudioViewModel(
 
   private fun refreshActiveSection() {
     when (internalState.value.activeSection) {
+      MusicDiscoverySection.VYNOZA_LIBRARY -> loadVynozaLibrary()
       MusicDiscoverySection.TRENDING -> loadTrending()
       MusicDiscoverySection.RECOMMENDATIONS -> loadRecommendations()
       MusicDiscoverySection.SEARCH -> {
@@ -186,6 +195,28 @@ class MusicStudioViewModel(
       MusicDiscoverySection.FAVORITES,
       MusicDiscoverySection.RECENTLY_PLAYED -> Unit
     }
+  }
+
+  private fun loadVynozaLibrary(category: AudiusDiscoveryCategory = internalState.value.selectedCategory) {
+    loadJob?.cancel()
+    internalState.update { it.copy(tracksState = UiState.Loading) }
+    loadJob =
+      viewModelScope.launch {
+        val result = musicRepository.getVynozaLibraryTracks(genre = category.apiGenre)
+        internalState.update { state ->
+          result.fold(
+            onSuccess = { tracks -> state.copy(tracksState = UiState.Success(tracks)) },
+            onFailure = { error ->
+              state.copy(
+                tracksState =
+                  UiState.Error(
+                    error.localizedMessage ?: "Unable to load VYNOZA library tracks."
+                  )
+              )
+            },
+          )
+        }
+      }
   }
 
   private fun loadTrending(category: AudiusDiscoveryCategory = internalState.value.selectedCategory) {
@@ -250,7 +281,7 @@ class MusicStudioViewModel(
               state.copy(
                 tracksState =
                   UiState.Error(
-                    error.localizedMessage ?: "Unable to search Audius music right now."
+                    error.localizedMessage ?: "Unable to search music tracks right now."
                   )
               )
             },
@@ -421,7 +452,7 @@ class MusicStudioViewModel(
           val msg =
             when (error) {
               is AudiusTrackUnavailableException -> error.message ?: "Track is unavailable for streaming."
-              else -> error.localizedMessage ?: "Could not verify Audius stream license. Check connection and retry."
+              else -> error.localizedMessage ?: "Could not verify track stream availability. Check connection and retry."
             }
           internalState.update {
             it.copy(

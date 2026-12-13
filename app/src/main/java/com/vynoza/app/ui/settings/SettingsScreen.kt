@@ -40,6 +40,7 @@ import androidx.compose.material.icons.outlined.Devices
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Gavel
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.LibraryMusic
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.NotificationsActive
@@ -141,6 +142,7 @@ fun SettingsScreen(
   onOpenUpdateDialog: () -> Unit = {},
   openSecurityAlertsOnLaunch: Boolean = false,
   onSecurityAlertsLaunchConsumed: () -> Unit = {},
+  onOpenMusicManager: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
@@ -172,6 +174,7 @@ fun SettingsScreen(
   val securityAlerts by settingsViewModel.securityAlerts.collectAsStateWithLifecycle()
   val isClearingCache by settingsViewModel.isClearingCache.collectAsStateWithLifecycle()
   val storageActionMessage by settingsViewModel.storageActionMessage.collectAsStateWithLifecycle()
+  val isLibraryAdmin by settingsViewModel.isLibraryAdmin.collectAsStateWithLifecycle()
 
   val currentProfile = (profileState as? UiState.Success)?.data?.profile ?: settingsProfile
   val resolvedEmail = liveAccountEmail?.takeIf { it.isNotBlank() } ?: accountEmail
@@ -676,6 +679,16 @@ fun SettingsScreen(
               },
               testTag = "settings_item_system_notifications",
             )
+            if (isLibraryAdmin) {
+              SettingsRowDivider()
+              SettingsMenuRow(
+                icon = Icons.Outlined.LibraryMusic,
+                title = stringResource(R.string.admin_music_title),
+                subtitle = stringResource(R.string.settings_music_manager_subtitle),
+                onClick = onOpenMusicManager,
+                testTag = "settings_item_music_manager",
+              )
+            }
           }
         }
 

@@ -552,6 +552,47 @@
         }
       },
       "required": ["pushEnabled", "likesEnabled", "commentsEnabled", "followsEnabled", "updatedAt"]
+    },
+    "MusicTrack": {
+      "title": "MusicTrack",
+      "description": "Public VYNOZA audio library track hosted via Worker-signed Cloudinary upload.",
+      "type": "object",
+      "properties": {
+        "trackId": { "type": "string", "description": "Unique track identifier matching document ID." },
+        "title": { "type": "string", "description": "Track display title (1-120 chars)." },
+        "artistName": { "type": "string", "description": "Artist or sound creator name (1-100 chars)." },
+        "genre": { "type": "string", "description": "Primary music genre label." },
+        "mood": { "type": "string", "description": "Optional mood descriptor." },
+        "durationSeconds": { "type": "integer", "description": "Audio duration in seconds (1-1800)." },
+        "fileSizeBytes": { "type": "integer", "description": "Uploaded audio byte size." },
+        "mimeType": { "type": "string", "description": "Uploaded audio MIME type." },
+        "sha256": { "type": "string", "description": "Lowercase 64-char hex SHA-256 content hash for duplicate prevention." },
+        "streamUrl": { "type": "string", "description": "HTTPS Cloudinary playback URL." },
+        "cloudinaryPublicId": { "type": "string", "description": "Cloudinary asset public_id in vynoza/music." },
+        "artworkUrl": { "type": "string", "description": "Optional HTTPS cover artwork URL." },
+        "published": { "type": "boolean", "description": "Whether the track is visible to all signed-in users in Create Studio." },
+        "playCount": { "type": "integer", "description": "Aggregate stream count." },
+        "uploadedByUid": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Creation timestamp." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Last update timestamp." }
+      },
+      "required": [
+        "trackId",
+        "title",
+        "artistName",
+        "genre",
+        "durationSeconds",
+        "fileSizeBytes",
+        "mimeType",
+        "sha256",
+        "streamUrl",
+        "cloudinaryPublicId",
+        "published",
+        "playCount",
+        "uploadedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -610,6 +651,10 @@
     "/users/{userId}/saved_videos/{videoId}": {
       "schema": { "$ref": "#/entities/SavedVideo" },
       "description": "Owner-only saved/bookmarked videos list preventing duplicates and cross-user access."
+    },
+    "/music_tracks/{trackId}": {
+      "schema": { "$ref": "#/entities/MusicTrack" },
+      "description": "Public VYNOZA audio library tracks readable by signed-in users when published and managed only by the owner."
     }
   }
 }

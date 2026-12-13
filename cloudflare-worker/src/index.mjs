@@ -1760,6 +1760,638 @@ async function handleMediaDelete(request, env, projectId, databaseId, actor, fet
   });
 }
 
+function parseOwnerUidSet(env) {
+  const raw = typeof env?.LIBRARY_OWNER_UID === "string" ? env.LIBRARY_OWNER_UID : "";
+  return new Set(
+    raw
+      .split(",")
+      .map((item) => item.trim())
+      .filter((item) => ID_REGEX.test(item))
+  );
+}
+
+function isLibraryOwnerActor(actor, env) {
+  if (!actor?.uid) return false;
+  const owners = parseOwnerUidSet(env);
+  if (owners.size === 0) return false;
+  return owners.has(actor.uid);
+}
+
+function readDoubleField(doc, name, fallback = 0) {
+  const dbl = doc?.fields?.[name]?.doubleValue;
+  if (typeof dbl === "number" && Number.isFinite(dbl)) return dbl;
+  const intVal = readIntegerField(doc, name);
+  return intVal !== null ? intVal : fallback;
+}
+
+function serializeMusicTrackDoc(doc) {
+  const docId = doc?.name ? doc.name.split("/").pop() : "";
+  const trackId = readStringField(doc, "trackId") || docId;
+  return {
+    trackId,
+    title: readStringField(doc, "title") || "Untitled Track",
+    artistName: readStringField(doc, "artistName") || "VYNOZA Sound",
+    genre: readStringField(doc, "genre") || "Other",
+    mood: readStringField(doc, "mood") || "",
+    durationSeconds: readIntegerField(doc, "durationSeconds") ?? 30,
+    fileSizeBytes: Math.trunc(readDoubleField(doc, "fileSizeBytes", 0)),
+    mimeType: readStringField(doc, "mimeType") || "audio/mpeg",
+    sha256: readStringField(doc, "sha256") || "",
+    streamUrl: readStringField(doc, "streamUrl") || "",
+    cloudinaryPublicId: readStringField(doc, "cloudinaryPublicId") || "",
+    artworkUrl: readStringField(doc, "artworkUrl"),
+    published: readBoolField(doc, "published", false),
+    playCount: Math.trunc(readDoubleField(doc, "playCount", 0)),
+    uploadedByUid: readStringField(doc, "uploadedByUid") || "",
+    createdAtMs: readTimestampMs(doc, "createdAt") ?? 0,
+    updatedAtMs: readTimestampMs(doc, "updatedAt") ?? 0,
+  };
+}
+
+const ALLOWED_MUSIC_FORMATS = "aac,flac,m4a,mp3,ogg,opus,wav";
+const MUSIC_MIME_REGEX = /^(audio\/[a-z0-9.+-]+|application\/ogg)$/i;
+const CLOUDINARY_MUSIC_STREAM_REGEX = (cloudName, trackId) =>
+  new RegExp(
+    `^https://res\\.cloudinary\\.com/${escapeRegExp(cloudName)}/video/upload/(?:[^?#]*/)?vynoza/music/${escapeRegExp(trackId)}(?:\\.[a-z0-9]+)?$`
+  );
+
+const inFlightMusicSavesBySha256 = new Set();
+
+function isValidCloudinaryMusicStreamUrl(rawUrl, cloudName, trackId) {
+  if (typeof rawUrl !== "string") return false;
+  const clean = rawUrl.trim();
+  if (clean.length === 0 || clean.length > 600) return false;
+  if (!ID_REGEX.test(trackId)) return false;
+  return CLOUDINARY_MUSIC_STREAM_REGEX(cloudName, trackId).test(clean);
+}
+
+async function requireVerifiedSessionAndOwner(request, env, projectId, databaseId, actor, fetchImpl, nowMs, requireOwner = true) {
+  const accessToken = await getGoogleAccessToken(env, fetchImpl, nowMs);
+  const sessionCheck = await verifyCallerSession(
+    request,
+    projectId,
+    databaseId,
+    actor,
+    accessToken,
+    fetchImpl,
+    nowMs
+  );
+  if (sessionCheck.errorResponse) {
+    return { errorResponse: sessionCheck.errorResponse };
+  }
+  const ownerSet = parseOwnerUidSet(env);
+  const ownerConfigured = ownerSet.size > 0;
+  const isOwner = ownerConfigured && ownerSet.has(actor.uid);
+  if (requireOwner) {
+    if (!ownerConfigured) {
+      return {
+        errorResponse: jsonResponse(503, {
+          error: "LIBRARY_OWNER_UID secret is not configured on the Worker.",
+          code: "library_owner_not_configured",
+        }),
+      };
+    }
+    if (!isOwner) {
+      return {
+        errorResponse: jsonResponse(403, {
+          error: "Only the authorized VYNOZA library owner can manage library tracks.",
+          code: "music_admin_forbidden",
+        }),
+      };
+    }
+  }
+  return { accessToken, ownerConfigured, isOwner };
+}
+
+async function handleMusicAdminStatus(request, env, projectId, databaseId, actor, fetchImpl, nowMs) {
+  const ctx = await requireVerifiedSessionAndOwner(
+    request,
+    env,
+    projectId,
+    databaseId,
+    actor,
+    fetchImpl,
+    nowMs,
+    false
+  );
+  if (ctx.errorResponse) return ctx.errorResponse;
+
+  const cloudName = env.CLOUDINARY_CLOUD_NAME || "idkq3e9l";
+  const cloudinaryConfigured = Boolean(env.CLOUDINARY_API_KEY && env.CLOUDINARY_API_SECRET);
+  return jsonResponse(200, {
+    ok: true,
+    isOwner: ctx.isOwner,
+    uid: actor.uid,
+    ownerConfigured: ctx.ownerConfigured,
+    cloudinaryConfigured,
+    cloudName,
+  });
+}
+
+async function handleMusicAdminUploadSignature(request, env, projectId, databaseId, actor, fetchImpl, nowMs) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse(400, { error: "Malformed JSON body" });
+  }
+  const publicId = typeof body?.publicId === "string" ? body.publicId.trim() : "";
+  if (!ID_REGEX.test(publicId)) {
+    return jsonResponse(400, { error: "Invalid track publicId" });
+  }
+
+  const ctx = await requireVerifiedSessionAndOwner(
+    request,
+    env,
+    projectId,
+    databaseId,
+    actor,
+    fetchImpl,
+    nowMs,
+    true
+  );
+  if (ctx.errorResponse) return ctx.errorResponse;
+
+  const cloudName = env.CLOUDINARY_CLOUD_NAME || "idkq3e9l";
+  const apiKey = env.CLOUDINARY_API_KEY;
+  const apiSecret = env.CLOUDINARY_API_SECRET;
+  if (!apiKey || !apiSecret) {
+    return jsonResponse(503, {
+      error: "Cloudinary API credentials (CLOUDINARY_API_KEY / CLOUDINARY_API_SECRET) are not configured on the Worker.",
+      code: "cloudinary_credentials_not_configured",
+    });
+  }
+
+  // Prevent overwriting an already-saved library track (whether owned by another owner or already committed).
+  const existingDoc = await firestoreGetDoc(
+    projectId,
+    databaseId,
+    `music_tracks/${publicId}`,
+    ctx.accessToken,
+    fetchImpl
+  );
+  if (existingDoc) {
+    const existingOwner = readStringField(existingDoc, "uploadedByUid");
+    if (existingOwner && existingOwner !== actor.uid) {
+      return jsonResponse(403, {
+        error: "This music track belongs to another owner.",
+        code: "track_owner_mismatch",
+      });
+    }
+    return jsonResponse(409, {
+      error: "Track asset already exists in the library and cannot be overwritten.",
+      code: "track_already_exists",
+      trackId: publicId,
+    });
+  }
+
+  const folder = "vynoza/music";
+  const overwrite = "false";
+  const allowedFormats = ALLOWED_MUSIC_FORMATS;
+  const timestamp = String(Math.floor(nowMs / 1000));
+  // Cloudinary signs all upload parameters (excluding file, api_key, resource_type) sorted alphabetically.
+  const signPayload =
+    `allowed_formats=${allowedFormats}&folder=${folder}&overwrite=${overwrite}&public_id=${publicId}&timestamp=${timestamp}${apiSecret}`;
+  const signature = await sha1Hex(signPayload);
+
+  return jsonResponse(200, {
+    signed: true,
+    cloudName,
+    apiKey,
+    timestamp,
+    signature,
+    folder,
+    publicId,
+    overwrite,
+    allowedFormats,
+    resourceType: "video",
+    uploadEndpoint: `https://api.cloudinary.com/v1_1/${encodeURIComponent(cloudName)}/video/upload`,
+  });
+}
+
+async function handleMusicAdminList(request, env, projectId, databaseId, actor, fetchImpl, nowMs) {
+  const ctx = await requireVerifiedSessionAndOwner(
+    request,
+    env,
+    projectId,
+    databaseId,
+    actor,
+    fetchImpl,
+    nowMs,
+    true
+  );
+  if (ctx.errorResponse) return ctx.errorResponse;
+
+  const docs = await firestoreListDocs(
+    projectId,
+    databaseId,
+    "music_tracks",
+    ctx.accessToken,
+    fetchImpl
+  );
+  const tracks = docs
+    .map(serializeMusicTrackDoc)
+    .sort((a, b) => (b.createdAtMs - a.createdAtMs) || a.title.localeCompare(b.title));
+  return jsonResponse(200, { ok: true, tracks });
+}
+
+async function handleMusicAdminSave(request, env, projectId, databaseId, actor, fetchImpl, nowMs) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse(400, { error: "Malformed JSON body" });
+  }
+
+  const ctx = await requireVerifiedSessionAndOwner(
+    request,
+    env,
+    projectId,
+    databaseId,
+    actor,
+    fetchImpl,
+    nowMs,
+    true
+  );
+  if (ctx.errorResponse) return ctx.errorResponse;
+
+  const cloudName = env.CLOUDINARY_CLOUD_NAME || "idkq3e9l";
+  const trackId = typeof body?.trackId === "string" ? body.trackId.trim() : "";
+  const title = typeof body?.title === "string" ? body.title.trim() : "";
+  const artistName = typeof body?.artistName === "string" ? body.artistName.trim() : "";
+  const genre = typeof body?.genre === "string" ? body.genre.trim() : "";
+  const mood = typeof body?.mood === "string" ? body.mood.trim().slice(0, 50) : "";
+  const durationSeconds = Number(body?.durationSeconds);
+  const fileSizeBytes = Number(body?.fileSizeBytes);
+  const rawMimeType = typeof body?.mimeType === "string" ? body.mimeType.trim().toLowerCase().slice(0, 80) : "";
+  const sha256 = typeof body?.sha256 === "string" ? body.sha256.trim().toLowerCase() : "";
+  const streamUrl = typeof body?.streamUrl === "string" ? body.streamUrl.trim() : "";
+  const cloudinaryPublicId =
+    typeof body?.cloudinaryPublicId === "string" ? body.cloudinaryPublicId.trim() : "";
+  const artworkUrl =
+    typeof body?.artworkUrl === "string" && body.artworkUrl.trim().length > 0
+      ? body.artworkUrl.trim()
+      : null;
+  const published = typeof body?.published === "boolean" ? body.published : true;
+
+  if (!ID_REGEX.test(trackId)) {
+    return jsonResponse(400, { error: "Invalid trackId" });
+  }
+  if (title.length < 1 || title.length > 120) {
+    return jsonResponse(400, { error: "Track title must be 1 to 120 characters" });
+  }
+  if (artistName.length < 1 || artistName.length > 100) {
+    return jsonResponse(400, { error: "Artist name must be 1 to 100 characters" });
+  }
+  if (genre.length < 1 || genre.length > 50) {
+    return jsonResponse(400, { error: "Genre must be 1 to 50 characters" });
+  }
+  if (!Number.isInteger(durationSeconds) || durationSeconds < 1 || durationSeconds > 1800) {
+    return jsonResponse(400, { error: "Track duration must be between 1 and 1800 seconds" });
+  }
+  if (!Number.isInteger(fileSizeBytes) || fileSizeBytes < 1 || fileSizeBytes > 104_857_600) {
+    return jsonResponse(400, { error: "Track file size must be between 1 byte and 100 MB" });
+  }
+  if (!MUSIC_MIME_REGEX.test(rawMimeType)) {
+    return jsonResponse(400, { error: "Invalid audio MIME type; must be audio/* or application/ogg" });
+  }
+  if (!/^[a-f0-9]{64}$/.test(sha256)) {
+    return jsonResponse(400, { error: "Invalid SHA-256 checksum" });
+  }
+  const expectedPublicId = `vynoza/music/${trackId}`;
+  if (cloudinaryPublicId !== expectedPublicId) {
+    return jsonResponse(400, { error: "Invalid Cloudinary music public_id (must equal vynoza/music/<trackId>)" });
+  }
+  if (!isValidCloudinaryMusicStreamUrl(streamUrl, cloudName, trackId)) {
+    return jsonResponse(400, { error: "Invalid Cloudinary music stream URL" });
+  }
+  if (artworkUrl !== null && (!artworkUrl.startsWith("https://") || artworkUrl.length > 600)) {
+    return jsonResponse(400, { error: "Artwork URL must use HTTPS and be under 600 characters" });
+  }
+
+  const docPath = `music_tracks/${trackId}`;
+  const existingDoc = await firestoreGetDoc(projectId, databaseId, docPath, ctx.accessToken, fetchImpl);
+  if (existingDoc) {
+    const existingOwner = readStringField(existingDoc, "uploadedByUid");
+    if (existingOwner && existingOwner !== actor.uid) {
+      return jsonResponse(403, {
+        error: "You do not have permission to modify another owner's track.",
+        code: "track_owner_mismatch",
+      });
+    }
+    const existingSha = readStringField(existingDoc, "sha256");
+    const existingPublicId = readStringField(existingDoc, "cloudinaryPublicId");
+    const existingStreamUrl = readStringField(existingDoc, "streamUrl");
+    if (
+      (existingSha && existingSha.toLowerCase() !== sha256) ||
+      (existingPublicId && existingPublicId !== cloudinaryPublicId) ||
+      (existingStreamUrl && existingStreamUrl !== streamUrl)
+    ) {
+      return jsonResponse(409, {
+        error: "Immutable audio asset fields cannot be overwritten on an existing track.",
+        code: "immutable_audio_asset",
+      });
+    }
+  } else {
+    // Server-side SHA-256 duplicate prevention across concurrent or repeated requests
+    if (inFlightMusicSavesBySha256.has(sha256)) {
+      return jsonResponse(409, {
+        error: "An upload with this exact audio checksum is already in progress.",
+        code: "duplicate_sha256_in_flight",
+      });
+    }
+    inFlightMusicSavesBySha256.add(sha256);
+    try {
+      const matchingHashDocs = await firestoreRunQuery(
+        projectId,
+        databaseId,
+        {
+          from: [{ collectionId: "music_tracks" }],
+          where: {
+            fieldFilter: {
+              field: { fieldPath: "sha256" },
+              op: "EQUAL",
+              value: { stringValue: sha256 },
+            },
+          },
+          limit: 5,
+        },
+        ctx.accessToken,
+        fetchImpl
+      );
+      const conflictingDoc = matchingHashDocs.find((doc) => {
+        const docId = doc?.name ? doc.name.split("/").pop() : "";
+        const docTrackId = readStringField(doc, "trackId") || docId;
+        return docTrackId && docTrackId !== trackId;
+      });
+      if (conflictingDoc) {
+        const conflictingId =
+          readStringField(conflictingDoc, "trackId") ||
+          (conflictingDoc?.name ? conflictingDoc.name.split("/").pop() : "");
+        return jsonResponse(409, {
+          error: "Duplicate audio file already exists in the VYNOZA library.",
+          code: "duplicate_sha256",
+          existingTrackId: conflictingId,
+        });
+      }
+      return await persistMusicTrackSave({
+        projectId,
+        databaseId,
+        docPath,
+        existingDoc: null,
+        actor,
+        trackId,
+        title,
+        artistName,
+        genre,
+        mood,
+        durationSeconds,
+        fileSizeBytes,
+        mimeType: rawMimeType,
+        sha256,
+        streamUrl,
+        cloudinaryPublicId,
+        artworkUrl,
+        published,
+        nowMs,
+        accessToken: ctx.accessToken,
+        fetchImpl,
+      });
+    } finally {
+      inFlightMusicSavesBySha256.delete(sha256);
+    }
+  }
+
+  return persistMusicTrackSave({
+    projectId,
+    databaseId,
+    docPath,
+    existingDoc,
+    actor,
+    trackId,
+    title,
+    artistName,
+    genre,
+    mood,
+    durationSeconds,
+    fileSizeBytes,
+    mimeType: rawMimeType,
+    sha256,
+    streamUrl,
+    cloudinaryPublicId,
+    artworkUrl,
+    published,
+    nowMs,
+    accessToken: ctx.accessToken,
+    fetchImpl,
+  });
+}
+
+async function persistMusicTrackSave({
+  projectId,
+  databaseId,
+  docPath,
+  existingDoc,
+  actor,
+  trackId,
+  title,
+  artistName,
+  genre,
+  mood,
+  durationSeconds,
+  fileSizeBytes,
+  mimeType,
+  sha256,
+  streamUrl,
+  cloudinaryPublicId,
+  artworkUrl,
+  published,
+  nowMs,
+  accessToken,
+  fetchImpl,
+}) {
+  const nowIso = new Date(nowMs).toISOString();
+  const createdAtIso = existingDoc?.fields?.createdAt?.timestampValue || nowIso;
+  const playCount = existingDoc ? (readIntegerField(existingDoc, "playCount") ?? 0) : 0;
+  const uploadedByUid = existingDoc ? (readStringField(existingDoc, "uploadedByUid") || actor.uid) : actor.uid;
+
+  const fields = {
+    trackId: { stringValue: trackId },
+    title: { stringValue: title },
+    artistName: { stringValue: artistName },
+    genre: { stringValue: genre },
+    mood: { stringValue: mood },
+    durationSeconds: { integerValue: String(durationSeconds) },
+    fileSizeBytes: { integerValue: String(fileSizeBytes) },
+    mimeType: { stringValue: mimeType },
+    sha256: { stringValue: sha256 },
+    streamUrl: { stringValue: streamUrl },
+    cloudinaryPublicId: { stringValue: cloudinaryPublicId },
+    published: { booleanValue: published },
+    playCount: { integerValue: String(playCount) },
+    uploadedByUid: { stringValue: uploadedByUid },
+    createdAt: { timestampValue: createdAtIso },
+    updatedAt: { timestampValue: nowIso },
+  };
+  if (artworkUrl !== null) {
+    fields.artworkUrl = { stringValue: artworkUrl };
+  }
+
+  const updateMaskFields = [
+    "trackId",
+    "title",
+    "artistName",
+    "genre",
+    "mood",
+    "durationSeconds",
+    "fileSizeBytes",
+    "mimeType",
+    "sha256",
+    "streamUrl",
+    "cloudinaryPublicId",
+    "artworkUrl",
+    "published",
+    "playCount",
+    "uploadedByUid",
+    "createdAt",
+    "updatedAt",
+  ];
+
+  const savedDoc = await firestorePatchDoc(
+    projectId,
+    databaseId,
+    docPath,
+    fields,
+    updateMaskFields,
+    accessToken,
+    fetchImpl
+  );
+  return jsonResponse(200, {
+    ok: true,
+    track: serializeMusicTrackDoc(savedDoc),
+  });
+}
+
+async function handleMusicAdminDelete(request, env, projectId, databaseId, actor, fetchImpl, nowMs) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse(400, { error: "Malformed JSON body" });
+  }
+  const trackId = typeof body?.trackId === "string" ? body.trackId.trim() : "";
+  const requestedPublicId = typeof body?.publicId === "string" ? body.publicId.trim() : "";
+  if (!ID_REGEX.test(trackId)) {
+    return jsonResponse(400, { error: "Invalid trackId" });
+  }
+
+  const ctx = await requireVerifiedSessionAndOwner(
+    request,
+    env,
+    projectId,
+    databaseId,
+    actor,
+    fetchImpl,
+    nowMs,
+    true
+  );
+  if (ctx.errorResponse) return ctx.errorResponse;
+
+  const docPath = `music_tracks/${trackId}`;
+  const expectedPublicId = `vynoza/music/${trackId}`;
+  const existingDoc = await firestoreGetDoc(projectId, databaseId, docPath, ctx.accessToken, fetchImpl);
+  if (!existingDoc && !requestedPublicId) {
+    return jsonResponse(404, { error: "Music track not found" });
+  }
+
+  let effectivePublicId;
+  if (existingDoc) {
+    const existingOwner = readStringField(existingDoc, "uploadedByUid");
+    if (existingOwner && existingOwner !== actor.uid) {
+      return jsonResponse(403, {
+        error: "You do not have permission to delete another owner's track.",
+        code: "track_owner_mismatch",
+      });
+    }
+    const storedPublicId = (readStringField(existingDoc, "cloudinaryPublicId") || "").trim();
+    if (storedPublicId && !storedPublicId.startsWith("vynoza/music/")) {
+      return jsonResponse(403, {
+        error: "Invalid Cloudinary music public_id scope",
+        code: "invalid_music_public_id",
+      });
+    }
+    if (requestedPublicId && storedPublicId && requestedPublicId !== storedPublicId) {
+      return jsonResponse(403, {
+        error: "Requested publicId does not match the stored music track.",
+        code: "invalid_music_public_id",
+      });
+    }
+    effectivePublicId = storedPublicId;
+  } else {
+    // Orphaned-upload cleanup (only allowed strictly within vynoza/music/<vyz_trackId> when no Firestore doc exists)
+    if (!trackId.startsWith("vyz_") || requestedPublicId !== expectedPublicId) {
+      return jsonResponse(403, {
+        error: "Invalid Cloudinary music public_id scope",
+        code: "invalid_music_public_id",
+      });
+    }
+    effectivePublicId = requestedPublicId;
+  }
+
+  let cloudinaryResult = "skipped_no_asset";
+  if (effectivePublicId) {
+    const cloudName = env.CLOUDINARY_CLOUD_NAME || "idkq3e9l";
+    const apiKey = env.CLOUDINARY_API_KEY;
+    const apiSecret = env.CLOUDINARY_API_SECRET;
+    if (!apiKey || !apiSecret) {
+      return jsonResponse(503, {
+        error: "Cloudinary API credentials are not configured on the Worker.",
+        code: "cloudinary_credentials_not_configured",
+      });
+    }
+    const timestamp = String(Math.floor(nowMs / 1000));
+    const signBase = `public_id=${effectivePublicId}&timestamp=${timestamp}${apiSecret}`;
+    const signature = await sha1Hex(signBase);
+    const form = new URLSearchParams({
+      public_id: effectivePublicId,
+      timestamp,
+      api_key: apiKey,
+      signature,
+    });
+    const cloudinaryRes = await fetchImpl(
+      `https://api.cloudinary.com/v1_1/${encodeURIComponent(cloudName)}/video/destroy`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: form.toString(),
+      }
+    );
+    if (!cloudinaryRes.ok) {
+      const errText = await cloudinaryRes.text();
+      return jsonResponse(502, {
+        error: `Cloudinary destroy failed (${cloudinaryRes.status}): ${errText}`,
+      });
+    }
+    const resultJson = await cloudinaryRes.json();
+    cloudinaryResult = resultJson?.result || "unknown";
+    if (cloudinaryResult !== "ok" && cloudinaryResult !== "not found") {
+      return jsonResponse(502, {
+        error: `Cloudinary rejected asset deletion (${cloudinaryResult})`,
+      });
+    }
+  }
+
+  if (existingDoc) {
+    await firestoreDeleteDoc(projectId, databaseId, docPath, ctx.accessToken, fetchImpl);
+  }
+  return jsonResponse(200, {
+    ok: true,
+    deleted: true,
+    trackId,
+    cloudinaryResult,
+  });
+}
+
 export async function handleRequest(request, env, dependencies = {}) {
   const fetchImpl = dependencies.fetchImpl || fetch;
   const nowMs = dependencies.nowMs ? dependencies.nowMs() : Date.now();
@@ -1783,6 +2415,11 @@ export async function handleRequest(request, env, dependencies = {}) {
     "/media/playback-url",
     "/discover/creators",
     "/discover/username",
+    "/music/admin/status",
+    "/music/admin/upload-signature",
+    "/music/admin/tracks/list",
+    "/music/admin/tracks/save",
+    "/music/admin/delete",
   ]);
   if (!allowedRoutes.has(url.pathname)) {
     return jsonResponse(404, { error: "Not found" });
@@ -1822,6 +2459,21 @@ export async function handleRequest(request, env, dependencies = {}) {
   }
   if (url.pathname === "/discover/username") {
     return handleDiscoverUsername(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
+  }
+  if (url.pathname === "/music/admin/status") {
+    return handleMusicAdminStatus(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
+  }
+  if (url.pathname === "/music/admin/upload-signature") {
+    return handleMusicAdminUploadSignature(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
+  }
+  if (url.pathname === "/music/admin/tracks/list") {
+    return handleMusicAdminList(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
+  }
+  if (url.pathname === "/music/admin/tracks/save") {
+    return handleMusicAdminSave(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
+  }
+  if (url.pathname === "/music/admin/delete") {
+    return handleMusicAdminDelete(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
   }
   return handleMediaDelete(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
 }

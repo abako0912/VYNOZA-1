@@ -106,6 +106,20 @@ interface MediaStorageService {
     publicId: String,
     installationId: String? = null,
   ): Result<Boolean> = Result.success(false)
+
+  suspend fun uploadSignedLibraryAudio(
+    context: Context,
+    uri: Uri,
+    publicId: String,
+    mimeType: String,
+    fileName: String,
+    knownSizeBytes: Long?,
+    workerBaseUrl: String,
+    firebaseIdToken: String,
+    installationId: String?,
+    onProgress: (Float?) -> Unit,
+  ): VideoUploadResult =
+    VideoUploadResult.Error("Signed audio library upload is not available.")
 }
 
 class CloudinaryMediaStorageService(
@@ -696,12 +710,219 @@ class CloudinaryMediaStorageService(
       .build()
   }
 
+  override suspend fun uploadSignedLibraryAudio(
+    context: Context,
+    uri: Uri,
+    publicId: String,
+    mimeType: String,
+    fileName: String,
+    knownSizeBytes: Long?,
+    workerBaseUrl: String,
+    firebaseIdToken: String,
+    installationId: String?,
+    onProgress: (Float?) -> Unit,
+  ): VideoUploadResult {
+    val cleanSize = knownSizeBytes ?: resolveAssetLength(context.contentResolver, uri)
+    if (cleanSize != null && cleanSize > MAX_VIDEO_SIZE_BYTES) {
+      return VideoUploadResult.Error("Audio file exceeds the 100 MB limit.")
+    }
+    val signatureResult =
+      requestMusicUploadSignature(
+        workerBaseUrl = workerBaseUrl,
+        firebaseIdToken = firebaseIdToken,
+        publicId = publicId,
+        installationId = installationId,
+      )
+    val signature =
+      signatureResult.getOrElse { err ->
+        return VideoUploadResult.Error(
+          err.message?.takeIf { it.isNotBlank() }
+            ?: "Unable to obtain a signed audio upload token from the VYNOZA Worker."
+        )
+      }
+
+    val mediaType =
+      mimeType.trim().takeIf { it.isNotEmpty() }?.toMediaTypeOrNull()
+        ?: "audio/mpeg".toMediaType()
+    val safeFileName = sanitizeAudioFileName(fileName, mimeType)
+    val requestBody =
+      UriStreamingRequestBody(
+        contentResolver = context.contentResolver,
+        uri = uri,
+        mediaType = mediaType,
+        knownSizeBytes = cleanSize,
+        maxAllowedBytes = MAX_VIDEO_SIZE_BYTES,
+        onProgress = onProgress,
+      )
+    val request =
+      buildSignedMusicUploadRequest(
+        uploadUrl = signature.uploadEndpoint.ifBlank { uploadEndpoint },
+        fileName = safeFileName,
+        fileBody = requestBody,
+        apiKey = signature.apiKey,
+        timestamp = signature.timestamp,
+        signature = signature.signature,
+        folder = signature.folder,
+        publicId = signature.publicId,
+        overwrite = signature.overwrite,
+        allowedFormats = signature.allowedFormats,
+      )
+    return executeCall(
+      request = request,
+      isAuthenticatedUpload = false,
+      expectedPreset = "signed:${signature.folder}",
+    )
+  }
+
+  internal fun buildSignedMusicUploadRequest(
+    uploadUrl: String = uploadEndpoint,
+    fileName: String,
+    fileBody: RequestBody,
+    apiKey: String,
+    timestamp: String,
+    signature: String,
+    folder: String = CLOUDINARY_MUSIC_FOLDER,
+    publicId: String,
+    overwrite: String = "false",
+    allowedFormats: String = "",
+  ): Request {
+    val builder =
+      MultipartBody.Builder()
+        .setType(MultipartBody.FORM)
+        .addFormDataPart("api_key", apiKey)
+        .addFormDataPart("timestamp", timestamp)
+        .addFormDataPart("signature", signature)
+        .addFormDataPart("folder", folder)
+        .addFormDataPart("public_id", publicId)
+        .addFormDataPart("overwrite", overwrite)
+    if (allowedFormats.isNotBlank()) {
+      builder.addFormDataPart("allowed_formats", allowedFormats)
+    }
+    val multipartBody =
+      builder
+        .addFormDataPart("file", fileName, fileBody)
+        .build()
+
+    return Request.Builder()
+      .url(uploadUrl)
+      .post(multipartBody)
+      .build()
+  }
+
+  private suspend fun requestMusicUploadSignature(
+    workerBaseUrl: String,
+    firebaseIdToken: String,
+    publicId: String,
+    installationId: String?,
+  ): Result<MusicUploadSignatureParams> {
+    val cleanBase = PushDispatchClient.resolveConfiguredWorkerUrl(workerBaseUrl)?.removeSuffix("/notify")
+      ?: return Result.failure(IllegalStateException("VYNOZA Worker URL is not configured."))
+    if (firebaseIdToken.isBlank()) {
+      return Result.failure(IllegalStateException("Sign in again to authorize audio uploads."))
+    }
+
+    val payload = JSONObject().apply { put("publicId", publicId.trim()) }
+    val requestBuilder =
+      Request.Builder()
+        .url("$cleanBase/music/admin/upload-signature")
+        .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+        .header("Authorization", "Bearer $firebaseIdToken")
+        .header("Accept", "application/json")
+    installationId?.trim()?.takeIf { it.isNotEmpty() }?.let {
+      requestBuilder.header("X-Vynoza-Installation-Id", it)
+    }
+    val request = requestBuilder.build()
+
+    return suspendCancellableCoroutine { continuation ->
+      val call = client.newCall(request)
+      continuation.invokeOnCancellation { call.cancel() }
+      call.enqueue(
+        object : Callback {
+          override fun onFailure(call: Call, e: IOException) {
+            if (continuation.isActive) {
+              continuation.resume(Result.failure(e))
+            }
+          }
+
+          override fun onResponse(call: Call, response: Response) {
+            response.use { res ->
+              val bodyText = runCatching { res.body?.string().orEmpty() }.getOrDefault("")
+              if (!continuation.isActive) return
+              if (!res.isSuccessful) {
+                val errMsg =
+                  runCatching { JSONObject(bodyText).optString("error", "").takeIf { it.isNotBlank() } }
+                    .getOrNull() ?: "Worker signature request failed (${res.code})."
+                continuation.resume(Result.failure(IOException(errMsg)))
+                return
+              }
+              val parsed =
+                runCatching {
+                  val json = JSONObject(bodyText)
+                  require(json.optBoolean("signed", false)) { "Worker did not return a signed upload token." }
+                  val apiKey = json.optString("apiKey", "").trim()
+                  val timestamp = json.optString("timestamp", "").trim()
+                  val sig = json.optString("signature", "").trim()
+                  val folder = json.optString("folder", CLOUDINARY_MUSIC_FOLDER).trim()
+                  val signedPublicId = json.optString("publicId", publicId).trim()
+                  val overwrite = json.optString("overwrite", "false").trim()
+                  val allowedFormats = json.optString("allowedFormats", "").trim()
+                  val endpoint = json.optString("uploadEndpoint", uploadEndpoint).trim().ifBlank { uploadEndpoint }
+                  require(apiKey.isNotEmpty() && timestamp.isNotEmpty() && sig.isNotEmpty()) {
+                    "Incomplete Cloudinary signature from Worker."
+                  }
+                  MusicUploadSignatureParams(
+                    apiKey = apiKey,
+                    timestamp = timestamp,
+                    signature = sig,
+                    folder = folder,
+                    publicId = signedPublicId,
+                    overwrite = overwrite,
+                    allowedFormats = allowedFormats,
+                    uploadEndpoint = endpoint,
+                  )
+                }
+              continuation.resume(parsed)
+            }
+          }
+        }
+      )
+    }
+  }
+
+  private fun sanitizeAudioFileName(rawName: String, mimeType: String): String {
+    val trimmed = rawName.trim().replace(Regex("[^a-zA-Z0-9._-]"), "_")
+    if (trimmed.isNotBlank() && trimmed.contains('.')) {
+      return trimmed.take(80)
+    }
+    val ext =
+      when (mimeType.lowercase()) {
+        "audio/mp4", "audio/m4a", "audio/x-m4a", "audio/aac" -> "m4a"
+        "audio/ogg", "application/ogg" -> "ogg"
+        "audio/wav", "audio/x-wav" -> "wav"
+        "audio/flac" -> "flac"
+        else -> "mp3"
+      }
+    return "vynoza_audio.$ext"
+  }
+
+  private data class MusicUploadSignatureParams(
+    val apiKey: String,
+    val timestamp: String,
+    val signature: String,
+    val folder: String,
+    val publicId: String,
+    val overwrite: String,
+    val allowedFormats: String,
+    val uploadEndpoint: String,
+  )
+
   internal companion object {
     const val CLOUDINARY_CLOUD_NAME = "idkq3e9l"
     const val CLOUDINARY_UPLOAD_PRESET = "vynoza_videos"
     const val CLOUDINARY_UPLOAD_FOLDER = "vynoza/videos"
     const val CLOUDINARY_AVATAR_PRESET = "vynoza_avatars"
     const val CLOUDINARY_AVATAR_FOLDER = "vynoza/avatars"
+    const val CLOUDINARY_MUSIC_FOLDER = "vynoza/music"
     const val CLOUDINARY_VIDEO_UPLOAD_ENDPOINT =
       "https://api.cloudinary.com/v1_1/$CLOUDINARY_CLOUD_NAME/video/upload"
     const val CLOUDINARY_IMAGE_UPLOAD_ENDPOINT =

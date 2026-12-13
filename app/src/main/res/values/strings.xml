@@ -153,10 +153,24 @@
 
     <!-- Music Studio -->
     <string name="music_studio_title">Music Studio</string>
-    <string name="music_studio_audius_subtitle">Stream &amp; trim open creator tracks</string>
+    <string name="music_studio_audius_subtitle">Stream &amp; trim VYNOZA library &amp; Audius tracks</string>
     <string name="music_studio_back">Close Music Studio</string>
-    <string name="music_studio_search_hint">Search Audius songs, artists, or moods</string>
+    <string name="music_studio_search_hint">Search VYNOZA &amp; Audius songs, artists, or moods</string>
     <string name="music_studio_use_sound">Use Sound</string>
+
+    <!-- Admin Music Manager -->
+    <string name="admin_music_title">Music Library Manager</string>
+    <string name="settings_music_manager_subtitle">Bulk upload &amp; manage public VYNOZA library audio</string>
+    <string name="admin_music_refresh">Refresh library</string>
+    <string name="admin_music_verifying">Verifying owner access...</string>
+    <string name="admin_music_retry">Retry</string>
+    <string name="admin_music_missing_cloudinary_secrets">Worker signing secrets (CLOUDINARY_API_KEY and CLOUDINARY_API_SECRET) are not configured yet. Configure them on the Cloudflare Worker before uploading.</string>
+    <string name="admin_music_bulk_title">Bulk Audio Upload</string>
+    <string name="admin_music_bulk_subtitle">Select one or many MP3, M4A, AAC, OGG, WAV, or FLAC files. Duplicate files are detected automatically before upload.</string>
+    <string name="admin_music_select_files">Select Audio Files</string>
+    <string name="admin_music_delete_dialog_title">Delete Library Track?</string>
+    <string name="admin_music_delete_confirm">Delete Track</string>
+    <string name="studio_music_cancel">Cancel</string>
 
     <!-- Camera Studio -->
     <string name="camera_studio_title">Camera Studio</string>

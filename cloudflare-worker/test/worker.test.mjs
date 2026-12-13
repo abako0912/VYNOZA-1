@@ -1686,3 +1686,734 @@ test("Worker enforces strict auth_time, paginated revocation lookup, authenticat
   assert.equal(allowedUsernameRes.status, 200);
   assert.equal((await allowedUsernameRes.json()).creator.userId, "alice");
 });
+
+test("Worker enforces owner-only UID gating, fail-closed Cloudinary credentials, SHA-1 music upload signing, metadata save/list, and delete", async () => {
+  resetWorkerCachesForTest();
+  const fixtures = await generateRsaTestFixtures();
+  const db = createInMemoryD1();
+  const nowMs = 1_700_050_000_000;
+  const nowSec = Math.floor(nowMs / 1000);
+  const activeAuthTimeSec = nowSec - 10;
+
+  async function expectedSha1Hex(input) {
+    const digest = await crypto.subtle.digest("SHA-1", new TextEncoder().encode(input));
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  }
+
+  const musicStore = new Map();
+  musicStore.set("vyz_existing_1", {
+    name: `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/music_tracks/vyz_existing_1`,
+    fields: {
+      trackId: { stringValue: "vyz_existing_1" },
+      title: { stringValue: "Existing Sunset" },
+      artistName: { stringValue: "VYNOZA Sound" },
+      genre: { stringValue: "Electronic" },
+      mood: { stringValue: "Warm" },
+      durationSeconds: { integerValue: "95" },
+      fileSizeBytes: { integerValue: "2048000" },
+      mimeType: { stringValue: "audio/mpeg" },
+      sha256: { stringValue: "a".repeat(64) },
+      streamUrl: { stringValue: "https://res.cloudinary.com/idkq3e9l/video/upload/v1/vynoza/music/vyz_existing_1.mp3" },
+      cloudinaryPublicId: { stringValue: "vynoza/music/vyz_existing_1" },
+      published: { booleanValue: true },
+      playCount: { integerValue: "42" },
+      uploadedByUid: { stringValue: "owner_uid_1" },
+      createdAt: { timestampValue: "2026-01-01T00:00:00.000Z" },
+      updatedAt: { timestampValue: "2026-01-01T00:00:00.000Z" },
+    },
+  });
+
+  const cloudinaryDestroyCalls = [];
+  const deletedFirestorePaths = [];
+
+  const mockFetch = async (url, init = {}) => {
+    const target = String(url);
+    if (target.includes("securetoken@system.gserviceaccount.com")) {
+      return new Response(JSON.stringify({ keys: [fixtures.firebasePublicJwk] }), {
+        status: 200,
+        headers: { "cache-control": "public, max-age=3600" },
+      });
+    }
+    if (target === "https://oauth2.googleapis.com/token") {
+      return new Response(JSON.stringify({ access_token: "sa_tok_music", expires_in: 3600 }), { status: 200 });
+    }
+    if (target.endsWith("/documents/users/owner_uid_1/sessions/inst_owner")) {
+      return new Response(
+        JSON.stringify({
+          fields: {
+            installationId: { stringValue: "inst_owner" },
+            userId: { stringValue: "owner_uid_1" },
+            revoked: { booleanValue: false },
+            createdAt: { timestampValue: new Date(nowMs - 5000).toISOString() },
+            lastActiveAt: { timestampValue: new Date(nowMs - 5000).toISOString() },
+            expiresAt: { timestampValue: new Date(nowMs + 30 * 86400 * 1000).toISOString() },
+            authTimeSec: { integerValue: String(activeAuthTimeSec) },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (target.endsWith("/documents/users/regular_bob/sessions/inst_bob")) {
+      return new Response(
+        JSON.stringify({
+          fields: {
+            installationId: { stringValue: "inst_bob" },
+            userId: { stringValue: "regular_bob" },
+            revoked: { booleanValue: false },
+            createdAt: { timestampValue: new Date(nowMs - 5000).toISOString() },
+            lastActiveAt: { timestampValue: new Date(nowMs - 5000).toISOString() },
+            expiresAt: { timestampValue: new Date(nowMs + 30 * 86400 * 1000).toISOString() },
+            authTimeSec: { integerValue: String(activeAuthTimeSec) },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (target.includes("/documents/music_tracks?")) {
+      return new Response(JSON.stringify({ documents: Array.from(musicStore.values()) }), { status: 200 });
+    }
+    if (target.includes(":runQuery") && (init.method || "").toUpperCase() === "POST") {
+      const parsed = JSON.parse(init.body || "{}");
+      const fieldFilter = parsed?.structuredQuery?.where?.fieldFilter;
+      if (fieldFilter?.field?.fieldPath === "sha256") {
+        const needle = fieldFilter?.value?.stringValue || "";
+        const matches = Array.from(musicStore.values())
+          .filter((doc) => doc?.fields?.sha256?.stringValue === needle)
+          .map((doc) => ({ document: doc }));
+        return new Response(JSON.stringify(matches), { status: 200 });
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    }
+    const trackMatch = target.match(/\/documents\/music_tracks\/([^/?]+)/);
+    if (trackMatch) {
+      const trackId = decodeURIComponent(trackMatch[1]);
+      if ((init.method || "GET").toUpperCase() === "GET") {
+        const doc = musicStore.get(trackId);
+        return doc
+          ? new Response(JSON.stringify(doc), { status: 200 })
+          : new Response(JSON.stringify({ error: { status: "NOT_FOUND" } }), { status: 404 });
+      }
+      if ((init.method || "").toUpperCase() === "PATCH") {
+        const body = JSON.parse(init.body);
+        const saved = {
+          name: `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/music_tracks/${trackId}`,
+          fields: body.fields,
+        };
+        musicStore.set(trackId, saved);
+        return new Response(JSON.stringify(saved), { status: 200 });
+      }
+      if ((init.method || "").toUpperCase() === "DELETE") {
+        deletedFirestorePaths.push(trackId);
+        musicStore.delete(trackId);
+        return new Response("{}", { status: 200 });
+      }
+    }
+    if (target === "https://api.cloudinary.com/v1_1/idkq3e9l/video/destroy") {
+      cloudinaryDestroyCalls.push(String(init.body || ""));
+      return new Response(JSON.stringify({ result: "ok" }), { status: 200 });
+    }
+    return new Response("Not found", { status: 404 });
+  };
+
+  const baseEnv = {
+    FIREBASE_PROJECT_ID: PROJECT_ID,
+    FIRESTORE_DATABASE_ID: DATABASE_ID,
+    FIREBASE_SERVICE_ACCOUNT_EMAIL: "worker@test.iam.gserviceaccount.com",
+    FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY: fixtures.saPem,
+    CLOUDINARY_CLOUD_NAME: "idkq3e9l",
+    CLOUDINARY_API_KEY: "test_cloud_key",
+    CLOUDINARY_API_SECRET: "test_cloud_secret",
+    LIBRARY_OWNER_UID: "owner_uid_1",
+    DB: db,
+  };
+
+  const ownerJwt = await signFirebaseJwt(fixtures.firebasePrivateKey, "owner_uid_1", nowSec, 3600, activeAuthTimeSec);
+  const bobJwt = await signFirebaseJwt(fixtures.firebasePrivateKey, "regular_bob", nowSec, 3600, activeAuthTimeSec);
+
+  // 1. Status reflects unconfigured owner when LIBRARY_OWNER_UID is missing
+  const unconfiguredStatusRes = await handleRequest(
+    new Request("https://worker.test/music/admin/status", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ownerJwt}`,
+        "x-vynoza-installation-id": "inst_owner",
+        "content-type": "application/json",
+      },
+      body: "{}",
+    }),
+    { ...baseEnv, LIBRARY_OWNER_UID: "" },
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(unconfiguredStatusRes.status, 200);
+  const unconfiguredStatus = await unconfiguredStatusRes.json();
+  assert.equal(unconfiguredStatus.isOwner, false);
+  assert.equal(unconfiguredStatus.ownerConfigured, false);
+
+  // 2. Non-owner is denied admin status & blocked (403) from signature/save/list/delete
+  const bobStatusRes = await handleRequest(
+    new Request("https://worker.test/music/admin/status", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${bobJwt}`,
+        "x-vynoza-installation-id": "inst_bob",
+        "content-type": "application/json",
+      },
+      body: "{}",
+    }),
+    baseEnv,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(bobStatusRes.status, 200);
+  const bobStatus = await bobStatusRes.json();
+  assert.equal(bobStatus.isOwner, false);
+  assert.equal(bobStatus.ownerConfigured, true);
+
+  const bobSignRes = await handleRequest(
+    new Request("https://worker.test/music/admin/upload-signature", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${bobJwt}`,
+        "x-vynoza-installation-id": "inst_bob",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ publicId: "vyz_new_track" }),
+    }),
+    baseEnv,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(bobSignRes.status, 403);
+  assert.equal((await bobSignRes.json()).code, "music_admin_forbidden");
+
+  // 3. Owner upload signature fails closed (503) if LIBRARY_OWNER_UID or Cloudinary secrets are absent (never unsigned!)
+  const missingOwnerSignRes = await handleRequest(
+    new Request("https://worker.test/music/admin/upload-signature", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ownerJwt}`,
+        "x-vynoza-installation-id": "inst_owner",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ publicId: "vyz_new_track" }),
+    }),
+    { ...baseEnv, LIBRARY_OWNER_UID: "" },
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(missingOwnerSignRes.status, 503);
+  assert.equal((await missingOwnerSignRes.json()).code, "library_owner_not_configured");
+
+  const missingCloudRes = await handleRequest(
+    new Request("https://worker.test/music/admin/upload-signature", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ownerJwt}`,
+        "x-vynoza-installation-id": "inst_owner",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ publicId: "vyz_new_track" }),
+    }),
+    { ...baseEnv, CLOUDINARY_API_KEY: "", CLOUDINARY_API_SECRET: "" },
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(missingCloudRes.status, 503);
+  assert.equal((await missingCloudRes.json()).code, "cloudinary_credentials_not_configured");
+
+  // 4. Owner upload signature succeeds with exact SHA-1 signature and folder vynoza/music
+  const ownerStatusRes = await handleRequest(
+    new Request("https://worker.test/music/admin/status", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ownerJwt}`,
+        "x-vynoza-installation-id": "inst_owner",
+        "content-type": "application/json",
+      },
+      body: "{}",
+    }),
+    baseEnv,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(ownerStatusRes.status, 200);
+  const ownerStatus = await ownerStatusRes.json();
+  assert.equal(ownerStatus.isOwner, true);
+  assert.equal(ownerStatus.cloudinaryConfigured, true);
+
+  const ownerSignRes = await handleRequest(
+    new Request("https://worker.test/music/admin/upload-signature", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ownerJwt}`,
+        "x-vynoza-installation-id": "inst_owner",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ publicId: "vyz_new_track" }),
+    }),
+    baseEnv,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(ownerSignRes.status, 200);
+  const signJson = await ownerSignRes.json();
+  assert.equal(signJson.signed, true);
+  assert.equal(signJson.folder, "vynoza/music");
+  assert.equal(signJson.overwrite, "false");
+  assert.equal(signJson.allowedFormats, "aac,flac,m4a,mp3,ogg,opus,wav");
+  assert.equal(signJson.resourceType, "video");
+  assert.equal(signJson.uploadEndpoint, "https://api.cloudinary.com/v1_1/idkq3e9l/video/upload");
+  const expectedSig = await expectedSha1Hex(
+    `allowed_formats=aac,flac,m4a,mp3,ogg,opus,wav&folder=vynoza/music&overwrite=false&public_id=vyz_new_track&timestamp=${nowSec}test_cloud_secret`
+  );
+  assert.equal(signJson.signature, expectedSig);
+
+  // 5. Save track rejects non-Cloudinary stream URLs and preserves createdAt + playCount on metadata edits
+  const badUrlSaveRes = await handleRequest(
+    new Request("https://worker.test/music/admin/tracks/save", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ownerJwt}`,
+        "x-vynoza-installation-id": "inst_owner",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        trackId: "vyz_existing_1",
+        title: "Bad URL Track",
+        artistName: "VYNOZA",
+        genre: "Electronic",
+        durationSeconds: 95,
+        fileSizeBytes: 2048000,
+        mimeType: "audio/mpeg",
+        sha256: "a".repeat(64),
+        streamUrl: "https://evil.example.com/music.mp3",
+        cloudinaryPublicId: "vynoza/music/vyz_existing_1",
+        published: true,
+      }),
+    }),
+    baseEnv,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(badUrlSaveRes.status, 400);
+
+  const editSaveRes = await handleRequest(
+    new Request("https://worker.test/music/admin/tracks/save", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ownerJwt}`,
+        "x-vynoza-installation-id": "inst_owner",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        trackId: "vyz_existing_1",
+        title: "Updated Sunset",
+        artistName: "VYNOZA Sound",
+        genre: "Chillwave",
+        mood: "Dreamy",
+        durationSeconds: 95,
+        fileSizeBytes: 2048000,
+        mimeType: "audio/mpeg",
+        sha256: "a".repeat(64),
+        streamUrl: "https://res.cloudinary.com/idkq3e9l/video/upload/v1/vynoza/music/vyz_existing_1.mp3",
+        cloudinaryPublicId: "vynoza/music/vyz_existing_1",
+        published: false,
+      }),
+    }),
+    baseEnv,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(editSaveRes.status, 200);
+  const edited = (await editSaveRes.json()).track;
+  assert.equal(edited.title, "Updated Sunset");
+  assert.equal(edited.published, false);
+  assert.equal(edited.playCount, 42);
+  assert.equal(edited.createdAtMs, Date.parse("2026-01-01T00:00:00.000Z"));
+
+  const listRes = await handleRequest(
+    new Request("https://worker.test/music/admin/tracks/list", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ownerJwt}`,
+        "x-vynoza-installation-id": "inst_owner",
+        "content-type": "application/json",
+      },
+      body: "{}",
+    }),
+    baseEnv,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(listRes.status, 200);
+  const listed = (await listRes.json()).tracks;
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].trackId, "vyz_existing_1");
+
+  // 6. Delete calls signed Cloudinary /video/destroy and removes Firestore doc
+  const delRes = await handleRequest(
+    new Request("https://worker.test/music/admin/delete", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ownerJwt}`,
+        "x-vynoza-installation-id": "inst_owner",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ trackId: "vyz_existing_1" }),
+    }),
+    baseEnv,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(delRes.status, 200);
+  const delBody = await delRes.json();
+  assert.equal(delBody.deleted, true);
+  assert.equal(cloudinaryDestroyCalls.length, 1);
+  const destroyParams = new URLSearchParams(cloudinaryDestroyCalls[0]);
+  assert.equal(destroyParams.get("public_id"), "vynoza/music/vyz_existing_1");
+  const expectedDestroySig = await expectedSha1Hex(
+    `public_id=vynoza/music/vyz_existing_1&timestamp=${nowSec}test_cloud_secret`
+  );
+  assert.equal(destroyParams.get("signature"), expectedDestroySig);
+  assert.deepEqual(deletedFirestorePaths, ["vyz_existing_1"]);
+});
+
+test("Worker hardens music upload signing, asset immutability, SHA-256 deduplication, and music-folder delete scope", async () => {
+  resetWorkerCachesForTest();
+  const fixtures = await generateRsaTestFixtures();
+  const db = createInMemoryD1();
+  const nowMs = 1_700_060_000_000;
+  const nowSec = Math.floor(nowMs / 1000);
+  const activeAuthTimeSec = nowSec - 10;
+
+  const musicStore = new Map();
+  musicStore.set("vyz_existing_1", {
+    name: `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/music_tracks/vyz_existing_1`,
+    fields: {
+      trackId: { stringValue: "vyz_existing_1" },
+      title: { stringValue: "Owner One Beat" },
+      artistName: { stringValue: "VYNOZA Sound" },
+      genre: { stringValue: "Electronic" },
+      mood: { stringValue: "Warm" },
+      durationSeconds: { integerValue: "95" },
+      fileSizeBytes: { integerValue: "2048000" },
+      mimeType: { stringValue: "audio/mpeg" },
+      sha256: { stringValue: "a".repeat(64) },
+      streamUrl: { stringValue: "https://res.cloudinary.com/idkq3e9l/video/upload/v1/vynoza/music/vyz_existing_1.mp3" },
+      cloudinaryPublicId: { stringValue: "vynoza/music/vyz_existing_1" },
+      published: { booleanValue: true },
+      playCount: { integerValue: "5" },
+      uploadedByUid: { stringValue: "owner_uid_1" },
+      createdAt: { timestampValue: "2026-01-01T00:00:00.000Z" },
+      updatedAt: { timestampValue: "2026-01-01T00:00:00.000Z" },
+    },
+  });
+  musicStore.set("vyz_polluted_scope", {
+    name: `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/music_tracks/vyz_polluted_scope`,
+    fields: {
+      trackId: { stringValue: "vyz_polluted_scope" },
+      title: { stringValue: "Legacy Polluted Doc" },
+      artistName: { stringValue: "VYNOZA Sound" },
+      genre: { stringValue: "Electronic" },
+      mood: { stringValue: "" },
+      durationSeconds: { integerValue: "60" },
+      fileSizeBytes: { integerValue: "1000000" },
+      mimeType: { stringValue: "audio/mpeg" },
+      sha256: { stringValue: "b".repeat(64) },
+      streamUrl: { stringValue: "https://res.cloudinary.com/idkq3e9l/video/upload/v1/vynoza/videos/vid_1.mp4" },
+      cloudinaryPublicId: { stringValue: "vynoza/videos/vid_1" },
+      published: { booleanValue: false },
+      playCount: { integerValue: "0" },
+      uploadedByUid: { stringValue: "owner_uid_1" },
+      createdAt: { timestampValue: "2026-01-01T00:00:00.000Z" },
+      updatedAt: { timestampValue: "2026-01-01T00:00:00.000Z" },
+    },
+  });
+
+  const cloudinaryDestroyCalls = [];
+  const deletedFirestorePaths = [];
+  let releaseConcurrentRunQuery = null;
+
+  const mockFetch = async (url, init = {}) => {
+    const target = String(url);
+    if (target.includes("securetoken@system.gserviceaccount.com")) {
+      return new Response(JSON.stringify({ keys: [fixtures.firebasePublicJwk] }), {
+        status: 200,
+        headers: { "cache-control": "public, max-age=3600" },
+      });
+    }
+    if (target === "https://oauth2.googleapis.com/token") {
+      return new Response(JSON.stringify({ access_token: "sa_tok_hardening", expires_in: 3600 }), { status: 200 });
+    }
+    if (target.endsWith("/documents/users/owner_uid_1/sessions/inst_owner1")) {
+      return new Response(
+        JSON.stringify({
+          fields: {
+            installationId: { stringValue: "inst_owner1" },
+            userId: { stringValue: "owner_uid_1" },
+            revoked: { booleanValue: false },
+            createdAt: { timestampValue: new Date(nowMs - 5000).toISOString() },
+            lastActiveAt: { timestampValue: new Date(nowMs - 5000).toISOString() },
+            expiresAt: { timestampValue: new Date(nowMs + 30 * 86400 * 1000).toISOString() },
+            authTimeSec: { integerValue: String(activeAuthTimeSec) },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (target.endsWith("/documents/users/owner_uid_2/sessions/inst_owner2")) {
+      return new Response(
+        JSON.stringify({
+          fields: {
+            installationId: { stringValue: "inst_owner2" },
+            userId: { stringValue: "owner_uid_2" },
+            revoked: { booleanValue: false },
+            createdAt: { timestampValue: new Date(nowMs - 5000).toISOString() },
+            lastActiveAt: { timestampValue: new Date(nowMs - 5000).toISOString() },
+            expiresAt: { timestampValue: new Date(nowMs + 30 * 86400 * 1000).toISOString() },
+            authTimeSec: { integerValue: String(activeAuthTimeSec) },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (target.includes(":runQuery") && (init.method || "").toUpperCase() === "POST") {
+      const parsed = JSON.parse(init.body || "{}");
+      const fieldFilter = parsed?.structuredQuery?.where?.fieldFilter;
+      if (fieldFilter?.field?.fieldPath === "sha256") {
+        const needle = fieldFilter?.value?.stringValue || "";
+        if (needle === "e".repeat(64) && releaseConcurrentRunQuery) {
+          await new Promise((resolve) => {
+            const fn = releaseConcurrentRunQuery;
+            releaseConcurrentRunQuery = () => resolve();
+            fn();
+          });
+        }
+        const matches = Array.from(musicStore.values())
+          .filter((doc) => doc?.fields?.sha256?.stringValue === needle)
+          .map((doc) => ({ document: doc }));
+        return new Response(JSON.stringify(matches), { status: 200 });
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    }
+    const trackMatch = target.match(/\/documents\/music_tracks\/([^/?]+)/);
+    if (trackMatch) {
+      const trackId = decodeURIComponent(trackMatch[1]);
+      if ((init.method || "GET").toUpperCase() === "GET") {
+        const doc = musicStore.get(trackId);
+        return doc
+          ? new Response(JSON.stringify(doc), { status: 200 })
+          : new Response(JSON.stringify({ error: { status: "NOT_FOUND" } }), { status: 404 });
+      }
+      if ((init.method || "").toUpperCase() === "PATCH") {
+        const body = JSON.parse(init.body);
+        const saved = {
+          name: `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/music_tracks/${trackId}`,
+          fields: body.fields,
+        };
+        musicStore.set(trackId, saved);
+        return new Response(JSON.stringify(saved), { status: 200 });
+      }
+      if ((init.method || "").toUpperCase() === "DELETE") {
+        deletedFirestorePaths.push(trackId);
+        musicStore.delete(trackId);
+        return new Response("{}", { status: 200 });
+      }
+    }
+    if (target === "https://api.cloudinary.com/v1_1/idkq3e9l/video/destroy") {
+      cloudinaryDestroyCalls.push(String(init.body || ""));
+      return new Response(JSON.stringify({ result: "ok" }), { status: 200 });
+    }
+    return new Response("Not found", { status: 404 });
+  };
+
+  const env = {
+    FIREBASE_PROJECT_ID: PROJECT_ID,
+    FIRESTORE_DATABASE_ID: DATABASE_ID,
+    FIREBASE_SERVICE_ACCOUNT_EMAIL: "worker@test.iam.gserviceaccount.com",
+    FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY: fixtures.saPem,
+    CLOUDINARY_CLOUD_NAME: "idkq3e9l",
+    CLOUDINARY_API_KEY: "test_cloud_key",
+    CLOUDINARY_API_SECRET: "test_cloud_secret",
+    LIBRARY_OWNER_UID: "owner_uid_1,owner_uid_2",
+    DB: db,
+  };
+
+  const owner1Jwt = await signFirebaseJwt(fixtures.firebasePrivateKey, "owner_uid_1", nowSec, 3600, activeAuthTimeSec);
+  const owner2Jwt = await signFirebaseJwt(fixtures.firebasePrivateKey, "owner_uid_2", nowSec, 3600, activeAuthTimeSec);
+
+  const postOwner1 = (path, payload) =>
+    handleRequest(
+      new Request(`https://worker.test${path}`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${owner1Jwt}`,
+          "x-vynoza-installation-id": "inst_owner1",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(payload),
+      }),
+      env,
+      { fetchImpl: mockFetch, nowMs: () => nowMs }
+    );
+
+  const postOwner2 = (path, payload) =>
+    handleRequest(
+      new Request(`https://worker.test${path}`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${owner2Jwt}`,
+          "x-vynoza-installation-id": "inst_owner2",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(payload),
+      }),
+      env,
+      { fetchImpl: mockFetch, nowMs: () => nowMs }
+    );
+
+  // 1. Upload signature blocks overwriting existing saved tracks and cross-owner tracks
+  const overwriteSameOwner = await postOwner1("/music/admin/upload-signature", { publicId: "vyz_existing_1" });
+  assert.equal(overwriteSameOwner.status, 409);
+  assert.equal((await overwriteSameOwner.json()).code, "track_already_exists");
+
+  const overwriteOtherOwner = await postOwner2("/music/admin/upload-signature", { publicId: "vyz_existing_1" });
+  assert.equal(overwriteOtherOwner.status, 403);
+  assert.equal((await overwriteOtherOwner.json()).code, "track_owner_mismatch");
+
+  // 2. Save rejects non-audio MIME, invalid publicId, mismatched streamUrl path, immutable field tampering, and cross-owner edits
+  const baseNewPayload = {
+    trackId: "vyz_new_clean",
+    title: "Clean Beat",
+    artistName: "VYNOZA Sound",
+    genre: "Electronic",
+    durationSeconds: 80,
+    fileSizeBytes: 1_500_000,
+    mimeType: "audio/mpeg",
+    sha256: "c".repeat(64),
+    streamUrl: "https://res.cloudinary.com/idkq3e9l/video/upload/v1/vynoza/music/vyz_new_clean.mp3",
+    cloudinaryPublicId: "vynoza/music/vyz_new_clean",
+    published: true,
+  };
+
+  assert.equal((await postOwner1("/music/admin/tracks/save", { ...baseNewPayload, mimeType: "video/mp4" })).status, 400);
+  assert.equal(
+    (await postOwner1("/music/admin/tracks/save", { ...baseNewPayload, cloudinaryPublicId: "vynoza/videos/vyz_new_clean" })).status,
+    400
+  );
+  assert.equal(
+    (
+      await postOwner1("/music/admin/tracks/save", {
+        ...baseNewPayload,
+        streamUrl: "https://res.cloudinary.com/idkq3e9l/video/upload/v1/vynoza/videos/vyz_new_clean.mp4",
+      })
+    ).status,
+    400
+  );
+  assert.equal(
+    (
+      await postOwner1("/music/admin/tracks/save", {
+        ...baseNewPayload,
+        streamUrl: "https://res.cloudinary.com/idkq3e9l/video/upload/v1/vynoza/music/vyz_other.mp3",
+      })
+    ).status,
+    400
+  );
+
+  const crossOwnerEdit = await postOwner2("/music/admin/tracks/save", {
+    trackId: "vyz_existing_1",
+    title: "Stolen Edit",
+    artistName: "VYNOZA Sound",
+    genre: "Electronic",
+    durationSeconds: 95,
+    fileSizeBytes: 2048000,
+    mimeType: "audio/mpeg",
+    sha256: "a".repeat(64),
+    streamUrl: "https://res.cloudinary.com/idkq3e9l/video/upload/v1/vynoza/music/vyz_existing_1.mp3",
+    cloudinaryPublicId: "vynoza/music/vyz_existing_1",
+    published: true,
+  });
+  assert.equal(crossOwnerEdit.status, 403);
+  assert.equal((await crossOwnerEdit.json()).code, "track_owner_mismatch");
+
+  const immutableTamper = await postOwner1("/music/admin/tracks/save", {
+    trackId: "vyz_existing_1",
+    title: "Owner One Beat",
+    artistName: "VYNOZA Sound",
+    genre: "Electronic",
+    durationSeconds: 95,
+    fileSizeBytes: 2048000,
+    mimeType: "audio/mpeg",
+    sha256: "f".repeat(64),
+    streamUrl: "https://res.cloudinary.com/idkq3e9l/video/upload/v1/vynoza/music/vyz_existing_1.mp3",
+    cloudinaryPublicId: "vynoza/music/vyz_existing_1",
+    published: true,
+  });
+  assert.equal(immutableTamper.status, 409);
+  assert.equal((await immutableTamper.json()).code, "immutable_audio_asset");
+
+  // 3. Server-side SHA-256 duplicate protection (persisted & concurrent in-flight)
+  const dupHashRes = await postOwner1("/music/admin/tracks/save", {
+    ...baseNewPayload,
+    trackId: "vyz_dup_copy",
+    sha256: "a".repeat(64),
+    streamUrl: "https://res.cloudinary.com/idkq3e9l/video/upload/v1/vynoza/music/vyz_dup_copy.mp3",
+    cloudinaryPublicId: "vynoza/music/vyz_dup_copy",
+  });
+  assert.equal(dupHashRes.status, 409);
+  const dupHashJson = await dupHashRes.json();
+  assert.equal(dupHashJson.code, "duplicate_sha256");
+  assert.equal(dupHashJson.existingTrackId, "vyz_existing_1");
+
+  let resolveGate = null;
+  const enteredRunQuery = new Promise((resolve) => {
+    releaseConcurrentRunQuery = () => resolve();
+  });
+  const concurrentPromise1 = postOwner1("/music/admin/tracks/save", {
+    ...baseNewPayload,
+    trackId: "vyz_conc_1",
+    sha256: "e".repeat(64),
+    streamUrl: "https://res.cloudinary.com/idkq3e9l/video/upload/v1/vynoza/music/vyz_conc_1.mp3",
+    cloudinaryPublicId: "vynoza/music/vyz_conc_1",
+  });
+  await enteredRunQuery;
+  const finishGate = releaseConcurrentRunQuery;
+
+  const concurrentRes2 = await postOwner1("/music/admin/tracks/save", {
+    ...baseNewPayload,
+    trackId: "vyz_conc_2",
+    sha256: "e".repeat(64),
+    streamUrl: "https://res.cloudinary.com/idkq3e9l/video/upload/v1/vynoza/music/vyz_conc_2.mp3",
+    cloudinaryPublicId: "vynoza/music/vyz_conc_2",
+  });
+  assert.equal(concurrentRes2.status, 409);
+  assert.equal((await concurrentRes2.json()).code, "duplicate_sha256_in_flight");
+
+  finishGate();
+  const concurrentRes1 = await concurrentPromise1;
+  assert.equal(concurrentRes1.status, 200);
+
+  // 4. Delete enforces ownership, strict vynoza/music/ scope, and safe orphan cleanup
+  const crossOwnerDel = await postOwner2("/music/admin/delete", { trackId: "vyz_existing_1" });
+  assert.equal(crossOwnerDel.status, 403);
+  assert.equal((await crossOwnerDel.json()).code, "track_owner_mismatch");
+
+  const pollutedScopeDel = await postOwner1("/music/admin/delete", { trackId: "vyz_polluted_scope" });
+  assert.equal(pollutedScopeDel.status, 403);
+  assert.equal((await pollutedScopeDel.json()).code, "invalid_music_public_id");
+
+  const mismatchedPublicIdDel = await postOwner1("/music/admin/delete", {
+    trackId: "vyz_existing_1",
+    publicId: "vynoza/videos/vyz_existing_1",
+  });
+  assert.equal(mismatchedPublicIdDel.status, 403);
+
+  const badOrphanDel = await postOwner1("/music/admin/delete", {
+    trackId: "not_music_prefix",
+    publicId: "vynoza/videos/not_music_prefix",
+  });
+  assert.equal(badOrphanDel.status, 403);
+  assert.equal(cloudinaryDestroyCalls.length, 0);
+
+  const validOrphanDel = await postOwner1("/music/admin/delete", {
+    trackId: "vyz_orphan_1",
+    publicId: "vynoza/music/vyz_orphan_1",
+  });
+  assert.equal(validOrphanDel.status, 200);
+  assert.equal(cloudinaryDestroyCalls.length, 1);
+  assert.equal(new URLSearchParams(cloudinaryDestroyCalls[0]).get("public_id"), "vynoza/music/vyz_orphan_1");
+  assert.deepEqual(deletedFirestorePaths, []);
+});
+

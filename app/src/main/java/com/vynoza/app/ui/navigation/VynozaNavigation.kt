@@ -67,6 +67,9 @@ import androidx.navigation.navArgument
 import com.vynoza.app.R
 import com.vynoza.app.core.studio.CameraCaptureOutput
 import com.vynoza.app.core.studio.CreateStudioDraft
+import com.vynoza.app.data.music.ExoStudioAudioPreviewController
+import com.vynoza.app.data.music.VynozaMusicRepository
+import com.vynoza.app.data.music.WorkerAdminMusicRepository
 import com.vynoza.app.data.preferences.AccountCacheCleaner
 import com.vynoza.app.data.preferences.SavedAccountSummary
 import com.vynoza.app.data.preferences.VynozaAppPreferences
@@ -93,6 +96,8 @@ import com.vynoza.app.ui.discover.DiscoverScreen
 import com.vynoza.app.ui.discover.DiscoverViewModel
 import com.vynoza.app.ui.home.HomeScreen
 import com.vynoza.app.ui.home.HomeViewModel
+import com.vynoza.app.ui.music.AdminMusicManagerScreen
+import com.vynoza.app.ui.music.AdminMusicManagerViewModel
 import com.vynoza.app.ui.notifications.NotificationsScreen
 import com.vynoza.app.ui.notifications.NotificationsViewModel
 import com.vynoza.app.ui.profile.ProfileScreen
@@ -114,6 +119,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 private const val PUBLIC_PROFILE_ROUTE = "public_profile/{userId}"
 private const val SETTINGS_ROUTE = "settings"
+private const val ADMIN_MUSIC_ROUTE = "admin_music"
 private const val CAMERA_STUDIO_ROUTE = "camera_studio"
 private const val VIDEO_EDITOR_ROUTE = "video_editor"
 
@@ -369,6 +375,18 @@ internal fun VynozaMainShell(
     remember(mediaStorageService) {
       mediaStorageService ?: CloudinaryMediaStorageService()
     }
+  val vynozaMusicRepository =
+    remember(appContext) {
+      VynozaMusicRepository(appContext)
+    }
+  val adminMusicRepository =
+    remember(appContext, resolvedMediaStorageService, vynozaMusicRepository) {
+      WorkerAdminMusicRepository(
+        context = appContext,
+        mediaStorageService = resolvedMediaStorageService,
+        vynozaMusicSource = vynozaMusicRepository,
+      )
+    }
   val userPreferencesFlow =
     remember(resolvedPreferencesSource, currentUserId) {
       resolvedPreferencesSource.preferencesFlowForUser(currentUserId)
@@ -585,7 +603,8 @@ internal fun VynozaMainShell(
     val isFullScreenRoute =
       currentRoute == CAMERA_STUDIO_ROUTE ||
         currentRoute == VIDEO_EDITOR_ROUTE ||
-        currentRoute == SETTINGS_ROUTE
+        currentRoute == SETTINGS_ROUTE ||
+        currentRoute == ADMIN_MUSIC_ROUTE
 
     Scaffold(
       containerColor = VynozaObsidian,
@@ -747,6 +766,7 @@ internal fun VynozaMainShell(
                   onCaptureCompleted = onCaptureDone,
                   onOpenDraft = onDraftSelected,
                   userId = currentUserId,
+                  vynozaMusicSource = vynozaMusicRepository,
                 )
               }
             }
@@ -776,6 +796,7 @@ internal fun VynozaMainShell(
                     navigateTo(VynozaDestination.HOME.route)
                   },
                   userId = currentUserId,
+                  vynozaMusicSource = vynozaMusicRepository,
                 )
               }
             }
@@ -864,6 +885,7 @@ internal fun VynozaMainShell(
                         videoRepository = videoSource,
                         notificationRepository = notificationSource,
                         mediaStorageService = resolvedMediaStorageService,
+                        adminMusicRepository = adminMusicRepository,
                       )
                     }
                   },
@@ -885,6 +907,30 @@ internal fun VynozaMainShell(
                 onOpenUpdateDialog = appUpdateVm::openUpdateDialog,
                 openSecurityAlertsOnLaunch = openSecurityAlertsInSettings,
                 onSecurityAlertsLaunchConsumed = { openSecurityAlertsInSettings = false },
+                onOpenMusicManager = {
+                  navController.navigate(ADMIN_MUSIC_ROUTE) {
+                    launchSingleTop = true
+                  }
+                },
+              )
+            }
+
+            composable(ADMIN_MUSIC_ROUTE) {
+              val adminMusicVm: AdminMusicManagerViewModel =
+                viewModel(
+                  key = "admin_music_$currentUserId",
+                  factory = viewModelFactory {
+                    initializer {
+                      AdminMusicManagerViewModel(
+                        adminRepository = adminMusicRepository,
+                        audioPreview = ExoStudioAudioPreviewController(appContext),
+                      )
+                    }
+                  },
+                )
+              AdminMusicManagerScreen(
+                viewModel = adminMusicVm,
+                onBack = { navController.popBackStack(ADMIN_MUSIC_ROUTE, inclusive = true) },
               )
             }
 

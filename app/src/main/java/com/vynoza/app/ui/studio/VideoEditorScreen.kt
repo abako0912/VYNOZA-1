@@ -66,8 +66,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vynoza.app.R
 import com.vynoza.app.core.studio.CreateStudioDraft
 import com.vynoza.app.data.music.AudiusMusicRepository
+import com.vynoza.app.data.music.CompositeMusicRepository
 import com.vynoza.app.data.music.ExoStudioAudioPreviewController
 import com.vynoza.app.data.music.MediaExtractorWaveformSampler
+import com.vynoza.app.data.music.VynozaMusicRepository
+import com.vynoza.app.data.music.VynozaMusicSource
 import com.vynoza.app.data.studio.StudioStoreProvider
 import com.vynoza.app.data.studio.StudioVideoExporter
 import com.vynoza.app.ui.create.CreateViewModel
@@ -90,6 +93,7 @@ fun VideoEditorRoute(
   onBack: () -> Unit,
   onNavigateToHome: () -> Unit,
   userId: String? = null,
+  vynozaMusicSource: VynozaMusicSource? = null,
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
@@ -108,10 +112,15 @@ fun VideoEditorRoute(
       )
     }
 
+  val resolvedVynozaMusic =
+    remember(context, vynozaMusicSource) {
+      vynozaMusicSource ?: VynozaMusicRepository(context)
+    }
+
   val musicViewModel =
-    remember(context, audioPreviewController) {
+    remember(context, audioPreviewController, resolvedVynozaMusic) {
       MusicStudioViewModel(
-        musicRepository = AudiusMusicRepository(),
+        musicRepository = CompositeMusicRepository(AudiusMusicRepository(), resolvedVynozaMusic),
         localStore = localStore,
         previewController = audioPreviewController,
         waveformExtractor = MediaExtractorWaveformSampler(),

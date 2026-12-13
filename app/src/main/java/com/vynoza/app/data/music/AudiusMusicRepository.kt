@@ -29,6 +29,11 @@ enum class AudiusDiscoveryCategory(
 }
 
 interface MusicRepository {
+  suspend fun getVynozaLibraryTracks(
+    genre: String? = null,
+    limit: Int = 200,
+  ): Result<List<MusicTrack>> = Result.success(emptyList())
+
   suspend fun getTrendingTracks(
     genre: String? = null,
     timeWindow: String = "week",
@@ -327,6 +332,11 @@ class AudiusMusicRepository(
     }
 
     fun resolveConfiguredApiKey(): String? = sanitizeApiKey(BuildConfig.AUDIUS_API_KEY)
+
+    fun isAudiusHost(url: String?): Boolean {
+      val host = url?.trim()?.toHttpUrlOrNull()?.host?.lowercase() ?: return false
+      return host == "audius.co" || host.endsWith(".audius.co")
+    }
 
     fun defaultHttpClient(): OkHttpClient =
       OkHttpClient.Builder()

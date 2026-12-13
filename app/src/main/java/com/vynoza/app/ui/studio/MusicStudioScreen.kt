@@ -165,7 +165,7 @@ fun MusicStudioScreen(
               modifier = Modifier.size(14.dp),
             )
             Text(
-              text = "Audius API",
+              text = "VYNOZA + Audius",
               style = MaterialTheme.typography.labelSmall,
               color = VynozaLavenderSoft,
             )
@@ -243,6 +243,7 @@ fun MusicStudioScreen(
       ) {
         val tabs =
           listOf(
+            MusicDiscoverySection.VYNOZA_LIBRARY to "music_tab_vynoza",
             MusicDiscoverySection.TRENDING to "music_tab_trending",
             MusicDiscoverySection.RECOMMENDATIONS to "music_tab_recommendations",
             MusicDiscoverySection.FAVORITES to "music_tab_favorites",
@@ -283,8 +284,10 @@ fun MusicStudioScreen(
         }
       }
 
-      // Genre Chips for Trending
-      if (uiState.activeSection == MusicDiscoverySection.TRENDING) {
+      // Genre Chips for VYNOZA Library & Trending
+      if (uiState.activeSection == MusicDiscoverySection.TRENDING ||
+        uiState.activeSection == MusicDiscoverySection.VYNOZA_LIBRARY
+      ) {
         Spacer(modifier = Modifier.height(6.dp))
         Row(
           modifier =
@@ -377,7 +380,12 @@ fun MusicStudioScreen(
               ) {
                 CircularProgressIndicator(color = VynozaPurplePrimary)
                 Text(
-                  text = "Fetching real tracks from Audius...",
+                  text =
+                    if (uiState.activeSection == MusicDiscoverySection.VYNOZA_LIBRARY) {
+                      "Loading VYNOZA library tracks..."
+                    } else {
+                      "Fetching real tracks from VYNOZA & Audius..."
+                    },
                   style = MaterialTheme.typography.bodyMedium,
                   color = VynozaTextSecondary,
                 )
@@ -406,29 +414,35 @@ fun MusicStudioScreen(
               ) {
                 val (icon, title, subtitle) =
                   when (uiState.activeSection) {
+                    MusicDiscoverySection.VYNOZA_LIBRARY ->
+                      Triple(
+                        Icons.Rounded.MusicNote,
+                        "No VYNOZA library tracks yet",
+                        "Published tracks from the VYNOZA catalog will appear here for instant previews and mixing.",
+                      )
                     MusicDiscoverySection.FAVORITES ->
                       Triple(
                         Icons.Rounded.FavoriteBorder,
                         "No favorite songs yet",
-                        "Tap the heart icon on any Audius track to save it here for quick studio access.",
+                        "Tap the heart icon on any VYNOZA or Audius track to save it here for quick studio access.",
                       )
                     MusicDiscoverySection.RECENTLY_PLAYED ->
                       Triple(
                         Icons.Rounded.History,
                         "No recently played tracks",
-                        "Preview or trim any song from Trending or Search and it will appear here.",
+                        "Preview or trim any song from VYNOZA, Trending, or Search and it will appear here.",
                       )
                     MusicDiscoverySection.SEARCH ->
                       Triple(
                         Icons.Rounded.Search,
                         "No tracks match \"${uiState.searchQuery.trim()}\"",
-                        "Try another artist, song title, or mood keyword from Audius.",
+                        "Try another artist, song title, or mood keyword across VYNOZA and Audius.",
                       )
                     else ->
                       Triple(
                         Icons.Rounded.MusicNote,
                         "No streamable tracks in this view",
-                        "Switch genres or search Audius to find open-streaming creator music.",
+                        "Switch genres or search VYNOZA and Audius to find open-streaming music.",
                       )
                   }
                 VynozaEmptyStateCard(
@@ -580,7 +594,7 @@ private fun MusicTrackRow(
     Row(
       modifier = Modifier.fillMaxWidth().padding(12.dp),
       verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(12.dp),
+      horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
       // Artwork + Preview Play Overlay
       Box(
@@ -662,8 +676,24 @@ private fun MusicTrackRow(
         )
         Row(
           verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
+          if (track.source == com.vynoza.app.core.studio.MusicSource.VYNOZA_LIBRARY) {
+            Surface(
+              shape = RoundedCornerShape(6.dp),
+              color = VynozaVioletContainer,
+              modifier = Modifier.testTag("music_source_vynoza_${track.id}"),
+            ) {
+              Text(
+                text = "VYNOZA",
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                color = VynozaLavenderSoft,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+              )
+            }
+          }
           if (track.genre.isNotBlank()) {
             Surface(
               shape = RoundedCornerShape(6.dp),
@@ -673,7 +703,10 @@ private fun MusicTrackRow(
                 text = track.genre,
                 style = MaterialTheme.typography.labelSmall,
                 color = VynozaLavenderSoft,
-                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
               )
             }
           }
@@ -684,7 +717,7 @@ private fun MusicTrackRow(
             modifier = Modifier.testTag("music_license_badge_${track.id}"),
           ) {
             Row(
-              modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+              modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
               verticalAlignment = Alignment.CenterVertically,
               horizontalArrangement = Arrangement.spacedBy(3.dp),
             ) {
@@ -695,7 +728,13 @@ private fun MusicTrackRow(
                 modifier = Modifier.size(11.dp),
               )
               Text(
-                text = if (licenseDecision.canEmbed) "${track.license} • Mix OK" else "${track.license} • Preview",
+                text =
+                  when {
+                    track.source == com.vynoza.app.core.studio.MusicSource.VYNOZA_LIBRARY && licenseDecision.canEmbed ->
+                      "Mix OK"
+                    licenseDecision.canEmbed -> "${track.license} • Mix OK"
+                    else -> "${track.license} • Preview"
+                  },
                 style = MaterialTheme.typography.labelSmall,
                 color = if (licenseDecision.canEmbed) VynozaLavenderSoft else VynozaTextMuted,
                 maxLines = 1,

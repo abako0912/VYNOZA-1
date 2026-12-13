@@ -16,6 +16,7 @@ import com.vynoza.app.core.model.VynozaNotification
 import com.vynoza.app.data.preferences.AccountCacheCleaner
 import com.vynoza.app.data.preferences.VynozaAppPreferences
 import com.vynoza.app.data.preferences.VynozaPreferencesSource
+import com.vynoza.app.data.music.AdminMusicSource
 import com.vynoza.app.data.repository.VynozaNotificationSource
 import com.vynoza.app.data.repository.VynozaUserSource
 import com.vynoza.app.data.repository.VynozaVideoSource
@@ -73,6 +74,7 @@ class SettingsViewModel(
   private val videoRepository: VynozaVideoSource? = null,
   private val notificationRepository: VynozaNotificationSource? = null,
   private val mediaStorageService: MediaStorageService? = null,
+  private val adminMusicRepository: AdminMusicSource? = null,
 ) : ViewModel() {
 
   private val uidOrNull: String?
@@ -226,9 +228,18 @@ class SettingsViewModel(
   private val _storageActionMessage = MutableStateFlow<String?>(null)
   val storageActionMessage: StateFlow<String?> = _storageActionMessage.asStateFlow()
 
+  private val _isLibraryAdmin = MutableStateFlow(false)
+  val isLibraryAdmin: StateFlow<Boolean> = _isLibraryAdmin.asStateFlow()
+
   init {
     viewModelScope.launch {
       _currentInstallationId.value = runCatching { preferencesSource.getOrCreateInstallationId() }.getOrNull()
+    }
+    if (adminMusicRepository != null && uidOrNull != null) {
+      viewModelScope.launch {
+        _isLibraryAdmin.value =
+          adminMusicRepository.checkAdminStatus().getOrNull()?.isOwner == true
+      }
     }
   }
 

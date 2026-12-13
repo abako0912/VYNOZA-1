@@ -239,11 +239,21 @@ object StudioStoreJson {
       put("streamUrl", track.streamUrl)
       put("playCount", track.playCount)
       put("permalink", track.permalink)
+      put("source", track.source.wireValue)
     }
 
   private fun jsonToTrack(obj: JSONObject): MusicTrack? {
     val id = obj.optString("id").takeIf { it.isNotBlank() } ?: return null
     val streamUrl = obj.optString("streamUrl").takeIf { it.isNotBlank() } ?: return null
+    val rawSource = obj.optString("source", "")
+    val parsedSource =
+      if (rawSource.isNotBlank()) {
+        com.vynoza.app.core.studio.MusicSource.fromWire(rawSource)
+      } else if (id.startsWith("vyz_")) {
+        com.vynoza.app.core.studio.MusicSource.VYNOZA_LIBRARY
+      } else {
+        com.vynoza.app.core.studio.MusicSource.AUDIUS
+      }
     return MusicTrack(
       id = id,
       title = obj.optString("title", "Untitled"),
@@ -260,6 +270,7 @@ object StudioStoreJson {
       streamUrl = streamUrl,
       playCount = obj.optLong("playCount", 0L),
       permalink = obj.optString("permalink", ""),
+      source = parsedSource,
     )
   }
 

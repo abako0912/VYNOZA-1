@@ -16,6 +16,13 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == userId;
     }
 
+    function isLibraryOwner() {
+      return isSignedIn() && (
+        request.auth.token.get('vynozaAdmin', false) == true ||
+        exists(/databases/$(database)/documents/library_admins/$(request.auth.uid))
+      );
+    }
+
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
@@ -115,6 +122,29 @@ service cloud.firestore {
              data.message is string && data.message.size() >= 1 && data.message.size() <= 240 &&
              data.read is bool &&
              data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    function isValidMusicTrack(data, trackId) {
+      return data.trackId == trackId &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+             data.artistName is string && data.artistName.size() >= 1 && data.artistName.size() <= 100 &&
+             data.genre is string && data.genre.size() >= 1 && data.genre.size() <= 50 &&
+             (!('mood' in data) || (data.mood is string && data.mood.size() <= 50)) &&
+             data.durationSeconds is int && data.durationSeconds >= 1 && data.durationSeconds <= 1800 &&
+             data.fileSizeBytes is int && data.fileSizeBytes >= 1 && data.fileSizeBytes <= 104857600 &&
+             data.mimeType is string && data.mimeType.size() >= 3 && data.mimeType.size() <= 80 &&
+             data.mimeType.lower().matches('^(audio/[a-z0-9.+\\-]+|application/ogg)$') &&
+             data.sha256 is string && data.sha256.matches('^[a-f0-9]{64}$') &&
+             data.streamUrl is string && data.streamUrl.size() <= 600 &&
+             data.streamUrl.matches('^https://res\\.cloudinary\\.com/idkq3e9l/video/upload/(.*/)?vynoza/music/' + trackId + '(\\.[a-z0-9]+)?$') &&
+             data.cloudinaryPublicId is string &&
+             data.cloudinaryPublicId == 'vynoza/music/' + trackId &&
+             (!('artworkUrl' in data) || (data.artworkUrl is string && data.artworkUrl.size() <= 600 && data.artworkUrl.matches('^https://.*'))) &&
+             data.published is bool &&
+             data.playCount is int && data.playCount >= 0 &&
+             data.uploadedByUid is string && data.uploadedByUid.size() >= 1 && data.uploadedByUid.size() <= 128 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
 
     function commentMentionsUser(commentText, userId) {
@@ -785,6 +815,64 @@ service cloud.firestore {
                             !existsAfter(/databases/$(database)/documents/videos/$(videoId)))
                          );
       }
+    }
+
+    // 4. Library Admin Roster (server/console-managed only; never readable or writable by clients)
+    match /library_admins/{adminUid} {
+      allow read, write: if false;
+    }
+
+    // 5. Public VYNOZA Audio Library (signed-in users read published tracks; owner-only writes)
+    match /music_tracks/{trackId} {
+      allow get: if isSignedIn() &&
+                    isValidId(trackId) &&
+                    (existing().published == true || isLibraryOwner());
+
+      allow list: if isSignedIn() &&
+                     (existing().published == true || isLibraryOwner());
+
+      allow create: if isValidId(trackId) &&
+                       isLibraryOwner() &&
+                       incoming().uploadedByUid == request.auth.uid &&
+                       incoming().playCount == 0 &&
+                       incoming().keys().hasAll([
+                         'trackId', 'title', 'artistName', 'genre', 'durationSeconds',
+                         'fileSizeBytes', 'mimeType', 'sha256', 'streamUrl',
+                         'cloudinaryPublicId', 'published', 'playCount',
+                         'uploadedByUid', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'trackId', 'title', 'artistName', 'genre', 'mood',
+                         'durationSeconds', 'fileSizeBytes', 'mimeType', 'sha256',
+                         'streamUrl', 'cloudinaryPublicId', 'artworkUrl', 'published',
+                         'playCount', 'uploadedByUid', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidMusicTrack(incoming(), trackId);
+
+      allow update: if isValidId(trackId) &&
+                       isLibraryOwner() &&
+                       incoming().trackId == existing().trackId &&
+                       incoming().uploadedByUid == existing().uploadedByUid &&
+                       incoming().sha256 == existing().sha256 &&
+                       incoming().cloudinaryPublicId == existing().cloudinaryPublicId &&
+                       incoming().streamUrl == existing().streamUrl &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().playCount == existing().playCount &&
+                       incoming().keys().hasAll([
+                         'trackId', 'title', 'artistName', 'genre', 'durationSeconds',
+                         'fileSizeBytes', 'mimeType', 'sha256', 'streamUrl',
+                         'cloudinaryPublicId', 'published', 'playCount',
+                         'uploadedByUid', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'trackId', 'title', 'artistName', 'genre', 'mood',
+                         'durationSeconds', 'fileSizeBytes', 'mimeType', 'sha256',
+                         'streamUrl', 'cloudinaryPublicId', 'artworkUrl', 'published',
+                         'playCount', 'uploadedByUid', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidMusicTrack(incoming(), trackId);
+
+      allow delete: if isValidId(trackId) && isLibraryOwner();
     }
   }
 }
