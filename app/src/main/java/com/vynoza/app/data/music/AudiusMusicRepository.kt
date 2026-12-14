@@ -32,6 +32,7 @@ interface MusicRepository {
   suspend fun getVynozaLibraryTracks(
     genre: String? = null,
     limit: Int = 200,
+    forceRefresh: Boolean = false,
   ): Result<List<MusicTrack>> = Result.success(emptyList())
 
   suspend fun getTrendingTracks(

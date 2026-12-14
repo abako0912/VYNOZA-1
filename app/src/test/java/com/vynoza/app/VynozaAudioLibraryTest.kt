@@ -60,6 +60,8 @@ import com.vynoza.app.ui.settings.SettingsScreen
 import com.vynoza.app.ui.settings.SettingsViewModel
 import com.vynoza.app.ui.studio.MusicStudioScreen
 import com.vynoza.app.ui.studio.MusicStudioViewModel
+import com.vynoza.app.push.SessionSyncStatus
+import com.vynoza.app.push.VynozaPushSyncSource
 import com.vynoza.app.ui.theme.VynozaTheme
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -736,6 +738,239 @@ class VynozaAudioLibraryTest {
     }
     assertEquals(listOf(orphanTrackId), fakeRepo.deletedTrackIds)
   }
+
+  @Test
+  fun `SettingsViewModel refreshes library admin status once push session sync finishes`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val (store, scope) = createIsolatedStore(context)
+    try {
+      val authService = FakeAuth()
+      val sessionStatusFlow =
+        MutableStateFlow(
+          SessionSyncStatus(userId = "owner_uid_1", isSyncing = true, isSynced = false, revision = 0)
+        )
+      val fakePushSync =
+        object : VynozaPushSyncSource {
+          override val sessionSyncStatus: StateFlow<SessionSyncStatus> = sessionStatusFlow.asStateFlow()
+          override suspend fun syncSession(userId: String) = Unit
+          override suspend fun syncTokenForUser(userId: String, tokenOverride: String?) = Unit
+          override suspend fun removeCurrentDeviceToken(userId: String) = Unit
+          override suspend fun saveNotificationPreferences(
+            userId: String,
+            pushEnabled: Boolean,
+            likesEnabled: Boolean,
+            commentsEnabled: Boolean,
+            followsEnabled: Boolean,
+          ) = Result.success(Unit)
+        }
+
+      var statusCalls = 0
+      val racingAdminRepo =
+        object : AdminMusicSource {
+          override suspend fun checkAdminStatus(): Result<MusicAdminStatus> {
+            statusCalls++
+            return if (!sessionStatusFlow.value.isSynced) {
+              Result.failure(IOException("Device session is not registered"))
+            } else {
+              Result.success(
+                MusicAdminStatus(
+                  isOwner = true,
+                  uid = "owner_uid_1",
+                  ownerConfigured = true,
+                  cloudinaryConfigured = true,
+                )
+              )
+            }
+          }
+
+          override suspend fun inspectPickedAudio(context: Context, uri: Uri): Result<PickedAudioMetadata> =
+            Result.failure(IOException("unused"))
+
+          override suspend fun listAllTracks(): Result<List<VynozaLibraryTrack>> = Result.success(emptyList())
+
+          override suspend fun uploadAudioFile(
+            context: Context,
+            uri: Uri,
+            publicId: String,
+            mimeType: String,
+            fileName: String,
+            sizeBytes: Long,
+            onProgress: (Float?) -> Unit,
+          ): VideoUploadResult = VideoUploadResult.Error("unused")
+
+          override suspend fun saveTrackMetadata(input: LibraryTrackSaveInput): Result<VynozaLibraryTrack> =
+            Result.failure(IOException("unused"))
+
+          override suspend fun deleteTrack(trackId: String, cloudinaryPublicId: String): Result<Unit> =
+            Result.success(Unit)
+        }
+
+      val vm =
+        SettingsViewModel(
+          preferencesSource = InMemoryVynozaPreferences(),
+          studioStore = store,
+          authService = authService,
+          pushSyncSource = fakePushSync,
+          currentUserId = "owner_uid_1",
+          adminMusicRepository = racingAdminRepo,
+        )
+
+      waitUntilCondition(failureMessage = { "Expected initial pre-sync admin check to execute" }) {
+        statusCalls >= 1
+      }
+      assertFalse(vm.isLibraryAdmin.value)
+
+      // Once /session/login finishes and updates sessionSyncStatus, SettingsViewModel must recover automatically
+      sessionStatusFlow.value =
+        SessionSyncStatus(userId = "owner_uid_1", isSyncing = false, isSynced = true, revision = 1)
+
+      waitUntilCondition(failureMessage = { "Expected isLibraryAdmin to become true after session sync" }) {
+        vm.isLibraryAdmin.value
+      }
+      assertTrue(statusCalls >= 2)
+    } finally {
+      scope.cancel()
+    }
+  }
+
+  @Test
+  fun `VynozaMusicRepository never caches empty catalog across publishes and honors forceRefresh`() =
+    runBlocking {
+      var nowMs = 1_000L
+      var fetchCount = 0
+      val remoteTracks = mutableListOf<VynozaLibraryTrack>()
+
+      val repo =
+        VynozaMusicRepository(
+          firestoreProvider = { error("Unused when publishedCatalogFetcher is supplied") },
+          clockMs = { nowMs },
+          publishedCatalogFetcher = { _ ->
+            fetchCount++
+            remoteTracks.toList()
+          },
+        )
+
+      // 1. Initial empty catalog must NOT be cached for 60s
+      assertTrue(repo.getLibraryTracks().getOrThrow().isEmpty())
+      assertEquals(1, fetchCount)
+
+      // 2. Immediately after first real track is published, next fetch sees it without waiting 60s
+      val publishedTrack = sampleVynozaTrack(id = "vyz_first_real", title = "First Real Track", genre = "Electronic")
+      remoteTracks.add(publishedTrack)
+      nowMs += 500L
+      val loaded = repo.getLibraryTracks().getOrThrow()
+      assertEquals(2, fetchCount)
+      assertEquals(listOf("vyz_first_real"), loaded.map { it.id })
+
+      // 3. Non-empty catalog IS cached within TTL unless forceRefresh = true
+      assertEquals(1, repo.getLibraryTracks().getOrThrow().size)
+      assertEquals(2, fetchCount)
+
+      remoteTracks.add(sampleVynozaTrack(id = "vyz_second_real", title = "Second Real Track", genre = "Pop"))
+      val forced = repo.getLibraryTracks(forceRefresh = true).getOrThrow()
+      assertEquals(3, fetchCount)
+      assertEquals(2, forced.size)
+    }
+
+  @Test
+  fun `MusicStudioScreen shows genre-specific empty state and Show All Genres reveals published VYNOZA tracks`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val (store, scope) = createIsolatedStore(context)
+    try {
+      val vyzTrack = sampleVynozaTrack(id = "vyz_electro_1", title = "Electric Pulse", genre = "Electronic").toMusicTrack()
+      val audTrack = sampleAudiusMusicTrack(id = "aud_hiphop_1", title = "City Verse", genre = "Hip-Hop/Rap")
+      val observedForceRefresh = mutableListOf<Boolean>()
+
+      val compositeRepo =
+        CompositeMusicRepository(
+          audiusRepository =
+            object : MusicRepository {
+              override suspend fun getTrendingTracks(genre: String?, timeWindow: String, limit: Int) =
+                Result.success(listOf(audTrack))
+
+              override suspend fun getRecommendedTracks(preferredGenres: List<String>, limit: Int) =
+                Result.success(listOf(audTrack))
+
+              override suspend fun searchTracks(query: String, limit: Int) =
+                Result.success(listOf(audTrack))
+
+              override suspend fun verifyTrackStreamable(trackId: String) =
+                Result.success(audTrack)
+            },
+          vynozaRepository =
+            object : VynozaMusicSource {
+              override suspend fun getLibraryTracks(genre: String?, limit: Int, forceRefresh: Boolean): Result<List<MusicTrack>> {
+                observedForceRefresh.add(forceRefresh)
+                val all = listOf(vyzTrack)
+                return Result.success(
+                  if (genre == null || genre.equals(vyzTrack.genre, ignoreCase = true)) all else emptyList()
+                )
+              }
+
+              override suspend fun searchTracks(query: String, limit: Int) =
+                Result.success(listOf(vyzTrack))
+
+              override suspend fun verifyTrackStreamable(trackId: String) =
+                Result.success(vyzTrack)
+
+              override fun isCachedVynozaTrack(trackId: String) = trackId == vyzTrack.id
+              override fun invalidateCache() = Unit
+            },
+        )
+
+      val vm =
+        MusicStudioViewModel(
+          musicRepository = compositeRepo,
+          localStore = store,
+          previewController = FakePreviewController(),
+          waveformExtractor =
+            object : AudioWaveformExtractor {
+              override suspend fun sampleWaveform(track: MusicTrack, barCount: Int) =
+                WaveformSampleResult(amplitudes = List(barCount) { 0.5f }, isDecodedFromAudio = true)
+            },
+        )
+
+      composeTestRule.setContent {
+        VynozaTheme {
+          MusicStudioScreen(
+            viewModel = vm,
+            onBack = {},
+            onSoundSelected = {},
+          )
+        }
+      }
+      composeTestRule.waitForIdle()
+
+      // Select Hip-Hop/Rap while on Trending, then switch to VYNOZA tab
+      composeTestRule.onNodeWithTag("music_genre_hip_hop").performScrollTo().performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithTag("music_tab_vynoza").performScrollTo().performClick()
+
+      waitUntilCondition(failureMessage = { "Expected genre-specific empty state for Hip-Hop/Rap" }) {
+        composeTestRule.onNodeWithText("No VYNOZA tracks in Hip-Hop/Rap").isDisplayedSafe()
+      }
+      assertTrue("Switching to VYNOZA tab must force refresh", observedForceRefresh.firstOrNull() == true)
+
+      composeTestRule.onNodeWithText("Show All Genres").performScrollTo().performClick()
+      waitUntilCondition(
+        failureMessage = {
+          val st = vm.uiState.value
+          "Expected Electric Pulse track after clearing genre filter; state=${st.activeSection}, cat=${st.selectedCategory}, tracks=${st.tracksState}"
+        }
+      ) {
+        composeTestRule.onAllNodesWithTag("music_track_card_vyz_electro_1").fetchSemanticsNodes().isNotEmpty()
+      }
+      composeTestRule.onNodeWithTag("music_track_card_vyz_electro_1").assertIsDisplayed()
+    } finally {
+      scope.cancel()
+    }
+  }
+
+  private fun androidx.compose.ui.test.SemanticsNodeInteraction.isDisplayedSafe(): Boolean =
+    runCatching {
+      assertIsDisplayed()
+      true
+    }.getOrDefault(false)
 
   private class FakePreviewController : StudioAudioPreviewController {
     private val _state = MutableStateFlow(AudioPreviewPlaybackState())

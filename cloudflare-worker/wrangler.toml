@@ -1,4 +1,4 @@
-name = "vynoza-push-worker"
+name = "vynoza-push"
 main = "src/index.mjs"
 compatibility_date = "2026-10-01"
 

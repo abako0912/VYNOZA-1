@@ -84,11 +84,23 @@ interface VynozaMusicSource {
   }
 }
 
-class VynozaMusicRepository(
+class VynozaMusicRepository internal constructor(
   private val firestoreProvider: () -> FirebaseFirestore,
   private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
   private val clockMs: () -> Long = { System.currentTimeMillis() },
+  private val publishedCatalogFetcher: (suspend (Int) -> List<VynozaLibraryTrack>)? = null,
 ) : VynozaMusicSource {
+
+  constructor(
+    firestoreProvider: () -> FirebaseFirestore,
+    ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    clockMs: () -> Long = { System.currentTimeMillis() },
+  ) : this(
+    firestoreProvider = firestoreProvider,
+    ioDispatcher = ioDispatcher,
+    clockMs = clockMs,
+    publishedCatalogFetcher = null,
+  )
 
   constructor(context: Context) : this(
     firestoreProvider = {
@@ -187,23 +199,33 @@ class VynozaMusicRepository(
       if (!forceRefresh && existing != null && (now - cacheTimestampMs) < CACHE_TTL_MS) {
         return existing
       }
-      val snapshot =
-        firestoreProvider()
-          .collection(COLLECTION_MUSIC_TRACKS)
-          .whereEqualTo("published", true)
-          .limit(limit.toLong().coerceIn(1L, MAX_FETCH_LIMIT.toLong()))
-          .get()
-          .await()
+      val rawTracks =
+        if (publishedCatalogFetcher != null) {
+          publishedCatalogFetcher.invoke(limit)
+        } else {
+          val snapshot =
+            firestoreProvider()
+              .collection(COLLECTION_MUSIC_TRACKS)
+              .whereEqualTo("published", true)
+              .limit(limit.toLong().coerceIn(1L, MAX_FETCH_LIMIT.toLong()))
+              .get()
+              .await()
+          snapshot.documents.mapNotNull(::parseDocumentSnapshot)
+        }
       val parsed =
-        snapshot.documents
-          .mapNotNull(::parseDocumentSnapshot)
+        rawTracks
           .filter { it.published && it.streamUrl.isNotBlank() }
           .sortedWith(
             compareByDescending<VynozaLibraryTrack> { it.createdAtMs }
               .thenBy { it.title.lowercase() }
           )
-      cachedTracks = parsed
-      cacheTimestampMs = now
+      if (parsed.isNotEmpty()) {
+        cachedTracks = parsed
+        cacheTimestampMs = now
+      } else {
+        cachedTracks = null
+        cacheTimestampMs = 0L
+      }
       parsed
     }
 
@@ -297,8 +319,9 @@ class CompositeMusicRepository(
   override suspend fun getVynozaLibraryTracks(
     genre: String?,
     limit: Int,
+    forceRefresh: Boolean,
   ): Result<List<MusicTrack>> =
-    vynozaRepository.getLibraryTracks(genre = genre, limit = limit)
+    vynozaRepository.getLibraryTracks(genre = genre, limit = limit, forceRefresh = forceRefresh)
 
   override suspend fun getTrendingTracks(
     genre: String?,

@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -409,17 +410,33 @@ fun MusicStudioScreen(
             val tracks = state.data
             if (tracks.isEmpty()) {
               Box(
-                modifier = Modifier.fillMaxSize().padding(20.dp).testTag("music_empty_state"),
+                modifier =
+                  Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(20.dp)
+                    .testTag("music_empty_state"),
                 contentAlignment = Alignment.Center,
               ) {
+                val isFilteredVynozaEmpty =
+                  uiState.activeSection == MusicDiscoverySection.VYNOZA_LIBRARY &&
+                    uiState.selectedCategory != AudiusDiscoveryCategory.ALL
                 val (icon, title, subtitle) =
                   when (uiState.activeSection) {
                     MusicDiscoverySection.VYNOZA_LIBRARY ->
-                      Triple(
-                        Icons.Rounded.MusicNote,
-                        "No VYNOZA library tracks yet",
-                        "Published tracks from the VYNOZA catalog will appear here for instant previews and mixing.",
-                      )
+                      if (isFilteredVynozaEmpty) {
+                        Triple(
+                          Icons.Rounded.MusicNote,
+                          "No VYNOZA tracks in ${uiState.selectedCategory.label}",
+                          "Show all genres to browse every published track in the VYNOZA library.",
+                        )
+                      } else {
+                        Triple(
+                          Icons.Rounded.MusicNote,
+                          "No VYNOZA library tracks yet",
+                          "Published tracks from the VYNOZA catalog will appear here for instant previews and mixing.",
+                        )
+                      }
                     MusicDiscoverySection.FAVORITES ->
                       Triple(
                         Icons.Rounded.FavoriteBorder,
@@ -449,12 +466,25 @@ fun MusicStudioScreen(
                   icon = icon,
                   title = title,
                   subtitle = subtitle,
-                  actionLabel = if (uiState.activeSection == MusicDiscoverySection.SEARCH) "Browse Trending" else null,
+                  actionLabel =
+                    when {
+                      uiState.activeSection == MusicDiscoverySection.SEARCH -> "Browse Trending"
+                      isFilteredVynozaEmpty -> "Show All Genres"
+                      uiState.activeSection == MusicDiscoverySection.VYNOZA_LIBRARY -> "Refresh Library"
+                      else -> null
+                    },
                   onActionClick =
-                    if (uiState.activeSection == MusicDiscoverySection.SEARCH) {
-                      { viewModel.clearSearch() }
-                    } else {
-                      null
+                    when {
+                      uiState.activeSection == MusicDiscoverySection.SEARCH -> {
+                        { viewModel.clearSearch() }
+                      }
+                      isFilteredVynozaEmpty -> {
+                        { viewModel.selectCategory(AudiusDiscoveryCategory.ALL) }
+                      }
+                      uiState.activeSection == MusicDiscoverySection.VYNOZA_LIBRARY -> {
+                        { viewModel.retry() }
+                      }
+                      else -> null
                     },
                 )
               }

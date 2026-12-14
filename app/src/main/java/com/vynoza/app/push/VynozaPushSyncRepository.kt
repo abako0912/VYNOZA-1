@@ -167,6 +167,20 @@ class VynozaPushSyncRepository(
       }
 
       val succeeded = loginOutcome is PushDispatchOutcome.Success
+      val outcomeSummary =
+        when (loginOutcome) {
+          PushDispatchOutcome.Success -> "Success"
+          PushDispatchOutcome.Unauthorized -> "Unauthorized"
+          is PushDispatchOutcome.RetryableFailure -> "RetryableFailure(${loginOutcome.reason})"
+          is PushDispatchOutcome.PermanentFailure -> "PermanentFailure(${loginOutcome.reason}, code=${loginOutcome.code ?: "none"})"
+          null -> "Skipped"
+        }
+      runCatching {
+        Log.d(
+          "VynozaAdminDiag",
+          "syncSessionAndCheckValid: workerConfigured=${workerUrl != null} outcome=$outcomeSummary isSynced=$succeeded revision=${currentStatus.revision + 1}",
+        )
+      }
       if (succeeded && installationId.isNotBlank()) {
         lastSyncedSessionKey = sessionKey
       }
@@ -191,7 +205,10 @@ class VynozaPushSyncRepository(
       ?: return null
     return try {
       val idToken = idTokenProvider()?.trim().orEmpty()
-      if (idToken.isBlank()) return null
+      if (idToken.isBlank()) {
+        runCatching { Log.w("VynozaAdminDiag", "reportDeviceLogin skipped: blank Firebase ID token") }
+        return null
+      }
       val installationId = preferencesSource.getOrCreateInstallationId()
       val deviceName = buildDeviceLabel()
       withContext(Dispatchers.IO) {

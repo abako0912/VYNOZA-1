@@ -3,6 +3,7 @@ package com.vynoza.app.ui.settings
 import android.app.Activity
 import android.content.Context
 import android.net.Uri
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.vynoza.app.core.model.BlockedAccount
@@ -28,11 +29,13 @@ import com.vynoza.app.data.studio.CreateStudioLocalStore
 import com.vynoza.app.data.studio.StudioFilePaths
 import com.vynoza.app.push.VynozaPushSyncSource
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -231,16 +234,72 @@ class SettingsViewModel(
   private val _isLibraryAdmin = MutableStateFlow(false)
   val isLibraryAdmin: StateFlow<Boolean> = _isLibraryAdmin.asStateFlow()
 
+  private var adminStatusJob: Job? = null
+
   init {
     viewModelScope.launch {
       _currentInstallationId.value = runCatching { preferencesSource.getOrCreateInstallationId() }.getOrNull()
     }
     if (adminMusicRepository != null && uidOrNull != null) {
-      viewModelScope.launch {
-        _isLibraryAdmin.value =
-          adminMusicRepository.checkAdminStatus().getOrNull()?.isOwner == true
+      refreshLibraryAdminStatus()
+      val syncSource = pushSyncSource
+      if (syncSource != null) {
+        viewModelScope.launch {
+          syncSource.sessionSyncStatus
+            .drop(1)
+            .collect { status ->
+              runCatching {
+                Log.d(
+                  "VynozaAdminDiag",
+                  "SettingsViewModel sessionSyncStatus: isSyncing=${status.isSyncing} isSynced=${status.isSynced} revision=${status.revision} matchesUid=${status.userId == uidOrNull}",
+                )
+              }
+              if (!status.isSyncing && status.isSynced && status.userId == uidOrNull) {
+                refreshLibraryAdminStatus()
+              }
+            }
+        }
+      } else {
+        runCatching { Log.w("VynozaAdminDiag", "SettingsViewModel: pushSyncSource is null") }
+      }
+    } else {
+      runCatching {
+        Log.w(
+          "VynozaAdminDiag",
+          "SettingsViewModel init skipped admin check: hasRepo=${adminMusicRepository != null} hasUid=${uidOrNull != null}",
+        )
       }
     }
+  }
+
+  fun refreshLibraryAdminStatus() {
+    val repo = adminMusicRepository ?: return
+    val uid = uidOrNull ?: return
+    adminStatusJob?.cancel()
+    adminStatusJob =
+      viewModelScope.launch {
+        runCatching { Log.d("VynozaAdminDiag", "SettingsViewModel: checking /music/admin/status") }
+        repo.checkAdminStatus()
+          .onSuccess { status ->
+            if (uidOrNull == uid) {
+              _isLibraryAdmin.value = status.isOwner
+              runCatching {
+                Log.d(
+                  "VynozaAdminDiag",
+                  "SettingsViewModel isLibraryAdmin=${status.isOwner} ownerConfigured=${status.ownerConfigured}",
+                )
+              }
+            }
+          }
+          .onFailure { err ->
+            runCatching {
+              Log.w(
+                "VynozaAdminDiag",
+                "SettingsViewModel checkAdminStatus failed: ${err.javaClass.simpleName}: ${err.message}",
+              )
+            }
+          }
+      }
   }
 
   fun setStartFeedMuted(muted: Boolean) {

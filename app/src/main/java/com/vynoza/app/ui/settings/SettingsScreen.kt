@@ -81,6 +81,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vynoza.app.BuildConfig
 import com.vynoza.app.R
@@ -197,6 +200,18 @@ fun SettingsScreen(
 
   LaunchedEffect(preserveUpdatesCache) {
     settingsViewModel.refreshStorageSummary(context, preserveUpdatesCache = preserveUpdatesCache)
+  }
+
+  val lifecycleOwner = LocalLifecycleOwner.current
+  DisposableEffect(lifecycleOwner, settingsViewModel) {
+    val observer =
+      LifecycleEventObserver { _, event ->
+        if (event == Lifecycle.Event.ON_RESUME) {
+          settingsViewModel.refreshLibraryAdminStatus()
+        }
+      }
+    lifecycleOwner.lifecycle.addObserver(observer)
+    onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
   }
 
   DisposableEffect(view, context) {

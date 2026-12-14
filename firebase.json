@@ -2,7 +2,8 @@
   "firestore": [
     {
       "database": "ai-studio-android-vynoza-949a66ed-fd5d-471c-842b-9e4334b3819d",
-      "rules": "firestore.rules"
+      "rules": "firestore.rules",
+      "indexes": "firestore.indexes.json"
     }
   ],
   "emulators": {

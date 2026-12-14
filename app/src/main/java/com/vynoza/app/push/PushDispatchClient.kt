@@ -1,5 +1,6 @@
 package com.vynoza.app.push
 
+import android.util.Log
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -183,6 +184,7 @@ class PushDispatchClient(
     }
     val request = requestBuilder.build()
 
+    val targetPath = runCatching { java.net.URI(targetUrl).path }.getOrNull() ?: targetUrl
     return try {
       httpClient.newCall(request).execute().use { response ->
         val statusCode = response.code
@@ -192,20 +194,34 @@ class PushDispatchClient(
             if (bodyText.isBlank()) null else JSONObject(bodyText).optString("code", "").takeIf { it.isNotBlank() }
           }.getOrNull()
         when {
-          statusCode in 200..299 -> PushDispatchOutcome.Success
-          statusCode == 401 -> PushDispatchOutcome.Unauthorized
-          statusCode == 408 || statusCode == 429 || statusCode >= 500 ->
+          statusCode in 200..299 -> {
+            if (targetPath == "/session/login") {
+              runCatching { Log.d(DIAG_TAG, "POST /session/login -> HTTP $statusCode") }
+            }
+            PushDispatchOutcome.Success
+          }
+          statusCode == 401 -> {
+            runCatching { Log.w(DIAG_TAG, "POST $targetPath failed: HTTP 401 code=${errorCode ?: "none"}") }
+            PushDispatchOutcome.Unauthorized
+          }
+          statusCode == 408 || statusCode == 429 || statusCode >= 500 -> {
+            runCatching { Log.w(DIAG_TAG, "POST $targetPath failed: HTTP $statusCode code=${errorCode ?: "none"}") }
             PushDispatchOutcome.RetryableFailure("HTTP $statusCode")
-          else ->
+          }
+          else -> {
+            runCatching { Log.w(DIAG_TAG, "POST $targetPath failed: HTTP $statusCode code=${errorCode ?: "none"}") }
             PushDispatchOutcome.PermanentFailure("HTTP $statusCode", errorCode)
+          }
         }
       }
     } catch (e: IOException) {
+      runCatching { Log.w(DIAG_TAG, "POST $targetPath IO failure: ${e.javaClass.simpleName}") }
       PushDispatchOutcome.RetryableFailure(e.message ?: "Network IO error")
     }
   }
 
   companion object {
+    private const val DIAG_TAG = "VynozaAdminDiag"
     internal const val WORKER_URL_PLACEHOLDER = "VYNOZA_PUSH_WORKER_URL_DEFAULT_VALUE"
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 

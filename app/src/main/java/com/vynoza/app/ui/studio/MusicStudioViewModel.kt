@@ -104,7 +104,7 @@ class MusicStudioViewModel(
     }
     internalState.update { it.copy(activeSection = section, selectionError = null) }
     when (section) {
-      MusicDiscoverySection.VYNOZA_LIBRARY -> loadVynozaLibrary()
+      MusicDiscoverySection.VYNOZA_LIBRARY -> loadVynozaLibrary(forceRefresh = true)
       MusicDiscoverySection.TRENDING -> loadTrending()
       MusicDiscoverySection.RECOMMENDATIONS -> loadRecommendations()
       MusicDiscoverySection.SEARCH -> {
@@ -180,12 +180,12 @@ class MusicStudioViewModel(
   }
 
   fun retry() {
-    refreshActiveSection()
+    refreshActiveSection(forceRefresh = true)
   }
 
-  private fun refreshActiveSection() {
+  private fun refreshActiveSection(forceRefresh: Boolean = false) {
     when (internalState.value.activeSection) {
-      MusicDiscoverySection.VYNOZA_LIBRARY -> loadVynozaLibrary()
+      MusicDiscoverySection.VYNOZA_LIBRARY -> loadVynozaLibrary(forceRefresh = forceRefresh)
       MusicDiscoverySection.TRENDING -> loadTrending()
       MusicDiscoverySection.RECOMMENDATIONS -> loadRecommendations()
       MusicDiscoverySection.SEARCH -> {
@@ -197,12 +197,19 @@ class MusicStudioViewModel(
     }
   }
 
-  private fun loadVynozaLibrary(category: AudiusDiscoveryCategory = internalState.value.selectedCategory) {
+  private fun loadVynozaLibrary(
+    category: AudiusDiscoveryCategory = internalState.value.selectedCategory,
+    forceRefresh: Boolean = false,
+  ) {
     loadJob?.cancel()
     internalState.update { it.copy(tracksState = UiState.Loading) }
     loadJob =
       viewModelScope.launch {
-        val result = musicRepository.getVynozaLibraryTracks(genre = category.apiGenre)
+        val result =
+          musicRepository.getVynozaLibraryTracks(
+            genre = category.apiGenre,
+            forceRefresh = forceRefresh,
+          )
         internalState.update { state ->
           result.fold(
             onSuccess = { tracks -> state.copy(tracksState = UiState.Success(tracks)) },

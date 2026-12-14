@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.util.Log
 import android.webkit.MimeTypeMap
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
@@ -108,33 +109,76 @@ class WorkerAdminMusicRepository(
 
   private val appContext = context.applicationContext
 
-  private suspend fun resolveWorkerAuth(): Result<Pair<String, Pair<String, String>>> {
+  private suspend fun resolveWorkerAuth(
+    forceRefreshToken: Boolean = false,
+  ): Result<Pair<String, Pair<String, String>>> {
     val cleanBase = PushDispatchClient.resolveConfiguredWorkerUrl(workerBaseUrl)?.removeSuffix("/notify")
-      ?: return Result.failure(IllegalStateException("VYNOZA Worker URL is not configured."))
+    if (cleanBase == null) {
+      safeDiagWarn("resolveWorkerAuth: Worker URL not configured")
+      return Result.failure(IllegalStateException("VYNOZA Worker URL is not configured."))
+    }
     val user = auth.currentUser
-      ?: return Result.failure(IllegalStateException("Sign in again to manage the music library."))
-    val idToken = runCatching { user.getIdToken(false).await()?.token?.trim().orEmpty() }.getOrDefault("")
+    if (user == null) {
+      safeDiagWarn("resolveWorkerAuth: no signed-in Firebase user")
+      return Result.failure(IllegalStateException("Sign in again to manage the music library."))
+    }
+    val idToken =
+      runCatching { user.getIdToken(forceRefreshToken).await()?.token?.trim().orEmpty() }.getOrDefault("")
     if (idToken.isBlank()) {
+      safeDiagWarn("resolveWorkerAuth: blank Firebase ID token (forceRefresh=$forceRefreshToken)")
       return Result.failure(IllegalStateException("Unable to verify Firebase session token."))
     }
     val installationId =
       runCatching { VynozaPreferencesProvider.get(appContext).getOrCreateInstallationId() }.getOrDefault("")
+    if (installationId.isBlank()) {
+      safeDiagWarn("resolveWorkerAuth: blank installationId")
+    }
     return Result.success(cleanBase to (idToken to installationId))
+  }
+
+  private suspend fun executeAuthorizedPost(
+    path: String,
+    bodyJson: JSONObject,
+  ): String {
+    val (baseUrl, authPair) = resolveWorkerAuth(forceRefreshToken = false).getOrThrow()
+    val (idToken, installationId) = authPair
+    return try {
+      postJson(baseUrl, path, bodyJson, idToken, installationId)
+    } catch (err: WorkerHttpException) {
+      if (err.statusCode == 401 || err.errorCode == "stale_token_auth_time") {
+        safeDiagWarn("POST $path status=${err.statusCode} code=${err.errorCode ?: "none"} -> retrying with forced token refresh")
+        val (retryBase, retryAuth) = resolveWorkerAuth(forceRefreshToken = true).getOrThrow()
+        postJson(retryBase, path, bodyJson, retryAuth.first, retryAuth.second)
+      } else {
+        throw err
+      }
+    }
   }
 
   override suspend fun checkAdminStatus(): Result<MusicAdminStatus> =
     withContext(ioDispatcher) {
       runCatching {
-        val (baseUrl, authPair) = resolveWorkerAuth().getOrThrow()
-        val (idToken, installationId) = authPair
-        val raw = postJson(baseUrl, "/music/admin/status", JSONObject(), idToken, installationId)
+        val raw = executeAuthorizedPost("/music/admin/status", JSONObject())
         val json = JSONObject(raw)
-        MusicAdminStatus(
-          isOwner = json.optBoolean("isOwner", false),
-          uid = json.optString("uid", ""),
-          ownerConfigured = json.optBoolean("ownerConfigured", false),
-          cloudinaryConfigured = json.optBoolean("cloudinaryConfigured", false),
+        val status =
+          MusicAdminStatus(
+            isOwner = json.optBoolean("isOwner", false),
+            uid = json.optString("uid", ""),
+            ownerConfigured = json.optBoolean("ownerConfigured", false),
+            cloudinaryConfigured = json.optBoolean("cloudinaryConfigured", false),
+          )
+        safeDiagDebug(
+          "POST /music/admin/status -> HTTP 200 isOwner=${status.isOwner} ownerConfigured=${status.ownerConfigured} cloudinaryConfigured=${status.cloudinaryConfigured}"
         )
+        status
+      }.onFailure { err ->
+        val details =
+          if (err is WorkerHttpException) {
+            "HTTP ${err.statusCode} code=${err.errorCode ?: "none"}"
+          } else {
+            err.javaClass.simpleName
+          }
+        safeDiagWarn("checkAdminStatus failed: $details")
       }
     }
 
@@ -238,9 +282,7 @@ class WorkerAdminMusicRepository(
   override suspend fun listAllTracks(): Result<List<VynozaLibraryTrack>> =
     withContext(ioDispatcher) {
       runCatching {
-        val (baseUrl, authPair) = resolveWorkerAuth().getOrThrow()
-        val (idToken, installationId) = authPair
-        val raw = postJson(baseUrl, "/music/admin/tracks/list", JSONObject(), idToken, installationId)
+        val raw = executeAuthorizedPost("/music/admin/tracks/list", JSONObject())
         val arr = JSONObject(raw).optJSONArray("tracks") ?: JSONArray()
         buildList {
           for (i in 0 until arr.length()) {
@@ -282,8 +324,6 @@ class WorkerAdminMusicRepository(
   override suspend fun saveTrackMetadata(input: LibraryTrackSaveInput): Result<VynozaLibraryTrack> =
     withContext(ioDispatcher) {
       runCatching {
-        val (baseUrl, authPair) = resolveWorkerAuth().getOrThrow()
-        val (idToken, installationId) = authPair
         val payload =
           JSONObject().apply {
             put("trackId", input.trackId)
@@ -300,7 +340,7 @@ class WorkerAdminMusicRepository(
             input.artworkUrl?.takeIf { it.isNotBlank() }?.let { put("artworkUrl", it) }
             put("published", input.published)
           }
-        val raw = postJson(baseUrl, "/music/admin/tracks/save", payload, idToken, installationId)
+        val raw = executeAuthorizedPost("/music/admin/tracks/save", payload)
         val trackJson = JSONObject(raw).optJSONObject("track")
           ?: throw IOException("Worker returned no track record.")
         val saved = parseWorkerTrackJson(trackJson)
@@ -316,8 +356,6 @@ class WorkerAdminMusicRepository(
   ): Result<Unit> =
     withContext(ioDispatcher) {
       runCatching {
-        val (baseUrl, authPair) = resolveWorkerAuth().getOrThrow()
-        val (idToken, installationId) = authPair
         val payload =
           JSONObject().apply {
             put("trackId", trackId)
@@ -325,7 +363,7 @@ class WorkerAdminMusicRepository(
               put("publicId", cloudinaryPublicId)
             }
           }
-        postJson(baseUrl, "/music/admin/delete", payload, idToken, installationId)
+        executeAuthorizedPost("/music/admin/delete", payload)
         vynozaMusicSource?.invalidateCache()
         Unit
       }
@@ -347,17 +385,29 @@ class WorkerAdminMusicRepository(
     if (installationId.isNotBlank()) {
       requestBuilder.header("X-Vynoza-Installation-Id", installationId)
     }
+    val targetHost = runCatching { java.net.URI(baseUrl).host }.getOrNull() ?: "worker"
     httpClient.newCall(requestBuilder.build()).execute().use { response ->
       val bodyText = response.body?.string().orEmpty()
       if (!response.isSuccessful) {
+        val parsed = runCatching { JSONObject(bodyText) }.getOrNull()
+        val errCode = parsed?.optString("code", "")?.takeIf { it.isNotBlank() }
+        safeDiagWarn(
+          "POST $path ($targetHost) failed: HTTP ${response.code} code=${errCode ?: "none"} hasInstallationHeader=${installationId.isNotBlank()}"
+        )
         val errMsg =
-          runCatching { JSONObject(bodyText).optString("error", "").takeIf { it.isNotBlank() } }
-            .getOrNull() ?: "Admin music request failed (HTTP ${response.code})."
-        throw IOException(errMsg)
+          parsed?.optString("error", "")?.takeIf { it.isNotBlank() }
+            ?: "Admin music request failed (HTTP ${response.code})."
+        throw WorkerHttpException(response.code, errCode, errMsg)
       }
       return bodyText
     }
   }
+
+  private class WorkerHttpException(
+    val statusCode: Int,
+    val errorCode: String?,
+    message: String,
+  ) : IOException(message)
 
   private fun resolveAudioMimeType(providerType: String?, fileName: String, uri: Uri): String? {
     val cleanProvider = providerType?.trim()?.takeIf { it.isNotEmpty() }
@@ -400,8 +450,17 @@ class WorkerAdminMusicRepository(
   }
 
   companion object {
+    private const val DIAG_TAG = "VynozaAdminDiag"
     private const val MAX_AUDIO_FILE_BYTES = 100L * 1024L * 1024L
     private const val MAX_AUDIO_DURATION_SECONDS = 1800
+
+    private fun safeDiagDebug(message: String) {
+      runCatching { Log.d(DIAG_TAG, message) }
+    }
+
+    private fun safeDiagWarn(message: String) {
+      runCatching { Log.w(DIAG_TAG, message) }
+    }
 
     internal fun parseWorkerTrackJson(obj: JSONObject): VynozaLibraryTrack? {
       val id = obj.optString("trackId").trim()
