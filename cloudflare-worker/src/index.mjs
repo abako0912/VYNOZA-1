@@ -35,15 +35,39 @@ function jsonResponse(status, body) {
   });
 }
 
-function base64UrlToUint8Array(input) {
-  const normalized = input.replace(/-/g, "+").replace(/_/g, "/");
-  const pad = normalized.length % 4 === 0 ? "" : "=".repeat(4 - (normalized.length % 4));
-  const binary = atob(normalized + pad);
+const BASE64_STANDARD_REGEX = /^[A-Za-z0-9+/]+$/;
+
+export function decodeBase64ToBytes(input) {
+  if (typeof input !== "string") {
+    throw new Error("Base64 input must be a string");
+  }
+  const compact = input.replace(/\s+/g, "").replace(/=+$/, "");
+  if (compact.length === 0 || compact.length % 4 === 1 || !BASE64_STANDARD_REGEX.test(compact)) {
+    throw new Error("Invalid Base64 data");
+  }
+  const pad = compact.length % 4 === 0 ? "" : "=".repeat(4 - (compact.length % 4));
+  const binary = atob(compact + pad);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i += 1) {
     bytes[i] = binary.charCodeAt(i);
   }
   return bytes;
+}
+
+export function decodeBase64UrlToBytes(input) {
+  if (typeof input !== "string") {
+    throw new Error("Base64URL input must be a string");
+  }
+  const compact = input.replace(/\s+/g, "");
+  if (compact.length === 0) {
+    throw new Error("Empty Base64URL data");
+  }
+  const normalized = compact.replace(/-/g, "+").replace(/_/g, "/");
+  return decodeBase64ToBytes(normalized);
+}
+
+function base64UrlToUint8Array(input) {
+  return decodeBase64UrlToBytes(input);
 }
 
 function uint8ArrayToBase64Url(bytes) {
@@ -59,8 +83,9 @@ function encodeJsonBase64Url(value) {
 }
 
 function decodeJsonBase64Url(segment) {
-  const bytes = base64UrlToUint8Array(segment);
-  return JSON.parse(new TextDecoder().decode(bytes));
+  const bytes = decodeBase64UrlToBytes(segment);
+  const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  return JSON.parse(text);
 }
 
 function parseMaxAgeMs(cacheControlHeader) {
@@ -172,18 +197,87 @@ export async function verifyFirebaseIdToken(idToken, projectId, fetchImpl = fetc
   };
 }
 
-function pemToPkcs8Bytes(pem) {
-  const normalizedPem = pem.replace(/\\n/g, "\n");
-  const stripped = normalizedPem
-    .replace(/-----BEGIN PRIVATE KEY-----/g, "")
-    .replace(/-----END PRIVATE KEY-----/g, "")
-    .replace(/\s+/g, "");
-  const binary = atob(stripped);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    bytes[i] = binary.charCodeAt(i);
+class ServiceAccountConfigError extends Error {
+  constructor(message, code = "service_account_config_error") {
+    super(message);
+    this.name = "ServiceAccountConfigError";
+    this.code = code;
   }
-  return bytes;
+}
+
+function extractPrivateKeyString(rawInput) {
+  if (typeof rawInput !== "string") {
+    throw new ServiceAccountConfigError(
+      "Service account private key is not configured",
+      "service_account_not_configured"
+    );
+  }
+  let candidate = rawInput.trim();
+  if (candidate.endsWith(",") && !candidate.endsWith("}")) {
+    candidate = candidate.slice(0, -1).trim();
+  }
+  if (
+    (candidate.startsWith('"') && candidate.endsWith('"') && candidate.length >= 2) ||
+    (candidate.startsWith("'") && candidate.endsWith("'") && candidate.length >= 2)
+  ) {
+    candidate = candidate.slice(1, -1).trim();
+  }
+  if (candidate.startsWith("{")) {
+    let parsedJson = null;
+    try {
+      parsedJson = JSON.parse(candidate);
+    } catch {
+      throw new ServiceAccountConfigError(
+        "Service account private key JSON could not be parsed",
+        "service_account_key_invalid"
+      );
+    }
+    if (typeof parsedJson?.private_key === "string") {
+      candidate = parsedJson.private_key.trim();
+    }
+  }
+  return candidate
+    .replace(/\\r\\n/g, "\n")
+    .replace(/\\n/g, "\n")
+    .replace(/\\r/g, "\n")
+    .replace(/\r/g, "\n")
+    .trim();
+}
+
+export function pemToPkcs8Bytes(pem) {
+  let normalizedPem = extractPrivateKeyString(pem);
+  if (!normalizedPem) {
+    throw new ServiceAccountConfigError(
+      "Service account private key is empty",
+      "service_account_not_configured"
+    );
+  }
+  if (!normalizedPem.includes("-----BEGIN ")) {
+    try {
+      const decoded = new TextDecoder("utf-8", { fatal: true }).decode(decodeBase64UrlToBytes(normalizedPem));
+      if (decoded.includes("-----BEGIN ")) {
+        normalizedPem = extractPrivateKeyString(decoded);
+      }
+    } catch {
+      // Fall through to PKCS#8 body decode
+    }
+  }
+  if (normalizedPem.includes("-----BEGIN RSA PRIVATE KEY-----")) {
+    throw new ServiceAccountConfigError(
+      "Service account private key must be PKCS#8 PEM (BEGIN PRIVATE KEY), not PKCS#1 RSA PRIVATE KEY",
+      "service_account_key_invalid"
+    );
+  }
+  const pemMatch = /-----BEGIN PRIVATE KEY-----([\s\S]*?)-----END PRIVATE KEY-----/.exec(normalizedPem);
+  const body = pemMatch ? pemMatch[1] : normalizedPem;
+  try {
+    return decodeBase64UrlToBytes(body);
+  } catch {
+    throw new ServiceAccountConfigError(
+      "Service account private key contains invalid Base64/PEM data",
+      "service_account_key_invalid"
+    );
+  }
 }
 
 async function importServiceAccountPrivateKey(pem) {
@@ -221,10 +315,13 @@ export async function getGoogleAccessToken(env, fetchImpl = fetch, nowMs = Date.
     }
   }
 
-  const email = env.FIREBASE_SERVICE_ACCOUNT_EMAIL;
+  const email = typeof env.FIREBASE_SERVICE_ACCOUNT_EMAIL === "string" ? env.FIREBASE_SERVICE_ACCOUNT_EMAIL.trim() : "";
   const privateKeyPem = env.FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY;
   if (!email || !privateKeyPem) {
-    throw new Error("Service account credentials are not configured");
+    throw new ServiceAccountConfigError(
+      "Service account credentials are not configured",
+      "service_account_not_configured"
+    );
   }
 
   const nowSec = Math.floor(nowMs / 1000);
@@ -628,7 +725,12 @@ async function authenticateActor(request, projectId, fetchImpl, nowMs) {
     const actor = await verifyFirebaseIdToken(bearerMatch[1].trim(), projectId, fetchImpl, nowMs);
     return { actor };
   } catch (err) {
-    return { errorResponse: jsonResponse(401, { error: err?.message || "Unauthorized" }) };
+    return {
+      errorResponse: jsonResponse(401, {
+        error: err?.message || "Unauthorized",
+        code: "invalid_firebase_token",
+      }),
+    };
   }
 }
 
@@ -2393,6 +2495,20 @@ async function handleMusicAdminDelete(request, env, projectId, databaseId, actor
 }
 
 export async function handleRequest(request, env, dependencies = {}) {
+  try {
+    return await dispatchRequest(request, env, dependencies);
+  } catch (err) {
+    if (err instanceof ServiceAccountConfigError) {
+      return jsonResponse(503, { error: err.message, code: err.code });
+    }
+    return jsonResponse(500, {
+      error: "Internal Worker error",
+      code: "internal_error",
+    });
+  }
+}
+
+async function dispatchRequest(request, env, dependencies = {}) {
   const fetchImpl = dependencies.fetchImpl || fetch;
   const nowMs = dependencies.nowMs ? dependencies.nowMs() : Date.now();
   const url = new URL(request.url);

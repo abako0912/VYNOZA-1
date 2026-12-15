@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { handleRequest, resetWorkerCachesForTest } from "../src/index.mjs";
+import {
+  decodeBase64UrlToBytes,
+  handleRequest,
+  pemToPkcs8Bytes,
+  resetWorkerCachesForTest,
+  verifyFirebaseIdToken,
+} from "../src/index.mjs";
 
 const PROJECT_ID = "gen-lang-client-0304923032";
 const DATABASE_ID = "ai-studio-android-vynoza-949a66ed-fd5d-471c-842b-9e4334b3819d";
@@ -2416,4 +2422,206 @@ test("Worker hardens music upload signing, asset immutability, SHA-256 deduplica
   assert.equal(new URLSearchParams(cloudinaryDestroyCalls[0]).get("public_id"), "vynoza/music/vyz_orphan_1");
   assert.deepEqual(deletedFirestorePaths, []);
 });
+
+test("Worker safely decodes padded/unpadded Base64URL JWTs, handles quoted/JSON PEM keys, and never crashes on invalid Base64", async () => {
+  resetWorkerCachesForTest();
+  const { firebasePrivateKey, firebasePublicJwk, saPem } = await generateRsaTestFixtures();
+  const nowMs = 1_750_000_000_000;
+  const nowSec = Math.floor(nowMs / 1000);
+
+  // 1. Direct Base64URL helper regression checks (unpadded + padded + '-'/'_' + invalid input rejection)
+  const rawBytes = new Uint8Array([0xfb, 0xff, 0xbf, 0x3e, 0x3f, 0x01]);
+  const unpaddedUrl = uint8ToB64Url(rawBytes); // contains '-' and '_' without '='
+  assert.ok(unpaddedUrl.includes("-") || unpaddedUrl.includes("_"), `Expected -/_ in ${unpaddedUrl}`);
+  assert.ok(!unpaddedUrl.includes("="));
+  assert.deepEqual(decodeBase64UrlToBytes(unpaddedUrl), rawBytes);
+
+  const paddedBytes = new Uint8Array([0xfb, 0xef]); // base64url len 3 -> needs 1 '=' pad
+  const unpaddedLen3 = uint8ToB64Url(paddedBytes);
+  const paddedLen3 = `${unpaddedLen3}=`;
+  assert.deepEqual(decodeBase64UrlToBytes(unpaddedLen3), paddedBytes);
+  assert.deepEqual(decodeBase64UrlToBytes(paddedLen3), paddedBytes);
+  assert.deepEqual(decodeBase64UrlToBytes(`  ${unpaddedLen3} \n`), paddedBytes);
+
+  assert.throws(() => decodeBase64UrlToBytes("abcde"), /Invalid Base64 data/); // len % 4 === 1
+  assert.throws(() => decodeBase64UrlToBytes('bad"char'), /Invalid Base64 data/);
+  assert.throws(() => decodeBase64UrlToBytes(""), /Empty Base64URL data/);
+
+  // 2. Firebase JWT with Base64URL '-' and '_' chars in payload (unpadded and padded segments)
+  const specialUid = "vynoza_owner_?>>_uid_01";
+  const headerB64 = uint8ToB64Url(Buffer.from(JSON.stringify({ alg: "RS256", kid: "test_kid_1" })));
+  const payloadObj = {
+    aud: PROJECT_ID,
+    iss: `https://securetoken.google.com/${PROJECT_ID}`,
+    sub: specialUid.replace(/[^a-zA-Z0-9_-]/g, "_"),
+    email: "owner+??>>@vynoza.app",
+    auth_time: nowSec - 10,
+    iat: nowSec - 10,
+    exp: nowSec + 3600,
+  };
+  const payloadB64 = uint8ToB64Url(Buffer.from(JSON.stringify(payloadObj)));
+  assert.ok(
+    payloadB64.includes("-") || payloadB64.includes("_"),
+    `Expected Base64URL payload with '-' or '_': ${payloadB64}`
+  );
+  const sigBytes = new Uint8Array(
+    await crypto.subtle.sign("RSASSA-PKCS1-v1_5", firebasePrivateKey, new TextEncoder().encode(`${headerB64}.${payloadB64}`))
+  );
+  const unpaddedJwt = `${headerB64}.${payloadB64}.${uint8ToB64Url(sigBytes)}`;
+  const padSeg = (s) => (s.length % 4 === 0 ? s : s + "=".repeat(4 - (s.length % 4)));
+  const paddedSigJwt = `${headerB64}.${payloadB64}.${padSeg(uint8ToB64Url(sigBytes))}`;
+  const paddedHeader = padSeg(headerB64);
+  const paddedPayload = padSeg(payloadB64);
+  const paddedSegSigBytes = new Uint8Array(
+    await crypto.subtle.sign(
+      "RSASSA-PKCS1-v1_5",
+      firebasePrivateKey,
+      new TextEncoder().encode(`${paddedHeader}.${paddedPayload}`)
+    )
+  );
+  const paddedJwt = `${paddedHeader}.${paddedPayload}.${padSeg(uint8ToB64Url(paddedSegSigBytes))}`;
+
+  const jwkFetch = async (url) => {
+    if (String(url).includes("service_accounts/v1/jwk")) {
+      return new Response(JSON.stringify({ keys: [firebasePublicJwk] }), { status: 200 });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+  const verifiedUnpadded = await verifyFirebaseIdToken(unpaddedJwt, PROJECT_ID, jwkFetch, nowMs);
+  assert.equal(verifiedUnpadded.uid, payloadObj.sub);
+  const verifiedPaddedSig = await verifyFirebaseIdToken(paddedSigJwt, PROJECT_ID, jwkFetch, nowMs);
+  assert.equal(verifiedPaddedSig.uid, payloadObj.sub);
+  const verifiedPadded = await verifyFirebaseIdToken(paddedJwt, PROJECT_ID, jwkFetch, nowMs);
+  assert.equal(verifiedPadded.uid, payloadObj.sub);
+
+  // 3. Malformed JWT segments must return 401 (never crash Worker with InvalidCharacterError)
+  const baseEnv = {
+    FIREBASE_PROJECT_ID: PROJECT_ID,
+    FIRESTORE_DATABASE_ID: DATABASE_ID,
+    FIREBASE_SERVICE_ACCOUNT_EMAIL: "vynoza-push-worker@gen-lang-client-0304923032.iam.gserviceaccount.com",
+    FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY: saPem,
+    LIBRARY_OWNER_UID: payloadObj.sub,
+  };
+
+  for (const badToken of ["not-a-jwt", "bad!hdr.payload.sig", `${headerB64}.abcde.${uint8ToB64Url(sigBytes)}`, `${headerB64}.aW52YWxpZC1qc29u.${uint8ToB64Url(sigBytes)}`]) {
+    const res = await handleRequest(
+      new Request("https://worker.test/session/login", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${badToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ installationId: "inst_0123456789abcdef01234567", deviceName: "Pixel 9", appVersion: "1.0.15" }),
+      }),
+      baseEnv,
+      { fetchImpl: jwkFetch, nowMs: () => nowMs }
+    );
+    assert.equal(res.status, 401);
+    const errJson = await res.json();
+    assert.equal(errJson.code, "invalid_firebase_token");
+  }
+
+  // 4. Service-account PEM formatting variants (quoted escaped '\n', JSON service account, base64-wrapped PEM)
+  const expectedPkcs8 = pemToPkcs8Bytes(saPem);
+  const quotedEscapedPem = `"${saPem.replace(/\n/g, "\\n")}\\n",`;
+  const serviceAccountJson = JSON.stringify({ type: "service_account", private_key: saPem });
+  const base64WrappedPem = Buffer.from(saPem, "utf8").toString("base64").replace(/=+$/, "");
+  assert.deepEqual(pemToPkcs8Bytes(quotedEscapedPem), expectedPkcs8);
+  assert.deepEqual(pemToPkcs8Bytes(serviceAccountJson), expectedPkcs8);
+  assert.deepEqual(pemToPkcs8Bytes(base64WrappedPem), expectedPkcs8);
+
+  // Full /session/login + /music/admin/status succeed using quoted escaped PEM secret
+  const sessions = new Map();
+  const mockFetch = async (url, init = {}) => {
+    const urlStr = String(url);
+    if (urlStr.includes("service_accounts/v1/jwk")) {
+      return new Response(JSON.stringify({ keys: [firebasePublicJwk] }), { status: 200 });
+    }
+    if (urlStr === "https://oauth2.googleapis.com/token") {
+      return new Response(JSON.stringify({ access_token: "sa_access_token", expires_in: 3600 }), { status: 200 });
+    }
+    if (urlStr.includes("/documents/users/")) {
+      const method = (init.method || "GET").toUpperCase();
+      if (urlStr.endsWith("/sessions") && method === "GET") {
+        return new Response(JSON.stringify({ documents: [] }), { status: 200 });
+      }
+      const match = /\/documents\/(.+?)(?:\?|$)/.exec(urlStr);
+      const docPath = match ? match[1] : "";
+      if (method === "GET") {
+        const doc = sessions.get(docPath);
+        return doc ? new Response(JSON.stringify(doc), { status: 200 }) : new Response("{}", { status: 404 });
+      }
+      if (method === "PATCH") {
+        const body = JSON.parse(init.body);
+        sessions.set(docPath, { name: `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/${docPath}`, fields: body.fields });
+        return new Response(JSON.stringify(sessions.get(docPath)), { status: 200 });
+      }
+    }
+    if (urlStr.includes("fcm.googleapis.com")) {
+      return new Response(JSON.stringify({ name: "msg_1" }), { status: 200 });
+    }
+    return new Response("{}", { status: 200 });
+  };
+
+  const quotedEnv = {
+    ...baseEnv,
+    FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY: quotedEscapedPem,
+  };
+  resetWorkerCachesForTest();
+  const loginOk = await handleRequest(
+    new Request("https://worker.test/session/login", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${unpaddedJwt}`,
+        "x-vynoza-installation-id": "inst_0123456789abcdef01234567",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ installationId: "inst_0123456789abcdef01234567", deviceName: "Pixel 9", appVersion: "1.0.15" }),
+    }),
+    quotedEnv,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(loginOk.status, 200);
+
+  const statusOk = await handleRequest(
+    new Request("https://worker.test/music/admin/status", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${unpaddedJwt}`,
+        "x-vynoza-installation-id": "inst_0123456789abcdef01234567",
+        "content-type": "application/json",
+      },
+      body: "{}",
+    }),
+    quotedEnv,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(statusOk.status, 200);
+  const statusJson = await statusOk.json();
+  assert.equal(statusJson.isOwner, true);
+  assert.equal(statusJson.ownerConfigured, true);
+
+  // 5. Corrupt private key returns controlled 503 JSON instead of crashing Worker with uncaught InvalidCharacterError
+  resetWorkerCachesForTest();
+  const corruptEnv = {
+    ...baseEnv,
+    FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY: "-----BEGIN PRIVATE KEY-----\nnot*valid!base64\n-----END PRIVATE KEY-----",
+  };
+  const corruptRes = await handleRequest(
+    new Request("https://worker.test/session/login", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${unpaddedJwt}`,
+        "x-vynoza-installation-id": "inst_0123456789abcdef01234567",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ installationId: "inst_0123456789abcdef01234567", deviceName: "Pixel 9", appVersion: "1.0.15" }),
+    }),
+    corruptEnv,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(corruptRes.status, 503);
+  assert.equal((await corruptRes.json()).code, "service_account_key_invalid");
+});
+
 
