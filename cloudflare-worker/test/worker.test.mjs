@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  buildCloudinaryUploadSignature,
   decodeBase64UrlToBytes,
   handleRequest,
   pemToPkcs8Bytes,
   resetWorkerCachesForTest,
+  resolveCloudinaryConfig,
   verifyFirebaseIdToken,
 } from "../src/index.mjs";
 
@@ -3560,6 +3562,341 @@ test("Worker private key parsing handles PKCS#8 PEM, escaped newlines, JSON snip
   assert.equal(listBody.tracks[0].trackId, expectedTrackId);
   assert.equal(listBody.tracks[0].streamUrl, streamUrl);
 });
+
+test("Cloudinary upload signing sorts params, normalizes secrets, passes mocked upload, and surfaces mocked 401 cleanly", async () => {
+  resetWorkerCachesForTest();
+
+  const cleanCloudName = "idkq3e9l";
+  const cleanApiKey = "382910475612345";
+  const cleanApiSecret = "AbCdEfGhIjKlMnOpQrStUvWxYz_1234";
+
+  // 1. Secret normalization strips quotes, CR/LF, whitespace, BOM, and VAR= prefix
+  const normalized = resolveCloudinaryConfig({
+    CLOUDINARY_CLOUD_NAME: ` "CLOUDINARY_CLOUD_NAME=${cleanCloudName}"\r\n `,
+    CLOUDINARY_API_KEY: `\uFEFF'${cleanApiKey}'\n`,
+    CLOUDINARY_API_SECRET: `CLOUDINARY_API_SECRET="${cleanApiSecret}\r\n" `,
+  });
+  assert.equal(normalized.cloudName, cleanCloudName);
+  assert.equal(normalized.apiKey, cleanApiKey);
+  assert.equal(normalized.apiSecret, cleanApiSecret);
+  assert.equal(normalized.configured, true);
+
+  // Whitespace-only secrets must fail closed rather than passing truthy checks
+  const blankConfig = resolveCloudinaryConfig({
+    CLOUDINARY_CLOUD_NAME: "idkq3e9l",
+    CLOUDINARY_API_KEY: "   \n ",
+    CLOUDINARY_API_SECRET: '""',
+  });
+  assert.equal(blankConfig.configured, false);
+
+  // 2. Canonical parameter sorting & exclusion (file, api_key, resource_type, cloud_name, signature excluded)
+  const sortedSig = await buildCloudinaryUploadSignature(
+    {
+      timestamp: "1760000000",
+      public_id: "vyz_test_01",
+      overwrite: "false",
+      folder: "vynoza/music",
+      allowed_formats: "mp3,m4a,aac,wav,ogg,flac",
+      api_key: cleanApiKey,
+      file: "ignored_binary_data",
+      resource_type: "video",
+      cloud_name: cleanCloudName,
+      signature: "ignored_old_sig",
+      empty_ignored: "",
+      null_ignored: null,
+    },
+    ` "${cleanApiSecret}\n" `
+  );
+  const expectedCanonical =
+    `allowed_formats=mp3,m4a,aac,wav,ogg,flac&folder=vynoza/music&overwrite=false` +
+    `&public_id=vyz_test_01&timestamp=1760000000${cleanApiSecret}`;
+  const expectedCanonicalSha1 = Buffer.from(
+    await crypto.subtle.digest("SHA-1", new TextEncoder().encode(expectedCanonical))
+  ).toString("hex");
+  assert.equal(sortedSig, expectedCanonicalSha1);
+
+  // Helper simulating Cloudinary's server-side SHA-1 verification for /upload and /destroy
+  async function verifyMockCloudinaryRequest(paramsObj, activeServerSecret) {
+    if (paramsObj.api_key !== cleanApiKey) {
+      return { ok: false, status: 401, body: { error: { message: "Unknown API key" } } };
+    }
+    const excluded = new Set(["file", "api_key", "resource_type", "cloud_name", "signature"]);
+    const pairs = Object.keys(paramsObj)
+      .filter((k) => !excluded.has(k) && paramsObj[k] !== undefined && paramsObj[k] !== null && String(paramsObj[k]) !== "")
+      .sort()
+      .map((k) => `${k}=${paramsObj[k]}`);
+    const expected = Buffer.from(
+      await crypto.subtle.digest("SHA-1", new TextEncoder().encode(`${pairs.join("&")}${activeServerSecret}`))
+    ).toString("hex");
+    if (paramsObj.signature !== expected) {
+      return {
+        ok: false,
+        status: 401,
+        body: {
+          error: {
+            message: `Invalid Signature ${paramsObj.signature}. String to sign - '${pairs.join("&")}'.`,
+          },
+        },
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      body: {
+        secure_url: `https://res.cloudinary.com/${cleanCloudName}/video/upload/v1760000000/${paramsObj.folder ? `${paramsObj.folder}/` : ""}${paramsObj.public_id}.mp3`,
+        public_id: paramsObj.folder ? `${paramsObj.folder}/${paramsObj.public_id}` : paramsObj.public_id,
+        result: "ok",
+      },
+    };
+  }
+
+  // Reproduce the previous bug: an unnormalized trailing newline in CLOUDINARY_API_SECRET causes 401 Invalid Signature
+  const unnormalizedSecretSig = Buffer.from(
+    await crypto.subtle.digest(
+      "SHA-1",
+      new TextEncoder().encode(
+        `allowed_formats=mp3,m4a,aac,wav,ogg,flac&folder=vynoza/music&overwrite=false` +
+          `&public_id=vyz_test_01&timestamp=1760000000${cleanApiSecret}\n`
+      )
+    )
+  ).toString("hex");
+  const rejectedUpload = await verifyMockCloudinaryRequest(
+    {
+      api_key: cleanApiKey,
+      timestamp: "1760000000",
+      signature: unnormalizedSecretSig,
+      folder: "vynoza/music",
+      public_id: "vyz_test_01",
+      overwrite: "false",
+      allowed_formats: "mp3,m4a,aac,wav,ogg,flac",
+    },
+    cleanApiSecret
+  );
+  assert.equal(rejectedUpload.status, 401);
+  assert.match(rejectedUpload.body.error.message, /Invalid Signature/);
+
+  // 3. Full Worker -> Mocked Cloudinary flow with dirty secret formatting in Cloudflare env
+  const nowMs = 1_760_000_000_000;
+  const nowSec = Math.floor(nowMs / 1000);
+  const ownerUid = "owner_cloud_sign_uid";
+  const trackId = "vyz_sign_regression_01";
+  const kid = "test-kid-cloud-sign";
+
+  const rsaKeyPair = await crypto.subtle.generateKey(
+    {
+      name: "RSASSA-PKCS1-v1_5",
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: "SHA-256",
+    },
+    true,
+    ["sign", "verify"]
+  );
+  const publicJwk = await crypto.subtle.exportKey("jwk", rsaKeyPair.publicKey);
+  const pkcs8 = await crypto.subtle.exportKey("pkcs8", rsaKeyPair.privateKey);
+  const b64 = Buffer.from(pkcs8).toString("base64");
+  const lines = b64.match(/.{1,64}/g) || [];
+  const validPem = `-----BEGIN PRIVATE KEY-----\n${lines.join("\n")}\n-----END PRIVATE KEY-----`;
+
+  const saKeyPair = await crypto.subtle.generateKey(
+    {
+      name: "RSASSA-PKCS1-v1_5",
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: "SHA-256",
+    },
+    true,
+    ["sign", "verify"]
+  );
+  const saPkcs8 = await crypto.subtle.exportKey("pkcs8", saKeyPair.privateKey);
+  const saB64 = Buffer.from(saPkcs8).toString("base64");
+  const saLines = saB64.match(/.{1,64}/g) || [];
+  const saPem = `-----BEGIN PRIVATE KEY-----\n${saLines.join("\n")}\n-----END PRIVATE KEY-----`;
+
+  async function makeJwt(uid, email) {
+    const header = uint8ToB64Url(new TextEncoder().encode(JSON.stringify({ alg: "RS256", typ: "JWT", kid })));
+    const payload = uint8ToB64Url(
+      new TextEncoder().encode(
+        JSON.stringify({
+          iss: `https://securetoken.google.com/${PROJECT_ID}`,
+          aud: PROJECT_ID,
+          sub: uid,
+          user_id: uid,
+          email,
+          iat: nowSec - 5,
+          auth_time: nowSec - 5,
+          exp: nowSec + 3600,
+        })
+      )
+    );
+    const sig = await crypto.subtle.sign(
+      "RSASSA-PKCS1-v1_5",
+      rsaKeyPair.privateKey,
+      new TextEncoder().encode(`${header}.${payload}`)
+    );
+    return `${header}.${payload}.${uint8ToB64Url(new Uint8Array(sig))}`;
+  }
+
+  const ownerJwt = await makeJwt(ownerUid, "owner@vynoza.app");
+  let activeCloudinaryServerSecret = cleanApiSecret;
+
+  const mockFetch = async (url, init = {}) => {
+    const target = String(url);
+    if (target.startsWith("https://www.googleapis.com/service_accounts/v1/jwk/")) {
+      return new Response(JSON.stringify({ keys: [{ ...publicJwk, kid, use: "sig", alg: "RS256" }] }), {
+        status: 200,
+        headers: { "cache-control": "public, max-age=3600" },
+      });
+    }
+    if (target === "https://oauth2.googleapis.com/token") {
+      return new Response(JSON.stringify({ access_token: "oauth_cloud_sign", expires_in: 3600 }), { status: 200 });
+    }
+    if (target.includes(`/documents/users/${ownerUid}/sessions/inst_cloud_sign`)) {
+      return new Response(
+        JSON.stringify({
+          fields: {
+            userId: { stringValue: ownerUid },
+            revoked: { booleanValue: false },
+            expiresAt: { timestampValue: new Date(nowMs + 86_400_000).toISOString() },
+            authTimeSec: { integerValue: String(nowSec - 10) },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (target.includes(`/documents/music_tracks/${trackId}`)) {
+      return new Response(JSON.stringify({ error: { status: "NOT_FOUND" } }), { status: 404 });
+    }
+    if (target === `https://api.cloudinary.com/v1_1/${cleanCloudName}/video/destroy`) {
+      const form = Object.fromEntries(new URLSearchParams(String(init.body || "")));
+      const check = await verifyMockCloudinaryRequest(form, activeCloudinaryServerSecret);
+      return new Response(JSON.stringify(check.body), { status: check.status });
+    }
+    return new Response("Not found", { status: 404 });
+  };
+
+  const dirtyEnv = {
+    FIREBASE_PROJECT_ID: PROJECT_ID,
+    FIRESTORE_DATABASE_ID: DATABASE_ID,
+    FIREBASE_SERVICE_ACCOUNT_EMAIL: "vynoza-push-worker@gen-lang-client-0304923032.iam.gserviceaccount.com",
+    FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY: saPem,
+    CLOUDINARY_CLOUD_NAME: ` "${cleanCloudName}"\r\n`,
+    CLOUDINARY_API_KEY: `  ${cleanApiKey}\n`,
+    CLOUDINARY_API_SECRET: `CLOUDINARY_API_SECRET="${cleanApiSecret}"\r\n`,
+    LIBRARY_OWNER_UID: ownerUid,
+  };
+
+  // Music upload signature works and passes mocked Cloudinary upload check
+  const sigRes = await handleRequest(
+    new Request("https://vynoza-push.workers.dev/music/admin/upload-signature", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ownerJwt}`,
+        "x-vynoza-installation-id": "inst_cloud_sign",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ publicId: trackId }),
+    }),
+    dirtyEnv,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(sigRes.status, 200);
+  const sigBody = await sigRes.json();
+  assert.equal(sigBody.apiKey, cleanApiKey);
+  assert.equal(sigBody.cloudName, cleanCloudName);
+  assert.equal(sigBody.folder, "vynoza/music");
+
+  // Simulate Android MediaStorageService sending exact multipart parameters to mocked Cloudinary
+  const acceptedUpload = await verifyMockCloudinaryRequest(
+    {
+      api_key: sigBody.apiKey,
+      timestamp: sigBody.timestamp,
+      signature: sigBody.signature,
+      folder: sigBody.folder,
+      public_id: sigBody.publicId,
+      overwrite: sigBody.overwrite,
+      allowed_formats: sigBody.allowedFormats,
+      file: "<audio-bytes>",
+    },
+    cleanApiSecret
+  );
+  assert.equal(acceptedUpload.status, 200);
+  assert.equal(acceptedUpload.body.public_id, `vynoza/music/${trackId}`);
+
+  // Existing video upload signature path (/media/upload-signature) continues to preserve vynoza/videos
+  const videoSigRes = await handleRequest(
+    new Request("https://vynoza-push.workers.dev/media/upload-signature", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ownerJwt}`,
+        "x-vynoza-installation-id": "inst_cloud_sign",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ visibility: "followers" }),
+    }),
+    dirtyEnv,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(videoSigRes.status, 200);
+  const videoSigBody = await videoSigRes.json();
+  assert.equal(videoSigBody.signed, true);
+  assert.equal(videoSigBody.folder, "vynoza/videos");
+  assert.equal(videoSigBody.apiKey, cleanApiKey);
+  const videoUploadCheck = await verifyMockCloudinaryRequest(
+    {
+      api_key: videoSigBody.apiKey,
+      timestamp: videoSigBody.timestamp,
+      signature: videoSigBody.signature,
+      folder: videoSigBody.folder,
+      type: videoSigBody.uploadType,
+    },
+    cleanApiSecret
+  );
+  assert.equal(videoUploadCheck.status, 200);
+
+  // Whitespace-only CLOUDINARY_API_SECRET fails closed with 503 and does not leak secret values
+  const missingCredRes = await handleRequest(
+    new Request("https://vynoza-push.workers.dev/music/admin/upload-signature", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ownerJwt}`,
+        "x-vynoza-installation-id": "inst_cloud_sign",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ publicId: trackId }),
+    }),
+    { ...dirtyEnv, CLOUDINARY_API_SECRET: "   \n  " },
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(missingCredRes.status, 503);
+  const missingCredBody = await missingCredRes.json();
+  assert.equal(missingCredBody.code, "cloudinary_credentials_not_configured");
+  assert.equal(JSON.stringify(missingCredBody).includes(cleanApiSecret), false);
+
+  // Mocked Cloudinary 401 Invalid Signature (when server secret genuinely disagrees) propagates safely as 502
+  activeCloudinaryServerSecret = "different_rotated_cloudinary_secret";
+  const mismatchedDeleteRes = await handleRequest(
+    new Request("https://vynoza-push.workers.dev/music/admin/delete", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ownerJwt}`,
+        "x-vynoza-installation-id": "inst_cloud_sign",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        trackId,
+        publicId: `vynoza/music/${trackId}`,
+      }),
+    }),
+    dirtyEnv,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(mismatchedDeleteRes.status, 502);
+  const mismatchedDeleteBody = await mismatchedDeleteRes.json();
+  assert.match(mismatchedDeleteBody.error, /401.*Invalid Signature/);
+  assert.equal(JSON.stringify(mismatchedDeleteBody).includes(cleanApiSecret), false);
+});
+
 
 
 

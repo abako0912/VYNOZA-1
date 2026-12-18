@@ -865,6 +865,59 @@ async function sha1Hex(input) {
     .join("");
 }
 
+function normalizeCloudinaryConfigValue(rawInput, envVarName) {
+  if (typeof rawInput !== "string") return "";
+  let candidate = stripOuterQuotesAndComma(rawInput);
+  if (envVarName) {
+    const prefixRegex = new RegExp(`^${envVarName}\\s*=`);
+    if (prefixRegex.test(candidate)) {
+      candidate = stripOuterQuotesAndComma(candidate.replace(prefixRegex, ""));
+    }
+  }
+  return candidate.replace(/[\r\n]+/g, "").trim();
+}
+
+export function resolveCloudinaryConfig(env) {
+  const cloudName = normalizeCloudinaryConfigValue(env?.CLOUDINARY_CLOUD_NAME, "CLOUDINARY_CLOUD_NAME") || "idkq3e9l";
+  const apiKey = normalizeCloudinaryConfigValue(env?.CLOUDINARY_API_KEY, "CLOUDINARY_API_KEY");
+  const apiSecret = normalizeCloudinaryConfigValue(env?.CLOUDINARY_API_SECRET, "CLOUDINARY_API_SECRET");
+  return {
+    cloudName,
+    apiKey,
+    apiSecret,
+    configured: Boolean(apiKey && apiSecret),
+  };
+}
+
+const CLOUDINARY_SIGNATURE_EXCLUDED_KEYS = new Set([
+  "file",
+  "cloud_name",
+  "resource_type",
+  "api_key",
+  "signature",
+]);
+
+export async function buildCloudinaryUploadSignature(params, apiSecret) {
+  const cleanSecret = normalizeCloudinaryConfigValue(apiSecret, "CLOUDINARY_API_SECRET");
+  if (!cleanSecret) {
+    throw new Error("Cloudinary API secret is missing or empty");
+  }
+  const entries = [];
+  if (params && typeof params === "object") {
+    for (const key of Object.keys(params)) {
+      if (CLOUDINARY_SIGNATURE_EXCLUDED_KEYS.has(key)) continue;
+      const rawVal = params[key];
+      if (rawVal === undefined || rawVal === null) continue;
+      const valStr = String(rawVal);
+      if (valStr.length === 0) continue;
+      entries.push([key, valStr]);
+    }
+  }
+  entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  const paramString = entries.map(([k, v]) => `${k}=${v}`).join("&");
+  return sha1Hex(`${paramString}${cleanSecret}`);
+}
+
 async function sha1CloudinaryUrlSignature(toSign, apiSecret) {
   const buffer = await crypto.subtle.digest("SHA-1", new TextEncoder().encode(`${toSign}${apiSecret}`));
   return uint8ArrayToBase64Url(new Uint8Array(buffer)).slice(0, 8);
@@ -1753,12 +1806,10 @@ async function handleMediaUploadSignature(request, env, projectId, databaseId, a
     return sessionCheck.errorResponse;
   }
 
-  const cloudName = env.CLOUDINARY_CLOUD_NAME || "idkq3e9l";
-  const apiKey = env.CLOUDINARY_API_KEY;
-  const apiSecret = env.CLOUDINARY_API_SECRET;
+  const { cloudName, apiKey, apiSecret, configured: cloudinaryConfigured } = resolveCloudinaryConfig(env);
   const requiresProtectedDelivery = visibility === "followers" || visibility === "private";
 
-  if (!requiresProtectedDelivery || !apiKey || !apiSecret) {
+  if (!requiresProtectedDelivery || !cloudinaryConfigured) {
     return jsonResponse(200, {
       signed: false,
       cloudName,
@@ -1770,8 +1821,13 @@ async function handleMediaUploadSignature(request, env, projectId, databaseId, a
   const folder = "vynoza/videos";
   const timestamp = String(Math.floor(nowMs / 1000));
   const uploadType = "authenticated";
-  const signature = await sha1Hex(
-    `folder=${folder}&timestamp=${timestamp}&type=${uploadType}${apiSecret}`
+  const signature = await buildCloudinaryUploadSignature(
+    {
+      folder,
+      timestamp,
+      type: uploadType,
+    },
+    apiSecret
   );
 
   return jsonResponse(200, {
@@ -1837,8 +1893,7 @@ async function handleMediaPlaybackUrl(request, env, projectId, databaseId, actor
   const legacyUrl = readStringField(videoDoc, "playbackUrl");
 
   if (deliveryType === "authenticated") {
-    const cloudName = env.CLOUDINARY_CLOUD_NAME || "idkq3e9l";
-    const apiSecret = env.CLOUDINARY_API_SECRET;
+    const { cloudName, apiSecret } = resolveCloudinaryConfig(env);
     if (!apiSecret) {
       return jsonResponse(503, {
         error: "Cloudinary signing secret is not configured",
@@ -2077,10 +2132,8 @@ async function handleMediaDelete(request, env, projectId, databaseId, actor, fet
   }
   const deliveryType = readStringField(videoDoc, "deliveryType") || "upload";
 
-  const cloudName = env.CLOUDINARY_CLOUD_NAME || "idkq3e9l";
-  const apiKey = env.CLOUDINARY_API_KEY;
-  const apiSecret = env.CLOUDINARY_API_SECRET;
-  if (!apiKey || !apiSecret) {
+  const { cloudName, apiKey, apiSecret, configured: cloudinaryConfigured } = resolveCloudinaryConfig(env);
+  if (!cloudinaryConfigured) {
     return jsonResponse(200, {
       ok: true,
       deleted: false,
@@ -2089,11 +2142,14 @@ async function handleMediaDelete(request, env, projectId, databaseId, actor, fet
   }
 
   const timestamp = String(Math.floor(nowMs / 1000));
-  const signBase =
-    deliveryType === "authenticated"
-      ? `public_id=${publicId}&timestamp=${timestamp}&type=authenticated${apiSecret}`
-      : `public_id=${publicId}&timestamp=${timestamp}${apiSecret}`;
-  const signature = await sha1Hex(signBase);
+  const signParams = {
+    public_id: publicId,
+    timestamp,
+  };
+  if (deliveryType === "authenticated") {
+    signParams.type = "authenticated";
+  }
+  const signature = await buildCloudinaryUploadSignature(signParams, apiSecret);
   const form = new URLSearchParams({
     public_id: publicId,
     timestamp,
@@ -2254,8 +2310,7 @@ async function handleMusicAdminStatus(request, env, projectId, databaseId, actor
     return ctx.errorResponse;
   }
 
-  const cloudName = env.CLOUDINARY_CLOUD_NAME || "idkq3e9l";
-  const cloudinaryConfigured = Boolean(env.CLOUDINARY_API_KEY && env.CLOUDINARY_API_SECRET);
+  const { cloudName, configured: cloudinaryConfigured } = resolveCloudinaryConfig(env);
   logWorkerDiagnostic("/music/admin/status", "owner_check", "ok", 200, {
     isOwner: ctx.isOwner,
     ownerConfigured: ctx.ownerConfigured,
@@ -2853,10 +2908,8 @@ async function handleMusicAdminUploadSignature(request, env, projectId, database
   );
   if (ctx.errorResponse) return ctx.errorResponse;
 
-  const cloudName = env.CLOUDINARY_CLOUD_NAME || "idkq3e9l";
-  const apiKey = env.CLOUDINARY_API_KEY;
-  const apiSecret = env.CLOUDINARY_API_SECRET;
-  if (!apiKey || !apiSecret) {
+  const { cloudName, apiKey, apiSecret, configured: cloudinaryConfigured } = resolveCloudinaryConfig(env);
+  if (!cloudinaryConfigured) {
     return jsonResponse(503, {
       error: "Cloudinary API credentials (CLOUDINARY_API_KEY / CLOUDINARY_API_SECRET) are not configured on the Worker.",
       code: "cloudinary_credentials_not_configured",
@@ -2890,10 +2943,17 @@ async function handleMusicAdminUploadSignature(request, env, projectId, database
   const overwrite = "false";
   const allowedFormats = ALLOWED_MUSIC_FORMATS;
   const timestamp = String(Math.floor(nowMs / 1000));
-  // Cloudinary signs all upload parameters (excluding file, api_key, resource_type) sorted alphabetically.
-  const signPayload =
-    `allowed_formats=${allowedFormats}&folder=${folder}&overwrite=${overwrite}&public_id=${publicId}&timestamp=${timestamp}${apiSecret}`;
-  const signature = await sha1Hex(signPayload);
+  // Cloudinary signs all upload parameters (excluding file, api_key, resource_type, signature) sorted alphabetically.
+  const signature = await buildCloudinaryUploadSignature(
+    {
+      allowed_formats: allowedFormats,
+      folder,
+      overwrite,
+      public_id: publicId,
+      timestamp,
+    },
+    apiSecret
+  );
 
   return jsonResponse(200, {
     signed: true,
@@ -2956,7 +3016,7 @@ async function handleMusicAdminSave(request, env, projectId, databaseId, actor, 
   );
   if (ctx.errorResponse) return ctx.errorResponse;
 
-  const cloudName = env.CLOUDINARY_CLOUD_NAME || "idkq3e9l";
+  const { cloudName } = resolveCloudinaryConfig(env);
   const trackId = typeof body?.trackId === "string" ? body.trackId.trim() : "";
   const title = typeof body?.title === "string" ? body.title.trim() : "";
   const artistName = typeof body?.artistName === "string" ? body.artistName.trim() : "";
@@ -3281,18 +3341,21 @@ async function handleMusicAdminDelete(request, env, projectId, databaseId, actor
 
   let cloudinaryResult = "skipped_no_asset";
   if (effectivePublicId) {
-    const cloudName = env.CLOUDINARY_CLOUD_NAME || "idkq3e9l";
-    const apiKey = env.CLOUDINARY_API_KEY;
-    const apiSecret = env.CLOUDINARY_API_SECRET;
-    if (!apiKey || !apiSecret) {
+    const { cloudName, apiKey, apiSecret, configured: cloudinaryConfigured } = resolveCloudinaryConfig(env);
+    if (!cloudinaryConfigured) {
       return jsonResponse(503, {
         error: "Cloudinary API credentials are not configured on the Worker.",
         code: "cloudinary_credentials_not_configured",
       });
     }
     const timestamp = String(Math.floor(nowMs / 1000));
-    const signBase = `public_id=${effectivePublicId}&timestamp=${timestamp}${apiSecret}`;
-    const signature = await sha1Hex(signBase);
+    const signature = await buildCloudinaryUploadSignature(
+      {
+        public_id: effectivePublicId,
+        timestamp,
+      },
+      apiSecret
+    );
     const form = new URLSearchParams({
       public_id: effectivePublicId,
       timestamp,

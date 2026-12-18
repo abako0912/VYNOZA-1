@@ -30,4 +30,5 @@ signing.properties
 *.apk
 *.aab
 *.zip
+!vynoza-cloudinary-signing-patch.zip
 *-debug.log
