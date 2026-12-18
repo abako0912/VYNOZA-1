@@ -8,7 +8,9 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -61,6 +63,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -70,12 +73,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -146,6 +153,7 @@ fun SettingsScreen(
   openSecurityAlertsOnLaunch: Boolean = false,
   onSecurityAlertsLaunchConsumed: () -> Unit = {},
   onOpenMusicManager: () -> Unit = {},
+  onOpenAdminLogin: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
@@ -499,7 +507,12 @@ fun SettingsScreen(
           color = VynozaSettingsLabel,
           maxLines = 1,
           overflow = TextOverflow.Ellipsis,
-          modifier = Modifier.weight(1f).padding(start = 4.dp, end = 12.dp),
+          modifier = Modifier.weight(1f).padding(start = 4.dp, end = 6.dp),
+        )
+        AdminHeaderEntranceButton(
+          onClick = {
+            settingsViewModel.onAdminEntranceTap(onOpenAdminLogin = onOpenAdminLogin)
+          },
         )
       }
 
@@ -932,6 +945,55 @@ private fun SettingsMenuRow(
         tint = VynozaSettingsChevron,
         modifier = Modifier.size(20.dp),
       )
+    }
+  }
+}
+
+@Composable
+private fun AdminHeaderEntranceButton(
+  onClick: () -> Unit,
+) {
+  val adminActionLabel = stringResource(R.string.settings_admin_button_cd)
+  Box(
+    modifier =
+      Modifier
+        .minimumInteractiveComponentSize()
+        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+        .clip(RoundedCornerShape(999.dp))
+        .clickable(
+          role = Role.Button,
+          onClickLabel = adminActionLabel,
+          onClick = onClick,
+        )
+        .padding(horizontal = 4.dp, vertical = 9.dp)
+        .testTag("settings_admin_entrance_button"),
+    contentAlignment = Alignment.Center,
+  ) {
+    Surface(
+      shape = RoundedCornerShape(999.dp),
+      color = VynozaSettingsPanel,
+      border = BorderStroke(1.dp, VynozaSettingsDivider),
+      shadowElevation = 0.dp,
+      tonalElevation = 0.dp,
+    ) {
+      Row(
+        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Icon(
+          imageVector = Icons.Outlined.Shield,
+          contentDescription = null,
+          tint = VynozaSettingsIconTint,
+          modifier = Modifier.size(14.dp),
+        )
+        Text(
+          text = stringResource(R.string.settings_admin_button),
+          style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+          color = VynozaSettingsLabel,
+          maxLines = 1,
+        )
+      }
     }
   }
 }

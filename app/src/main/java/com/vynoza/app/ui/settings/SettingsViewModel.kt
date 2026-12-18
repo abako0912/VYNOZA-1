@@ -30,6 +30,7 @@ import com.vynoza.app.data.studio.StudioFilePaths
 import com.vynoza.app.push.VynozaPushSyncSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -78,6 +79,7 @@ class SettingsViewModel(
   private val notificationRepository: VynozaNotificationSource? = null,
   private val mediaStorageService: MediaStorageService? = null,
   private val adminMusicRepository: AdminMusicSource? = null,
+  private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) : ViewModel() {
 
   private val uidOrNull: String?
@@ -235,6 +237,9 @@ class SettingsViewModel(
   val isLibraryAdmin: StateFlow<Boolean> = _isLibraryAdmin.asStateFlow()
 
   private var adminStatusJob: Job? = null
+  private var adminTapCount: Int = 0
+  private var lastAdminTapAtMs: Long = Long.MIN_VALUE
+  private var adminTapResetJob: Job? = null
 
   init {
     viewModelScope.launch {
@@ -282,11 +287,15 @@ class SettingsViewModel(
         repo.checkAdminStatus()
           .onSuccess { status ->
             if (uidOrNull == uid) {
-              _isLibraryAdmin.value = status.isOwner
+              val isVerifiedOwner =
+                status.ownerConfigured &&
+                  status.isOwner &&
+                  (status.uid.isBlank() || status.uid == uid)
+              _isLibraryAdmin.value = isVerifiedOwner
               runCatching {
                 Log.d(
                   "VynozaAdminDiag",
-                  "SettingsViewModel isLibraryAdmin=${status.isOwner} ownerConfigured=${status.ownerConfigured}",
+                  "SettingsViewModel isLibraryAdmin=$isVerifiedOwner ownerConfigured=${status.ownerConfigured}",
                 )
               }
             }
@@ -300,6 +309,35 @@ class SettingsViewModel(
             }
           }
       }
+  }
+
+  fun onAdminEntranceTap(onOpenAdminLogin: () -> Unit) {
+    val nowMs = clockMs()
+    val timedOut =
+      adminTapCount <= 0 ||
+        lastAdminTapAtMs == Long.MIN_VALUE ||
+        (nowMs - lastAdminTapAtMs) > ADMIN_ENTRANCE_TIMEOUT_MS
+    if (timedOut) {
+      adminTapCount = 0
+    }
+    adminTapCount += 1
+    lastAdminTapAtMs = nowMs
+
+    adminTapResetJob?.cancel()
+    if (adminTapCount < ADMIN_ENTRANCE_REQUIRED_TAPS) {
+      adminTapResetJob =
+        viewModelScope.launch {
+          delay(ADMIN_ENTRANCE_TIMEOUT_MS)
+          adminTapCount = 0
+          lastAdminTapAtMs = Long.MIN_VALUE
+        }
+      return
+    }
+
+    adminTapCount = 0
+    lastAdminTapAtMs = Long.MIN_VALUE
+    runCatching { Log.d("VynozaAdminDiag", "Admin entrance 5-tap completed -> opening Admin Login") }
+    onOpenAdminLogin()
   }
 
   fun setStartFeedMuted(muted: Boolean) {
@@ -1054,6 +1092,8 @@ class SettingsViewModel(
 
   companion object {
     private const val STOP_TIMEOUT_MILLIS = 5000L
+    internal const val ADMIN_ENTRANCE_REQUIRED_TAPS = 5
+    internal const val ADMIN_ENTRANCE_TIMEOUT_MS = 2_000L
     private val EMAIL_REGEX = Regex("^[A-Za-z0-9+_.-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$")
     private val DOB_REGEX = Regex("^\\d{4}-\\d{2}-\\d{2}$")
 

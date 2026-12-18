@@ -67,6 +67,7 @@ import androidx.navigation.navArgument
 import com.vynoza.app.R
 import com.vynoza.app.core.studio.CameraCaptureOutput
 import com.vynoza.app.core.studio.CreateStudioDraft
+import com.vynoza.app.data.music.AdminMusicSource
 import com.vynoza.app.data.music.ExoStudioAudioPreviewController
 import com.vynoza.app.data.music.VynozaMusicRepository
 import com.vynoza.app.data.music.WorkerAdminMusicRepository
@@ -96,6 +97,8 @@ import com.vynoza.app.ui.discover.DiscoverScreen
 import com.vynoza.app.ui.discover.DiscoverViewModel
 import com.vynoza.app.ui.home.HomeScreen
 import com.vynoza.app.ui.home.HomeViewModel
+import com.vynoza.app.ui.music.AdminLoginScreen
+import com.vynoza.app.ui.music.AdminLoginViewModel
 import com.vynoza.app.ui.music.AdminMusicManagerScreen
 import com.vynoza.app.ui.music.AdminMusicManagerViewModel
 import com.vynoza.app.ui.notifications.NotificationsScreen
@@ -119,6 +122,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 private const val PUBLIC_PROFILE_ROUTE = "public_profile/{userId}"
 private const val SETTINGS_ROUTE = "settings"
+private const val ADMIN_LOGIN_ROUTE = "admin_login"
 private const val ADMIN_MUSIC_ROUTE = "admin_music"
 private const val CAMERA_STUDIO_ROUTE = "camera_studio"
 private const val VIDEO_EDITOR_ROUTE = "video_editor"
@@ -165,9 +169,19 @@ fun VynozaAppRoot(
   val currentUser by
     authService.authStateFlow().collectAsStateWithLifecycle(initialValue = authService.currentUser)
 
+  val appContext = LocalContext.current.applicationContext
+  var isAdminLoginVisible by remember { mutableStateOf(false) }
+  var pendingOpenAdminDashboardUid by remember { mutableStateOf<String?>(null) }
+
   val user = currentUser
+  LaunchedEffect(user == null) {
+    if (user == null) {
+      isAdminLoginVisible = false
+      pendingOpenAdminDashboardUid = null
+    }
+  }
+
   if (user == null) {
-    val appContext = LocalContext.current.applicationContext
     val authPrefsSource = remember(appContext) { VynozaPreferencesProvider.get(appContext) }
     val authPrefs by authPrefsSource.preferencesFlow.collectAsStateWithLifecycle(VynozaAppPreferences())
     val authVm: AuthViewModel =
@@ -188,53 +202,108 @@ fun VynozaAppRoot(
       onAuthSuccess = { /* authStateFlow updates reactively */ },
     )
   } else {
-    key(user.uid) {
-      LaunchedEffect(user.uid) {
-        val resolvedDisplayName =
-          user.displayName?.takeIf { it.isNotBlank() } ?: authService.consumePendingDisplayName()
-        userRepository.ensureUserInitialized(
-          userId = user.uid,
-          email = user.email,
-          displayName = resolvedDisplayName,
-          avatarUrl = user.photoUrl?.toString(),
-        )
-      }
+    Box(modifier = Modifier.fillMaxSize()) {
+      key(user.uid) {
+        LaunchedEffect(user.uid) {
+          val resolvedDisplayName =
+            user.displayName?.takeIf { it.isNotBlank() } ?: authService.consumePendingDisplayName()
+          userRepository.ensureUserInitialized(
+            userId = user.uid,
+            email = user.email,
+            displayName = resolvedDisplayName,
+            avatarUrl = user.photoUrl?.toString(),
+          )
+        }
 
-      val sharedCreateVm: CreateViewModel =
-        viewModel(
-          key = "create_${user.uid}",
-          factory = viewModelFactory {
-            initializer {
-              CreateViewModel(
-                mediaStorageService = mediaStorageService,
-                videoRepository = videoRepository,
-                userRepository = userRepository,
-                currentUserId = user.uid,
-              )
+        val sharedCreateVm: CreateViewModel =
+          viewModel(
+            key = "create_${user.uid}",
+            factory = viewModelFactory {
+              initializer {
+                CreateViewModel(
+                  mediaStorageService = mediaStorageService,
+                  videoRepository = videoRepository,
+                  userRepository = userRepository,
+                  currentUserId = user.uid,
+                )
+              }
+            },
+          )
+
+        VynozaMainShell(
+          currentUserId = user.uid,
+          authService = authService,
+          userSource = userRepository,
+          videoSource = videoRepository,
+          notificationSource = notificationRepository,
+          sharedCreateVm = sharedCreateVm,
+          mediaStorageService = mediaStorageService,
+          pushSyncSource = pushSyncSource,
+          deepLinkedVideoId = deepLinkedVideoId,
+          onDeepLinkConsumed = onDeepLinkConsumed,
+          deepLinkedCommentId = deepLinkedCommentId,
+          onCommentDeepLinkConsumed = onCommentDeepLinkConsumed,
+          deepLinkedUserId = deepLinkedUserId,
+          onUserDeepLinkConsumed = onUserDeepLinkConsumed,
+          deepLinkedSecurityAlerts = deepLinkedSecurityAlerts,
+          onSecurityAlertsDeepLinkConsumed = onSecurityAlertsDeepLinkConsumed,
+          deepLinkedNotificationsTab = deepLinkedNotificationsTab,
+          onNotificationsDeepLinkConsumed = onNotificationsDeepLinkConsumed,
+          onOpenAdminLoginOverride = { isAdminLoginVisible = true },
+          openAdminMusicOnLaunch = (pendingOpenAdminDashboardUid == user.uid),
+          onAdminMusicLaunchConsumed = {
+            if (pendingOpenAdminDashboardUid == user.uid) {
+              pendingOpenAdminDashboardUid = null
             }
           },
         )
+      }
 
-      VynozaMainShell(
-        currentUserId = user.uid,
-        authService = authService,
-        userSource = userRepository,
-        videoSource = videoRepository,
-        notificationSource = notificationRepository,
-        sharedCreateVm = sharedCreateVm,
-        mediaStorageService = mediaStorageService,
-        pushSyncSource = pushSyncSource,
-        deepLinkedVideoId = deepLinkedVideoId,
-        onDeepLinkConsumed = onDeepLinkConsumed,
-        deepLinkedCommentId = deepLinkedCommentId,
-        onCommentDeepLinkConsumed = onCommentDeepLinkConsumed,
-        deepLinkedUserId = deepLinkedUserId,
-        onUserDeepLinkConsumed = onUserDeepLinkConsumed,
-        deepLinkedSecurityAlerts = deepLinkedSecurityAlerts,
-        onSecurityAlertsDeepLinkConsumed = onSecurityAlertsDeepLinkConsumed,
-        deepLinkedNotificationsTab = deepLinkedNotificationsTab,
-        onNotificationsDeepLinkConsumed = onNotificationsDeepLinkConsumed,
-      )
+      if (isAdminLoginVisible) {
+        val rootAdminRepository =
+          remember(appContext, mediaStorageService) {
+            WorkerAdminMusicRepository(
+              context = appContext,
+              mediaStorageService = mediaStorageService,
+              vynozaMusicSource = VynozaMusicRepository(appContext),
+            )
+          }
+        val adminLoginVm: AdminLoginViewModel =
+          viewModel(
+            key = "admin_login_gate",
+            factory = viewModelFactory {
+              initializer {
+                AdminLoginViewModel(
+                  authService = authService,
+                  adminMusicRepository = rootAdminRepository,
+                  pushSyncSource = pushSyncSource,
+                  accessRestrictedMessage = appContext.getString(R.string.admin_login_error_access_restricted),
+                  serverUnavailableMessage = appContext.getString(R.string.admin_login_error_server_unavailable),
+                  networkErrorMessage = appContext.getString(R.string.admin_login_error_network),
+                  sessionRequiredMessage = appContext.getString(R.string.admin_login_error_session_required),
+                  invalidEmailMessage = appContext.getString(R.string.admin_login_error_invalid_email),
+                  invalidPermanentEmailMessage = appContext.getString(R.string.admin_login_error_invalid_permanent_email),
+                  missingPasswordMessage = appContext.getString(R.string.admin_login_error_missing_password),
+                  shortPasswordMessage = appContext.getString(R.string.admin_login_error_short_password),
+                  shortPermanentPasswordMessage = appContext.getString(R.string.admin_login_error_short_permanent_password),
+                  passwordMismatchMessage = appContext.getString(R.string.admin_login_error_password_mismatch),
+                  invalidSetupCredentialsMessage = appContext.getString(R.string.admin_login_error_invalid_setup_credentials),
+                  setupCompletedMessage = appContext.getString(R.string.admin_login_error_setup_completed),
+                  setupRateLimitedMessage = appContext.getString(R.string.admin_login_error_setup_rate_limited),
+                  setupExpiredMessage = appContext.getString(R.string.admin_login_error_setup_expired),
+                )
+              }
+            },
+          )
+        AdminLoginScreen(
+          viewModel = adminLoginVm,
+          onBack = { isAdminLoginVisible = false },
+          onAuthorized = { authorizedUid ->
+            isAdminLoginVisible = false
+            pendingOpenAdminDashboardUid = authorizedUid
+          },
+        )
+      }
     }
   }
 }
@@ -263,6 +332,10 @@ internal fun VynozaMainShell(
   pushSyncSource: VynozaPushSyncSource? = null,
   mediaStorageService: MediaStorageService? = null,
   appUpdateViewModel: AppUpdateViewModel? = null,
+  adminMusicRepositoryOverride: AdminMusicSource? = null,
+  onOpenAdminLoginOverride: (() -> Unit)? = null,
+  openAdminMusicOnLaunch: Boolean = false,
+  onAdminMusicLaunchConsumed: () -> Unit = {},
   cameraStudioContent: (
     @Composable (
       onClose: () -> Unit,
@@ -362,6 +435,15 @@ internal fun VynozaMainShell(
     }
   }
 
+  LaunchedEffect(openAdminMusicOnLaunch) {
+    if (openAdminMusicOnLaunch) {
+      navController.navigate(ADMIN_MUSIC_ROUTE) {
+        launchSingleTop = true
+      }
+      onAdminMusicLaunchConsumed()
+    }
+  }
+
   val appContext = LocalContext.current
   val resolvedPreferencesSource =
     remember(appContext, preferencesSource) {
@@ -380,12 +462,13 @@ internal fun VynozaMainShell(
       VynozaMusicRepository(appContext)
     }
   val adminMusicRepository =
-    remember(appContext, resolvedMediaStorageService, vynozaMusicRepository) {
-      WorkerAdminMusicRepository(
-        context = appContext,
-        mediaStorageService = resolvedMediaStorageService,
-        vynozaMusicSource = vynozaMusicRepository,
-      )
+    remember(appContext, resolvedMediaStorageService, vynozaMusicRepository, adminMusicRepositoryOverride) {
+      adminMusicRepositoryOverride
+        ?: WorkerAdminMusicRepository(
+          context = appContext,
+          mediaStorageService = resolvedMediaStorageService,
+          vynozaMusicSource = vynozaMusicRepository,
+        )
     }
   val userPreferencesFlow =
     remember(resolvedPreferencesSource, currentUserId) {
@@ -604,6 +687,7 @@ internal fun VynozaMainShell(
       currentRoute == CAMERA_STUDIO_ROUTE ||
         currentRoute == VIDEO_EDITOR_ROUTE ||
         currentRoute == SETTINGS_ROUTE ||
+        currentRoute == ADMIN_LOGIN_ROUTE ||
         currentRoute == ADMIN_MUSIC_ROUTE
 
     Scaffold(
@@ -909,6 +993,56 @@ internal fun VynozaMainShell(
                 onSecurityAlertsLaunchConsumed = { openSecurityAlertsInSettings = false },
                 onOpenMusicManager = {
                   navController.navigate(ADMIN_MUSIC_ROUTE) {
+                    launchSingleTop = true
+                  }
+                },
+                onOpenAdminLogin = {
+                  val overrideAction = onOpenAdminLoginOverride
+                  if (overrideAction != null) {
+                    overrideAction()
+                  } else {
+                    navController.navigate(ADMIN_LOGIN_ROUTE) {
+                      launchSingleTop = true
+                    }
+                  }
+                },
+              )
+            }
+
+            composable(ADMIN_LOGIN_ROUTE) {
+              val adminLoginVm: AdminLoginViewModel =
+                viewModel(
+                  key = "admin_login_$currentUserId",
+                  factory = viewModelFactory {
+                    initializer {
+                      AdminLoginViewModel(
+                        authService = authService,
+                        adminMusicRepository = adminMusicRepository,
+                        pushSyncSource = pushSyncSource,
+                        accessRestrictedMessage = appContext.getString(R.string.admin_login_error_access_restricted),
+                        serverUnavailableMessage = appContext.getString(R.string.admin_login_error_server_unavailable),
+                        networkErrorMessage = appContext.getString(R.string.admin_login_error_network),
+                        sessionRequiredMessage = appContext.getString(R.string.admin_login_error_session_required),
+                        invalidEmailMessage = appContext.getString(R.string.admin_login_error_invalid_email),
+                        invalidPermanentEmailMessage = appContext.getString(R.string.admin_login_error_invalid_permanent_email),
+                        missingPasswordMessage = appContext.getString(R.string.admin_login_error_missing_password),
+                        shortPasswordMessage = appContext.getString(R.string.admin_login_error_short_password),
+                        shortPermanentPasswordMessage = appContext.getString(R.string.admin_login_error_short_permanent_password),
+                        passwordMismatchMessage = appContext.getString(R.string.admin_login_error_password_mismatch),
+                        invalidSetupCredentialsMessage = appContext.getString(R.string.admin_login_error_invalid_setup_credentials),
+                        setupCompletedMessage = appContext.getString(R.string.admin_login_error_setup_completed),
+                        setupRateLimitedMessage = appContext.getString(R.string.admin_login_error_setup_rate_limited),
+                        setupExpiredMessage = appContext.getString(R.string.admin_login_error_setup_expired),
+                      )
+                    }
+                  },
+                )
+              AdminLoginScreen(
+                viewModel = adminLoginVm,
+                onBack = { navController.popBackStack(ADMIN_LOGIN_ROUTE, inclusive = true) },
+                onAuthorized = {
+                  navController.navigate(ADMIN_MUSIC_ROUTE) {
+                    popUpTo(ADMIN_LOGIN_ROUTE) { inclusive = true }
                     launchSingleTop = true
                   }
                 },

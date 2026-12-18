@@ -48,6 +48,7 @@ interface VynozaPushSyncSource {
     syncSession(userId)
     return true
   }
+  suspend fun forceSyncSessionAndCheckValid(userId: String): Boolean = syncSessionAndCheckValid(userId)
   suspend fun syncTokenForUser(userId: String, tokenOverride: String? = null)
   suspend fun removeCurrentDeviceToken(userId: String)
   suspend fun saveNotificationPreferences(
@@ -126,6 +127,11 @@ class VynozaPushSyncRepository(
 
   override suspend fun syncSession(userId: String) {
     syncSessionAndCheckValid(userId)
+  }
+
+  override suspend fun forceSyncSessionAndCheckValid(userId: String): Boolean {
+    lastSyncedSessionKey = null
+    return syncSessionAndCheckValid(userId)
   }
 
   override suspend fun syncSessionAndCheckValid(userId: String): Boolean {

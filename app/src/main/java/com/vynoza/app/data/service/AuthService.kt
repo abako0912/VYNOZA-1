@@ -28,6 +28,8 @@ sealed interface AuthOperationResult {
 
 interface VynozaAuthService {
   val currentUser: FirebaseUser?
+  val currentUserUid: String?
+    get() = currentUser?.uid
   val currentUserEmail: String?
     get() = currentUser?.email
   val currentUserPhoneNumber: String?

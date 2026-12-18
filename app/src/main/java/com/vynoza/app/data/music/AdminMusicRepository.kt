@@ -29,11 +29,40 @@ import java.io.IOException
 import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
+enum class AdminVerificationFailureReason {
+  NETWORK_ERROR,
+  SERVER_ERROR,
+  AUTH_REQUIRED,
+  SESSION_NOT_REGISTERED,
+  FORBIDDEN,
+}
+
+class AdminVerificationException(
+  val reason: AdminVerificationFailureReason,
+  val httpStatus: Int? = null,
+  val errorCode: String? = null,
+  val stage: String? = null,
+  message: String,
+  cause: Throwable? = null,
+) : IOException(message, cause)
+
 data class MusicAdminStatus(
   val isOwner: Boolean,
   val uid: String = "",
   val ownerConfigured: Boolean = false,
   val cloudinaryConfigured: Boolean = false,
+)
+
+data class AdminSetupStatus(
+  val setupAvailable: Boolean,
+  val setupCompleted: Boolean,
+  val ownerConfigured: Boolean,
+  val setupConfigured: Boolean = setupAvailable || setupCompleted,
+)
+
+data class AdminSetupLoginSession(
+  val setupToken: String,
+  val expiresInSec: Int = 600,
 )
 
 data class PickedAudioMetadata(
@@ -65,6 +94,44 @@ data class LibraryTrackSaveInput(
 )
 
 interface AdminMusicSource {
+  suspend fun checkAdminSetupStatus(): Result<AdminSetupStatus> =
+    Result.success(
+      AdminSetupStatus(
+        setupAvailable = false,
+        setupCompleted = true,
+        ownerConfigured = true,
+        setupConfigured = true,
+      )
+    )
+
+  suspend fun loginWithAdminSetup(
+    username: String,
+    password: String,
+  ): Result<AdminSetupLoginSession> =
+    Result.failure(
+      AdminVerificationException(
+        reason = AdminVerificationFailureReason.FORBIDDEN,
+        httpStatus = 403,
+        errorCode = "admin_setup_completed",
+        message = "Initial Admin setup is permanently disabled.",
+      )
+    )
+
+  suspend fun completeAdminSetup(
+    setupToken: String,
+    email: String,
+    password: String,
+    confirmPassword: String,
+  ): Result<Unit> =
+    Result.failure(
+      AdminVerificationException(
+        reason = AdminVerificationFailureReason.FORBIDDEN,
+        httpStatus = 403,
+        errorCode = "admin_setup_completed",
+        message = "Initial Admin setup is permanently disabled.",
+      )
+    )
+
   suspend fun checkAdminStatus(): Result<MusicAdminStatus>
 
   suspend fun inspectPickedAudio(
@@ -96,7 +163,7 @@ class WorkerAdminMusicRepository(
   context: Context,
   private val mediaStorageService: MediaStorageService = CloudinaryMediaStorageService(),
   private val vynozaMusicSource: VynozaMusicSource? = null,
-  private val auth: FirebaseAuth = Firebase.auth,
+  private val auth: FirebaseAuth? = null,
   private val workerBaseUrl: String = BuildConfig.VYNOZA_PUSH_WORKER_URL,
   private val httpClient: OkHttpClient =
     OkHttpClient.Builder()
@@ -115,18 +182,37 @@ class WorkerAdminMusicRepository(
     val cleanBase = PushDispatchClient.resolveConfiguredWorkerUrl(workerBaseUrl)?.removeSuffix("/notify")
     if (cleanBase == null) {
       safeDiagWarn("resolveWorkerAuth: Worker URL not configured")
-      return Result.failure(IllegalStateException("VYNOZA Worker URL is not configured."))
+      return Result.failure(
+        AdminVerificationException(
+          reason = AdminVerificationFailureReason.SERVER_ERROR,
+          errorCode = "worker_url_missing",
+          message = "VYNOZA Worker URL is not configured.",
+        )
+      )
     }
-    val user = auth.currentUser
+    val resolvedAuth = auth ?: runCatching { Firebase.auth }.getOrNull()
+    val user = resolvedAuth?.currentUser
     if (user == null) {
       safeDiagWarn("resolveWorkerAuth: no signed-in Firebase user")
-      return Result.failure(IllegalStateException("Sign in again to manage the music library."))
+      return Result.failure(
+        AdminVerificationException(
+          reason = AdminVerificationFailureReason.AUTH_REQUIRED,
+          errorCode = "no_signed_in_user",
+          message = "Sign in again to manage the music library.",
+        )
+      )
     }
     val idToken =
       runCatching { user.getIdToken(forceRefreshToken).await()?.token?.trim().orEmpty() }.getOrDefault("")
     if (idToken.isBlank()) {
       safeDiagWarn("resolveWorkerAuth: blank Firebase ID token (forceRefresh=$forceRefreshToken)")
-      return Result.failure(IllegalStateException("Unable to verify Firebase session token."))
+      return Result.failure(
+        AdminVerificationException(
+          reason = AdminVerificationFailureReason.AUTH_REQUIRED,
+          errorCode = "blank_firebase_token",
+          message = "Unable to verify Firebase session token.",
+        )
+      )
     }
     val installationId =
       runCatching { VynozaPreferencesProvider.get(appContext).getOrCreateInstallationId() }.getOrDefault("")
@@ -144,9 +230,9 @@ class WorkerAdminMusicRepository(
     val (idToken, installationId) = authPair
     return try {
       postJson(baseUrl, path, bodyJson, idToken, installationId)
-    } catch (err: WorkerHttpException) {
-      if (err.statusCode == 401 || err.errorCode == "stale_token_auth_time") {
-        safeDiagWarn("POST $path status=${err.statusCode} code=${err.errorCode ?: "none"} -> retrying with forced token refresh")
+    } catch (err: AdminVerificationException) {
+      if (err.httpStatus == 401 || err.errorCode == "stale_token_auth_time") {
+        safeDiagWarn("POST $path status=${err.httpStatus} code=${err.errorCode ?: "none"} -> retrying with forced token refresh")
         val (retryBase, retryAuth) = resolveWorkerAuth(forceRefreshToken = true).getOrThrow()
         postJson(retryBase, path, bodyJson, retryAuth.first, retryAuth.second)
       } else {
@@ -155,11 +241,104 @@ class WorkerAdminMusicRepository(
     }
   }
 
+  private fun resolveBaseWorkerUrl(): String {
+    val cleanBase = PushDispatchClient.resolveConfiguredWorkerUrl(workerBaseUrl)?.removeSuffix("/notify")
+    if (cleanBase != null) return cleanBase
+    safeDiagWarn("resolveBaseWorkerUrl: Worker URL not configured")
+    throw AdminVerificationException(
+      reason = AdminVerificationFailureReason.SERVER_ERROR,
+      errorCode = "worker_url_missing",
+      message = "VYNOZA Worker URL is not configured.",
+    )
+  }
+
+  override suspend fun checkAdminSetupStatus(): Result<AdminSetupStatus> =
+    withContext(ioDispatcher) {
+      runCatching {
+        val baseUrl = resolveBaseWorkerUrl()
+        val raw = postUnauthenticatedJson(baseUrl, "/music/admin/setup/status", JSONObject())
+        val json = parseJsonResponse(raw)
+        AdminSetupStatus(
+          setupAvailable = json.optBoolean("setupAvailable", false),
+          setupCompleted = json.optBoolean("setupCompleted", false),
+          ownerConfigured = json.optBoolean("ownerConfigured", false),
+          setupConfigured = json.optBoolean("setupConfigured", false),
+        )
+      }.fold(
+        onSuccess = { Result.success(it) },
+        onFailure = { err -> Result.failure(toTypedException(err, "checkAdminSetupStatus")) },
+      )
+    }
+
+  override suspend fun loginWithAdminSetup(
+    username: String,
+    password: String,
+  ): Result<AdminSetupLoginSession> =
+    withContext(ioDispatcher) {
+      runCatching {
+        val baseUrl = resolveBaseWorkerUrl()
+        val payload =
+          JSONObject().apply {
+            put("username", username.trim())
+            put("password", password)
+          }
+        val raw = postUnauthenticatedJson(baseUrl, "/music/admin/setup/login", payload)
+        val json = parseJsonResponse(raw)
+        val setupToken = json.optString("setupToken", "").trim()
+        if (setupToken.isBlank()) {
+          throw AdminVerificationException(
+            reason = AdminVerificationFailureReason.SERVER_ERROR,
+            errorCode = "missing_setup_token",
+            message = "Admin setup server did not return an authorization token.",
+          )
+        }
+        AdminSetupLoginSession(
+          setupToken = setupToken,
+          expiresInSec = json.optInt("expiresInSec", 600).coerceAtLeast(60),
+        )
+      }.fold(
+        onSuccess = { Result.success(it) },
+        onFailure = { err -> Result.failure(toTypedException(err, "loginWithAdminSetup")) },
+      )
+    }
+
+  override suspend fun completeAdminSetup(
+    setupToken: String,
+    email: String,
+    password: String,
+    confirmPassword: String,
+  ): Result<Unit> =
+    withContext(ioDispatcher) {
+      runCatching {
+        val baseUrl = resolveBaseWorkerUrl()
+        val payload =
+          JSONObject().apply {
+            put("setupToken", setupToken)
+            put("email", email.trim())
+            put("password", password)
+            put("confirmPassword", confirmPassword)
+          }
+        val raw = postUnauthenticatedJson(baseUrl, "/music/admin/setup/complete", payload)
+        val json = parseJsonResponse(raw)
+        if (!json.optBoolean("setupCompleted", false)) {
+          throw AdminVerificationException(
+            reason = AdminVerificationFailureReason.SERVER_ERROR,
+            errorCode = "setup_not_completed",
+            message = "Permanent Admin account creation did not complete.",
+          )
+        }
+        Unit
+      }.fold(
+        onSuccess = { Result.success(it) },
+        onFailure = { err -> Result.failure(toTypedException(err, "completeAdminSetup")) },
+      )
+    }
+
   override suspend fun checkAdminStatus(): Result<MusicAdminStatus> =
     withContext(ioDispatcher) {
       runCatching {
         val raw = executeAuthorizedPost("/music/admin/status", JSONObject())
-        val json = JSONObject(raw)
+        val json = parseJsonResponse(raw)
         val status =
           MusicAdminStatus(
             isOwner = json.optBoolean("isOwner", false),
@@ -171,16 +350,53 @@ class WorkerAdminMusicRepository(
           "POST /music/admin/status -> HTTP 200 isOwner=${status.isOwner} ownerConfigured=${status.ownerConfigured} cloudinaryConfigured=${status.cloudinaryConfigured}"
         )
         status
-      }.onFailure { err ->
-        val details =
-          if (err is WorkerHttpException) {
-            "HTTP ${err.statusCode} code=${err.errorCode ?: "none"}"
-          } else {
-            err.javaClass.simpleName
-          }
-        safeDiagWarn("checkAdminStatus failed: $details")
-      }
+      }.fold(
+        onSuccess = { Result.success(it) },
+        onFailure = { err -> Result.failure(toTypedException(err, "checkAdminStatus")) },
+      )
     }
+
+  private fun parseJsonResponse(raw: String): JSONObject =
+    try {
+      JSONObject(raw)
+    } catch (err: Exception) {
+      throw AdminVerificationException(
+        reason = AdminVerificationFailureReason.SERVER_ERROR,
+        errorCode = "malformed_worker_response",
+        message = "Invalid response from VYNOZA Worker.",
+        cause = err,
+      )
+    }
+
+  private fun toTypedException(
+    err: Throwable,
+    operation: String,
+  ): AdminVerificationException {
+    val typed =
+      when (err) {
+        is AdminVerificationException -> err
+        is IOException ->
+          AdminVerificationException(
+            reason = AdminVerificationFailureReason.NETWORK_ERROR,
+            message = err.message ?: "Network error contacting VYNOZA Worker.",
+            cause = err,
+          )
+        else ->
+          AdminVerificationException(
+            reason = AdminVerificationFailureReason.SERVER_ERROR,
+            message = err.message ?: "Unable to verify admin request.",
+            cause = err,
+          )
+      }
+    val details =
+      if (typed.httpStatus != null) {
+        "reason=${typed.reason} HTTP ${typed.httpStatus} code=${typed.errorCode ?: "none"} stage=${typed.stage ?: "none"}"
+      } else {
+        "reason=${typed.reason} type=${err.javaClass.simpleName}"
+      }
+    safeDiagWarn("$operation failed: $details")
+    return typed
+  }
 
   override suspend fun inspectPickedAudio(
     context: Context,
@@ -369,20 +585,50 @@ class WorkerAdminMusicRepository(
       }
     }
 
+  private fun postUnauthenticatedJson(
+    baseUrl: String,
+    path: String,
+    bodyJson: JSONObject,
+  ): String =
+    executeJsonPost(
+      baseUrl = baseUrl,
+      path = path,
+      bodyJson = bodyJson,
+      firebaseIdToken = null,
+      installationId = null,
+    )
+
   private fun postJson(
     baseUrl: String,
     path: String,
     bodyJson: JSONObject,
     firebaseIdToken: String,
     installationId: String,
+  ): String =
+    executeJsonPost(
+      baseUrl = baseUrl,
+      path = path,
+      bodyJson = bodyJson,
+      firebaseIdToken = firebaseIdToken,
+      installationId = installationId,
+    )
+
+  private fun executeJsonPost(
+    baseUrl: String,
+    path: String,
+    bodyJson: JSONObject,
+    firebaseIdToken: String?,
+    installationId: String?,
   ): String {
     val requestBuilder =
       Request.Builder()
         .url("$baseUrl$path")
         .post(bodyJson.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-        .header("Authorization", "Bearer $firebaseIdToken")
         .header("Accept", "application/json")
-    if (installationId.isNotBlank()) {
+    if (!firebaseIdToken.isNullOrBlank()) {
+      requestBuilder.header("Authorization", "Bearer $firebaseIdToken")
+    }
+    if (!installationId.isNullOrBlank()) {
       requestBuilder.header("X-Vynoza-Installation-Id", installationId)
     }
     val targetHost = runCatching { java.net.URI(baseUrl).host }.getOrNull() ?: "worker"
@@ -391,23 +637,38 @@ class WorkerAdminMusicRepository(
       if (!response.isSuccessful) {
         val parsed = runCatching { JSONObject(bodyText) }.getOrNull()
         val errCode = parsed?.optString("code", "")?.takeIf { it.isNotBlank() }
+        val errStage = parsed?.optString("stage", "")?.takeIf { it.isNotBlank() }
         safeDiagWarn(
-          "POST $path ($targetHost) failed: HTTP ${response.code} code=${errCode ?: "none"} hasInstallationHeader=${installationId.isNotBlank()}"
+          "POST $path ($targetHost) failed: HTTP ${response.code} code=${errCode ?: "none"} stage=${errStage ?: "none"} hasInstallationHeader=${!installationId.isNullOrBlank()}"
         )
         val errMsg =
           parsed?.optString("error", "")?.takeIf { it.isNotBlank() }
-            ?: "Admin music request failed (HTTP ${response.code})."
-        throw WorkerHttpException(response.code, errCode, errMsg)
+            ?: "Admin request failed (HTTP ${response.code})."
+        throw AdminVerificationException(
+          reason = classifyHttpFailure(response.code, errCode),
+          httpStatus = response.code,
+          errorCode = errCode,
+          stage = errStage,
+          message = errMsg,
+        )
       }
       return bodyText
     }
   }
 
-  private class WorkerHttpException(
-    val statusCode: Int,
-    val errorCode: String?,
-    message: String,
-  ) : IOException(message)
+  private fun classifyHttpFailure(
+    statusCode: Int,
+    errorCode: String?,
+  ): AdminVerificationFailureReason =
+    when {
+      statusCode == 401 -> AdminVerificationFailureReason.AUTH_REQUIRED
+      statusCode == 403 && errorCode in SESSION_FAILURE_CODES ->
+        AdminVerificationFailureReason.SESSION_NOT_REGISTERED
+      statusCode == 403 -> AdminVerificationFailureReason.FORBIDDEN
+      statusCode >= 500 || statusCode == 408 || statusCode == 429 ->
+        AdminVerificationFailureReason.SERVER_ERROR
+      else -> AdminVerificationFailureReason.SERVER_ERROR
+    }
 
   private fun resolveAudioMimeType(providerType: String?, fileName: String, uri: Uri): String? {
     val cleanProvider = providerType?.trim()?.takeIf { it.isNotEmpty() }
@@ -453,6 +714,15 @@ class WorkerAdminMusicRepository(
     private const val DIAG_TAG = "VynozaAdminDiag"
     private const val MAX_AUDIO_FILE_BYTES = 100L * 1024L * 1024L
     private const val MAX_AUDIO_DURATION_SECONDS = 1800
+    private val SESSION_FAILURE_CODES =
+      setOf(
+        "session_not_found",
+        "session_expired",
+        "session_revoked",
+        "session_reauth_required",
+        "session_owner_mismatch",
+        "stale_token_auth_time",
+      )
 
     private fun safeDiagDebug(message: String) {
       runCatching { Log.d(DIAG_TAG, message) }

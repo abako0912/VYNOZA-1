@@ -4,25 +4,41 @@ const GOOGLE_OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token";
 const ID_REGEX = /^[a-zA-Z0-9_-]{1,128}$/;
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
+const DEFAULT_GOOGLE_OAUTH_SCOPES = [
+  "https://www.googleapis.com/auth/datastore",
+  "https://www.googleapis.com/auth/firebase.messaging",
+];
+const ADMIN_SETUP_GOOGLE_OAUTH_SCOPES = [
+  "https://www.googleapis.com/auth/datastore",
+  "https://www.googleapis.com/auth/identitytoolkit",
+];
+const ADMIN_SETUP_CONFIG_DOC_PATH = "app_config/vynoza_admin_setup";
+const ADMIN_SETUP_TOKEN_TTL_SEC = 600;
+const ADMIN_SETUP_MAX_FAILED_ATTEMPTS = 5;
+const ADMIN_SETUP_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
+const SETUP_EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
 let cachedJwks = {
   keysByKid: new Map(),
   expiresAtMs: 0,
 };
 
-let cachedOAuthMemory = {
-  accessToken: null,
-  expiresAtMs: 0,
-};
+let cachedOAuthMemoryByKey = new Map();
 
 let cachedPrivateKey = {
   pem: null,
   cryptoKey: null,
 };
 
+let cachedAdminSetupCompleted = new Map();
+let failedAdminSetupAttemptsByIp = new Map();
+
 export function resetWorkerCachesForTest() {
   cachedJwks = { keysByKid: new Map(), expiresAtMs: 0 };
-  cachedOAuthMemory = { accessToken: null, expiresAtMs: 0 };
+  cachedOAuthMemoryByKey = new Map();
   cachedPrivateKey = { pem: null, cryptoKey: null };
+  cachedAdminSetupCompleted = new Map();
+  failedAdminSetupAttemptsByIp = new Map();
 }
 
 function jsonResponse(status, body) {
@@ -197,11 +213,79 @@ export async function verifyFirebaseIdToken(idToken, projectId, fetchImpl = fetc
   };
 }
 
+function logWorkerDiagnostic(route, stage, code, status, meta = {}) {
+  const payload = {
+    tag: "vynoza_worker_diag",
+    route: route || "unknown",
+    stage: stage || "unknown",
+    code: code || "unknown",
+    status,
+    ...meta,
+  };
+  const line = JSON.stringify(payload);
+  if (status >= 500) {
+    console.error(line);
+  } else {
+    console.warn(line);
+  }
+}
+
 class ServiceAccountConfigError extends Error {
-  constructor(message, code = "service_account_config_error") {
+  constructor(message, code = "service_account_config_error", stage = "service_account_config", meta = {}) {
     super(message);
     this.name = "ServiceAccountConfigError";
     this.code = code;
+    this.stage = stage;
+    this.meta = meta;
+  }
+}
+
+function stripInvisibleChars(raw) {
+  return raw.replace(/[\u200B-\u200D\u2060\uFEFF]/g, "");
+}
+
+function stripOuterQuotesAndComma(raw) {
+  let candidate = stripInvisibleChars(raw).trim();
+  for (let i = 0; i < 3; i += 1) {
+    const before = candidate;
+    if (candidate.endsWith(",") && !candidate.endsWith("}")) {
+      candidate = candidate.slice(0, -1).trim();
+    }
+    if (
+      (candidate.startsWith('\\"') && candidate.endsWith('\\"') && candidate.length >= 4) ||
+      (candidate.startsWith("\\'") && candidate.endsWith("\\'") && candidate.length >= 4)
+    ) {
+      candidate = candidate.slice(2, -2).trim();
+    } else if (
+      (candidate.startsWith('"') && candidate.endsWith('"') && candidate.length >= 2) ||
+      (candidate.startsWith("'") && candidate.endsWith("'") && candidate.length >= 2) ||
+      (candidate.startsWith("\u201C") && candidate.endsWith("\u201D") && candidate.length >= 2) ||
+      (candidate.startsWith("\u2018") && candidate.endsWith("\u2019") && candidate.length >= 2)
+    ) {
+      candidate = candidate.slice(1, -1).trim();
+    }
+    if (candidate === before) break;
+  }
+  return candidate;
+}
+
+function normalizeServiceAccountEmail(rawInput) {
+  if (typeof rawInput !== "string") return "";
+  let candidate = stripOuterQuotesAndComma(rawInput);
+  if (/^FIREBASE_SERVICE_ACCOUNT_EMAIL\s*=/.test(candidate)) {
+    candidate = stripOuterQuotesAndComma(candidate.replace(/^FIREBASE_SERVICE_ACCOUNT_EMAIL\s*=/, ""));
+  }
+  return candidate;
+}
+
+function extractPrivateKeyFromJsonFieldMatch(rawCandidate) {
+  const fieldMatch = /"private_key"\s*:\s*"((?:\\.|[^"\\])*)"/.exec(rawCandidate);
+  if (!fieldMatch) return null;
+  try {
+    const parsedValue = JSON.parse(`"${fieldMatch[1]}"`);
+    return typeof parsedValue === "string" ? parsedValue.trim() : null;
+  } catch {
+    return fieldMatch[1].trim();
   }
 }
 
@@ -209,38 +293,61 @@ function extractPrivateKeyString(rawInput) {
   if (typeof rawInput !== "string") {
     throw new ServiceAccountConfigError(
       "Service account private key is not configured",
-      "service_account_not_configured"
+      "service_account_key_missing",
+      "service_account_config"
     );
   }
-  let candidate = rawInput.trim();
-  if (candidate.endsWith(",") && !candidate.endsWith("}")) {
-    candidate = candidate.slice(0, -1).trim();
+  let candidate = stripOuterQuotesAndComma(rawInput);
+  if (/^FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY\s*=/.test(candidate)) {
+    candidate = stripOuterQuotesAndComma(candidate.replace(/^FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY\s*=/, ""));
   }
-  if (
-    (candidate.startsWith('"') && candidate.endsWith('"') && candidate.length >= 2) ||
-    (candidate.startsWith("'") && candidate.endsWith("'") && candidate.length >= 2)
-  ) {
-    candidate = candidate.slice(1, -1).trim();
+  const propMatch = /^"?private_key"?\s*:\s*([\s\S]+)$/.exec(candidate);
+  if (propMatch && !candidate.startsWith("{")) {
+    const jsonExtracted = extractPrivateKeyFromJsonFieldMatch(candidate);
+    candidate = jsonExtracted !== null ? jsonExtracted : stripOuterQuotesAndComma(propMatch[1]);
   }
   if (candidate.startsWith("{")) {
     let parsedJson = null;
     try {
       parsedJson = JSON.parse(candidate);
     } catch {
-      throw new ServiceAccountConfigError(
-        "Service account private key JSON could not be parsed",
-        "service_account_key_invalid"
-      );
+      const extracted = extractPrivateKeyFromJsonFieldMatch(candidate);
+      if (extracted !== null) {
+        candidate = extracted;
+      } else {
+        throw new ServiceAccountConfigError(
+          "Service account private key JSON could not be parsed",
+          "service_account_key_json_invalid",
+          "service_account_pem_parse"
+        );
+      }
     }
-    if (typeof parsedJson?.private_key === "string") {
-      candidate = parsedJson.private_key.trim();
+    if (parsedJson !== null) {
+      if (typeof parsedJson?.private_key === "string") {
+        candidate = parsedJson.private_key.trim();
+      } else {
+        throw new ServiceAccountConfigError(
+          "Service account JSON is missing private_key field",
+          "service_account_key_json_invalid",
+          "service_account_pem_parse"
+        );
+      }
+    }
+  } else if (candidate.includes('"private_key"')) {
+    const extracted = extractPrivateKeyFromJsonFieldMatch(candidate);
+    if (extracted !== null) {
+      candidate = extracted;
     }
   }
+
   return candidate
-    .replace(/\\r\\n/g, "\n")
-    .replace(/\\n/g, "\n")
-    .replace(/\\r/g, "\n")
-    .replace(/\r/g, "\n")
+    .replace(/\\u000[aAdD]/g, "\n")
+    .replace(/\\u002[bB]/g, "+")
+    .replace(/\\u002[fF]/g, "/")
+    .replace(/\\u003[dD]/g, "=")
+    .replace(/\\+\//g, "/")
+    .replace(/(?:\\+r\\+n|\\+n|\\+r)/g, "\n")
+    .replace(/\r\n?/g, "\n")
     .trim();
 }
 
@@ -249,33 +356,83 @@ export function pemToPkcs8Bytes(pem) {
   if (!normalizedPem) {
     throw new ServiceAccountConfigError(
       "Service account private key is empty",
-      "service_account_not_configured"
+      "service_account_key_missing",
+      "service_account_config"
     );
   }
   if (!normalizedPem.includes("-----BEGIN ")) {
     try {
       const decoded = new TextDecoder("utf-8", { fatal: true }).decode(decodeBase64UrlToBytes(normalizedPem));
-      if (decoded.includes("-----BEGIN ")) {
+      if (decoded.includes("-----BEGIN ") || decoded.includes('"private_key"')) {
         normalizedPem = extractPrivateKeyString(decoded);
       }
     } catch {
       // Fall through to PKCS#8 body decode
     }
   }
+  if (normalizedPem.includes("REPLACE_WITH_SERVICE_ACCOUNT_PRIVATE_KEY")) {
+    throw new ServiceAccountConfigError(
+      "Service account private key still contains template placeholder",
+      "service_account_key_placeholder",
+      "service_account_pem_parse"
+    );
+  }
   if (normalizedPem.includes("-----BEGIN RSA PRIVATE KEY-----")) {
     throw new ServiceAccountConfigError(
       "Service account private key must be PKCS#8 PEM (BEGIN PRIVATE KEY), not PKCS#1 RSA PRIVATE KEY",
-      "service_account_key_invalid"
+      "service_account_key_pkcs1_unsupported",
+      "service_account_pem_parse"
     );
   }
-  const pemMatch = /-----BEGIN PRIVATE KEY-----([\s\S]*?)-----END PRIVATE KEY-----/.exec(normalizedPem);
-  const body = pemMatch ? pemMatch[1] : normalizedPem;
+  if (normalizedPem.includes("-----BEGIN ENCRYPTED PRIVATE KEY-----")) {
+    throw new ServiceAccountConfigError(
+      "Service account private key must be unencrypted PKCS#8 PEM",
+      "service_account_key_encrypted_unsupported",
+      "service_account_pem_parse"
+    );
+  }
+  const hasBegin = normalizedPem.includes("-----BEGIN PRIVATE KEY-----");
+  const hasEnd = normalizedPem.includes("-----END PRIVATE KEY-----");
+  if (hasBegin !== hasEnd) {
+    throw new ServiceAccountConfigError(
+      "Service account private key PEM is truncated (missing BEGIN or END PRIVATE KEY)",
+      "service_account_key_truncated",
+      "service_account_pem_parse"
+    );
+  }
+  if (!hasBegin && !hasEnd && /-----BEGIN [A-Z0-9 ]+-----/.test(normalizedPem)) {
+    throw new ServiceAccountConfigError(
+      "Service account private key must be an unencrypted PKCS#8 PEM (BEGIN PRIVATE KEY)",
+      "service_account_key_unsupported_pem",
+      "service_account_pem_parse"
+    );
+  }
+  if (hasBegin && hasEnd) {
+    const pemMatch = /-----BEGIN PRIVATE KEY-----([\s\S]*?)-----END PRIVATE KEY-----/.exec(normalizedPem);
+    if (!pemMatch) {
+      throw new ServiceAccountConfigError(
+        "Service account private key PEM markers are malformed or out of order",
+        "service_account_key_truncated",
+        "service_account_pem_parse"
+      );
+    }
+    try {
+      return decodeBase64ToBytes(pemMatch[1]);
+    } catch {
+      throw new ServiceAccountConfigError(
+        "Service account private key contains invalid Base64/PEM data",
+        "service_account_key_invalid_base64",
+        "service_account_pem_decode"
+      );
+    }
+  }
   try {
-    return decodeBase64UrlToBytes(body);
+    return decodeBase64ToBytes(normalizedPem);
   } catch {
     throw new ServiceAccountConfigError(
       "Service account private key contains invalid Base64/PEM data",
-      "service_account_key_invalid"
+      "service_account_key_invalid_base64",
+      "service_account_pem_decode"
     );
   }
 }
@@ -284,43 +441,87 @@ async function importServiceAccountPrivateKey(pem) {
   if (cachedPrivateKey.pem === pem && cachedPrivateKey.cryptoKey) {
     return cachedPrivateKey.cryptoKey;
   }
-  const key = await crypto.subtle.importKey(
-    "pkcs8",
-    pemToPkcs8Bytes(pem),
-    { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
-    false,
-    ["sign"]
-  );
+  const pkcs8Bytes = pemToPkcs8Bytes(pem);
+  let key;
+  try {
+    key = await crypto.subtle.importKey(
+      "pkcs8",
+      pkcs8Bytes,
+      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+      false,
+      ["sign"]
+    );
+  } catch {
+    throw new ServiceAccountConfigError(
+      "Service account private key is not valid PKCS#8 RSA DER data",
+      "service_account_key_pkcs8_invalid",
+      "service_account_key_import"
+    );
+  }
   cachedPrivateKey = { pem, cryptoKey: key };
   return key;
 }
 
-export async function getGoogleAccessToken(env, fetchImpl = fetch, nowMs = Date.now()) {
-  if (cachedOAuthMemory.accessToken && nowMs < cachedOAuthMemory.expiresAtMs - 60_000) {
-    return cachedOAuthMemory.accessToken;
+export async function getGoogleAccessToken(env, fetchImpl = fetch, nowMs = Date.now(), options = {}) {
+  const scopes =
+    Array.isArray(options?.scopes) && options.scopes.length > 0
+      ? options.scopes
+      : DEFAULT_GOOGLE_OAUTH_SCOPES;
+  const cacheKey =
+    typeof options?.cacheKey === "string" && options.cacheKey.trim().length > 0
+      ? options.cacheKey.trim()
+      : "google_oauth";
+
+  const memCached = cachedOAuthMemoryByKey.get(cacheKey);
+  if (memCached?.accessToken && nowMs < memCached.expiresAtMs - 60_000) {
+    return memCached.accessToken;
   }
 
   if (env.DB) {
     const cachedRow = await env.DB.prepare(
       "SELECT access_token, expires_at_ms FROM oauth_cache WHERE cache_key = ?"
     )
-      .bind("google_oauth")
+      .bind(cacheKey)
       .first();
     if (cachedRow && cachedRow.access_token && Number(cachedRow.expires_at_ms) > nowMs + 60_000) {
-      cachedOAuthMemory = {
+      cachedOAuthMemoryByKey.set(cacheKey, {
         accessToken: cachedRow.access_token,
         expiresAtMs: Number(cachedRow.expires_at_ms),
-      };
+      });
       return cachedRow.access_token;
     }
   }
 
-  const email = typeof env.FIREBASE_SERVICE_ACCOUNT_EMAIL === "string" ? env.FIREBASE_SERVICE_ACCOUNT_EMAIL.trim() : "";
-  const privateKeyPem = env.FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY;
-  if (!email || !privateKeyPem) {
+  const email = normalizeServiceAccountEmail(env.FIREBASE_SERVICE_ACCOUNT_EMAIL);
+  const privateKeyPem = typeof env.FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY === "string"
+    ? env.FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY.trim()
+    : "";
+  if (!email && !privateKeyPem) {
     throw new ServiceAccountConfigError(
       "Service account credentials are not configured",
-      "service_account_not_configured"
+      "service_account_not_configured",
+      "service_account_config"
+    );
+  }
+  if (!email) {
+    throw new ServiceAccountConfigError(
+      "FIREBASE_SERVICE_ACCOUNT_EMAIL secret is missing or empty",
+      "service_account_email_missing",
+      "service_account_config"
+    );
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new ServiceAccountConfigError(
+      "FIREBASE_SERVICE_ACCOUNT_EMAIL secret format is invalid",
+      "service_account_email_invalid",
+      "service_account_config"
+    );
+  }
+  if (!privateKeyPem) {
+    throw new ServiceAccountConfigError(
+      "FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY secret is missing or empty",
+      "service_account_key_missing",
+      "service_account_config"
     );
   }
 
@@ -328,53 +529,86 @@ export async function getGoogleAccessToken(env, fetchImpl = fetch, nowMs = Date.
   const headerB64 = encodeJsonBase64Url({ alg: "RS256", typ: "JWT" });
   const claimB64 = encodeJsonBase64Url({
     iss: email,
-    scope: [
-      "https://www.googleapis.com/auth/datastore",
-      "https://www.googleapis.com/auth/firebase.messaging",
-    ].join(" "),
+    scope: scopes.join(" "),
     aud: GOOGLE_OAUTH_TOKEN_URL,
     iat: nowSec,
     exp: nowSec + 3600,
   });
 
   const privateKey = await importServiceAccountPrivateKey(privateKeyPem);
-  const sigBuffer = await crypto.subtle.sign(
-    "RSASSA-PKCS1-v1_5",
-    privateKey,
-    new TextEncoder().encode(`${headerB64}.${claimB64}`)
-  );
+  let sigBuffer;
+  try {
+    sigBuffer = await crypto.subtle.sign(
+      "RSASSA-PKCS1-v1_5",
+      privateKey,
+      new TextEncoder().encode(`${headerB64}.${claimB64}`)
+    );
+  } catch {
+    throw new ServiceAccountConfigError(
+      "Failed to sign Google service-account JWT assertion",
+      "service_account_sign_failed",
+      "service_account_jwt_sign"
+    );
+  }
   const assertion = `${headerB64}.${claimB64}.${uint8ArrayToBase64Url(new Uint8Array(sigBuffer))}`;
 
-  const tokenRes = await fetchImpl(GOOGLE_OAUTH_TOKEN_URL, {
-    method: "POST",
-    headers: { "content-type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
-      assertion,
-    }).toString(),
-  });
+  let tokenRes;
+  try {
+    tokenRes = await fetchImpl(GOOGLE_OAUTH_TOKEN_URL, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        assertion,
+      }).toString(),
+    });
+  } catch {
+    throw new ServiceAccountConfigError(
+      "Failed to reach Google OAuth token endpoint",
+      "service_account_oauth_network_error",
+      "service_account_oauth_exchange"
+    );
+  }
   if (!tokenRes.ok) {
     const errText = await tokenRes.text();
-    throw new Error(`OAuth token exchange failed (${tokenRes.status}): ${errText}`);
+    let oauthError = "unknown";
+    try {
+      const parsedOAuthErr = JSON.parse(errText);
+      if (typeof parsedOAuthErr?.error === "string" && /^[a-z0-9_.-]{1,64}$/i.test(parsedOAuthErr.error)) {
+        oauthError = parsedOAuthErr.error;
+      }
+    } catch {
+      // Ignore non-JSON error body to avoid logging unsafe payloads
+    }
+    throw new ServiceAccountConfigError(
+      `Google service-account OAuth token generation failed (${oauthError})`,
+      "service_account_oauth_rejected",
+      "service_account_oauth_exchange",
+      { oauthStatus: tokenRes.status, oauthError }
+    );
   }
   const tokenJson = await tokenRes.json();
   if (!tokenJson?.access_token) {
-    throw new Error("OAuth response missing access_token");
+    throw new ServiceAccountConfigError(
+      "Google OAuth response missing access_token",
+      "service_account_oauth_missing_token",
+      "service_account_oauth_exchange"
+    );
   }
 
   const expiresInSec = Number(tokenJson.expires_in) || 3600;
   const expiresAtMs = nowMs + Math.max(expiresInSec - 300, 60) * 1000;
-  cachedOAuthMemory = {
+  cachedOAuthMemoryByKey.set(cacheKey, {
     accessToken: tokenJson.access_token,
     expiresAtMs,
-  };
+  });
 
   if (env.DB) {
     await env.DB.prepare(
       "INSERT INTO oauth_cache (cache_key, access_token, expires_at_ms) VALUES (?, ?, ?) " +
         "ON CONFLICT(cache_key) DO UPDATE SET access_token = excluded.access_token, expires_at_ms = excluded.expires_at_ms"
     )
-      .bind("google_oauth", tokenJson.access_token, expiresAtMs)
+      .bind(cacheKey, tokenJson.access_token, expiresAtMs)
       .run();
   }
 
@@ -460,6 +694,33 @@ async function firestorePatchDoc(projectId, databaseId, relativePath, fields, up
     throw new Error(`Firestore PATCH ${relativePath} failed (${res.status}): ${errText}`);
   }
   return res.json();
+}
+
+async function firestoreCreateDocIfNotExists(projectId, databaseId, relativePath, fields, accessToken, fetchImpl) {
+  const res = await fetchImpl(`${firestoreDocUrl(projectId, databaseId, relativePath)}?currentDocument.exists=false`, {
+    method: "PATCH",
+    headers: {
+      authorization: `Bearer ${accessToken}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ fields }),
+  });
+  if (res.status === 409) {
+    return { created: false };
+  }
+  if (!res.ok) {
+    const errText = await res.text();
+    if (
+      res.status === 400 &&
+      (errText.includes("ALREADY_EXISTS") ||
+        errText.includes("FAILED_PRECONDITION") ||
+        errText.toLowerCase().includes("already exists"))
+    ) {
+      return { created: false };
+    }
+    throw new Error(`Firestore CREATE ${relativePath} failed (${res.status}): ${errText}`);
+  }
+  return { created: true, doc: await res.json() };
 }
 
 async function firestoreListDocs(projectId, databaseId, collectionPath, accessToken, fetchImpl) {
@@ -716,15 +977,18 @@ async function dispatchFcmToUserDevices({
 }
 
 async function authenticateActor(request, projectId, fetchImpl, nowMs) {
+  const route = new URL(request.url).pathname;
   const authHeader = request.headers.get("authorization") || "";
   const bearerMatch = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
   if (!bearerMatch) {
-    return { errorResponse: jsonResponse(401, { error: "Missing Authorization Bearer token" }) };
+    logWorkerDiagnostic(route, "firebase_auth", "missing_bearer_token", 401);
+    return { errorResponse: jsonResponse(401, { error: "Missing Authorization Bearer token", code: "missing_bearer_token" }) };
   }
   try {
     const actor = await verifyFirebaseIdToken(bearerMatch[1].trim(), projectId, fetchImpl, nowMs);
     return { actor };
   } catch (err) {
+    logWorkerDiagnostic(route, "firebase_auth", "invalid_firebase_token", 401);
     return {
       errorResponse: jsonResponse(401, {
         error: err?.message || "Unauthorized",
@@ -1976,10 +2240,27 @@ async function handleMusicAdminStatus(request, env, projectId, databaseId, actor
     nowMs,
     false
   );
-  if (ctx.errorResponse) return ctx.errorResponse;
+  if (ctx.errorResponse) {
+    let errCode = "session_verification_failed";
+    try {
+      const cloned = await ctx.errorResponse.clone().json();
+      if (typeof cloned?.code === "string" && cloned.code) {
+        errCode = cloned.code;
+      }
+    } catch {
+      // Ignore parse failures
+    }
+    logWorkerDiagnostic("/music/admin/status", "session_verification", errCode, ctx.errorResponse.status);
+    return ctx.errorResponse;
+  }
 
   const cloudName = env.CLOUDINARY_CLOUD_NAME || "idkq3e9l";
   const cloudinaryConfigured = Boolean(env.CLOUDINARY_API_KEY && env.CLOUDINARY_API_SECRET);
+  logWorkerDiagnostic("/music/admin/status", "owner_check", "ok", 200, {
+    isOwner: ctx.isOwner,
+    ownerConfigured: ctx.ownerConfigured,
+    cloudinaryConfigured,
+  });
   return jsonResponse(200, {
     ok: true,
     isOwner: ctx.isOwner,
@@ -1987,6 +2268,564 @@ async function handleMusicAdminStatus(request, env, projectId, databaseId, actor
     ownerConfigured: ctx.ownerConfigured,
     cloudinaryConfigured,
     cloudName,
+  });
+}
+
+async function sha256Hex(input) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(String(input ?? "")));
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+async function timingSafeEqualStrings(left, right) {
+  if (typeof left !== "string" || typeof right !== "string") return false;
+  const enc = new TextEncoder();
+  const [leftDigest, rightDigest] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(left)),
+    crypto.subtle.digest("SHA-256", enc.encode(right)),
+  ]);
+  const a = new Uint8Array(leftDigest);
+  const b = new Uint8Array(rightDigest);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
+}
+
+function getConfiguredSetupPassword(env) {
+  if (typeof env?.ADMIN_SETUP_PASSWORD !== "string") return "";
+  return env.ADMIN_SETUP_PASSWORD;
+}
+
+function getPrimaryOwnerUid(env) {
+  const owners = parseOwnerUidSet(env);
+  if (owners.size === 0) return null;
+  return Array.from(owners)[0];
+}
+
+function getAdminSetupCacheKey(projectId, databaseId) {
+  return `${projectId}/${databaseId}`;
+}
+
+async function isAdminSetupCompletedInFirestore(env, projectId, databaseId, accessToken, fetchImpl) {
+  const cacheKey = getAdminSetupCacheKey(projectId, databaseId);
+  if (cachedAdminSetupCompleted.get(cacheKey) === true) {
+    return true;
+  }
+  const setupDoc = await firestoreGetDoc(
+    projectId,
+    databaseId,
+    ADMIN_SETUP_CONFIG_DOC_PATH,
+    accessToken,
+    fetchImpl
+  );
+  const completed =
+    Boolean(setupDoc) &&
+    (readBoolField(setupDoc, "completed", false) || readBoolField(setupDoc, "setupDisabled", false));
+  if (completed) {
+    cachedAdminSetupCompleted.set(cacheKey, true);
+  }
+  return completed;
+}
+
+async function deriveAdminSetupHmacKey(env, projectId, primaryOwnerUid, usage) {
+  const setupSecret = getConfiguredSetupPassword(env);
+  const keySeed = [
+    "vynoza_admin_setup_hmac_v1",
+    projectId,
+    primaryOwnerUid,
+    setupSecret,
+    typeof env?.FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY === "string"
+      ? env.FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY.trim()
+      : "",
+  ].join("|");
+  const rawKeyBytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(keySeed));
+  return crypto.subtle.importKey(
+    "raw",
+    rawKeyBytes,
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    [usage]
+  );
+}
+
+async function createAdminSetupToken(env, projectId, primaryOwnerUid, nowMs) {
+  const nowSec = Math.floor(nowMs / 1000);
+  const [ownerUidHash, hmacKey] = await Promise.all([
+    sha256Hex(primaryOwnerUid),
+    deriveAdminSetupHmacKey(env, projectId, primaryOwnerUid, "sign"),
+  ]);
+  const jti =
+    typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : await sha256Hex(`${nowMs}:${Math.random()}`);
+  const payloadB64 = encodeJsonBase64Url({
+    typ: "vynoza_admin_setup",
+    subHash: ownerUidHash,
+    jti,
+    iat: nowSec,
+    exp: nowSec + ADMIN_SETUP_TOKEN_TTL_SEC,
+  });
+  const sigBuffer = await crypto.subtle.sign(
+    "HMAC",
+    hmacKey,
+    new TextEncoder().encode(payloadB64)
+  );
+  return `${payloadB64}.${uint8ArrayToBase64Url(new Uint8Array(sigBuffer))}`;
+}
+
+async function verifyAdminSetupToken(token, env, projectId, primaryOwnerUid, nowMs) {
+  if (typeof token !== "string" || !token.includes(".")) {
+    return { valid: false, code: "invalid_setup_token" };
+  }
+  const parts = token.trim().split(".");
+  if (parts.length !== 2) {
+    return { valid: false, code: "invalid_setup_token" };
+  }
+  const [payloadB64, sigB64] = parts;
+  let sigBytes;
+  let payload;
+  try {
+    sigBytes = decodeBase64UrlToBytes(sigB64);
+    payload = decodeJsonBase64Url(payloadB64);
+  } catch {
+    return { valid: false, code: "invalid_setup_token" };
+  }
+  const hmacKey = await deriveAdminSetupHmacKey(env, projectId, primaryOwnerUid, "verify");
+  const sigValid = await crypto.subtle.verify(
+    "HMAC",
+    hmacKey,
+    sigBytes,
+    new TextEncoder().encode(payloadB64)
+  );
+  if (!sigValid) {
+    return { valid: false, code: "invalid_setup_token" };
+  }
+  const expectedOwnerHash = await sha256Hex(primaryOwnerUid);
+  const nowSec = Math.floor(nowMs / 1000);
+  if (payload?.typ !== "vynoza_admin_setup" || payload?.subHash !== expectedOwnerHash) {
+    return { valid: false, code: "invalid_setup_token" };
+  }
+  if (typeof payload?.exp !== "number" || payload.exp <= nowSec) {
+    return { valid: false, code: "setup_token_expired" };
+  }
+  if (typeof payload?.iat !== "number" || payload.iat > nowSec + 60) {
+    return { valid: false, code: "invalid_setup_token" };
+  }
+  return { valid: true, jti: typeof payload.jti === "string" ? payload.jti : "" };
+}
+
+function getSetupClientRateKey(request) {
+  const rawIp =
+    request.headers.get("cf-connecting-ip") ||
+    request.headers.get("x-forwarded-for")?.split(",")[0] ||
+    "unknown";
+  return rawIp.trim() || "unknown";
+}
+
+function isSetupAttemptRateLimited(rateKey, nowMs) {
+  const record = failedAdminSetupAttemptsByIp.get(rateKey);
+  if (!record) return false;
+  if (nowMs - record.windowStartMs > ADMIN_SETUP_RATE_LIMIT_WINDOW_MS) {
+    failedAdminSetupAttemptsByIp.delete(rateKey);
+    return false;
+  }
+  return record.count >= ADMIN_SETUP_MAX_FAILED_ATTEMPTS;
+}
+
+function recordFailedSetupAttempt(rateKey, nowMs) {
+  const existing = failedAdminSetupAttemptsByIp.get(rateKey);
+  if (!existing || nowMs - existing.windowStartMs > ADMIN_SETUP_RATE_LIMIT_WINDOW_MS) {
+    failedAdminSetupAttemptsByIp.set(rateKey, { count: 1, windowStartMs: nowMs });
+  } else {
+    failedAdminSetupAttemptsByIp.set(rateKey, {
+      count: existing.count + 1,
+      windowStartMs: existing.windowStartMs,
+    });
+  }
+}
+
+async function linkPermanentOwnerFirebaseAccount({
+  projectId,
+  ownerUid,
+  email,
+  password,
+  accessToken,
+  fetchImpl,
+}) {
+  const lookupUrl = `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/accounts:lookup`;
+  const lookupRes = await fetchImpl(lookupUrl, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${accessToken}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ localId: [ownerUid] }),
+  });
+
+  if (!lookupRes.ok) {
+    const errText = await lookupRes.text();
+    logWorkerDiagnostic("/music/admin/setup/complete", "identity_toolkit_lookup", "identity_toolkit_error", 503, {
+      upstreamStatus: lookupRes.status,
+      reasonHint: extractIdentityToolkitErrorCode(errText),
+    });
+    return {
+      errorResponse: jsonResponse(503, {
+        error: "Unable to verify Firebase owner account status.",
+        code: "identity_toolkit_error",
+        stage: "admin_setup_account_lookup",
+      }),
+    };
+  }
+
+  const lookupJson = await lookupRes.json();
+  const existingOwnerAccount = Array.isArray(lookupJson?.users)
+    ? lookupJson.users.find((u) => u?.localId === ownerUid)
+    : null;
+
+  const targetEndpoint = existingOwnerAccount
+    ? `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/accounts:update`
+    : `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/accounts`;
+
+  const mutateRes = await fetchImpl(targetEndpoint, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${accessToken}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({
+      localId: ownerUid,
+      email,
+      password,
+      emailVerified: true,
+    }),
+  });
+
+  if (!mutateRes.ok) {
+    const errText = await mutateRes.text();
+    const idpCode = extractIdentityToolkitErrorCode(errText);
+    if (idpCode === "EMAIL_EXISTS") {
+      logWorkerDiagnostic("/music/admin/setup/complete", "identity_toolkit_mutate", "email_already_exists", 409);
+      return {
+        errorResponse: jsonResponse(409, {
+          error: "That email address is already in use by another account. Choose a different Admin email.",
+          code: "email_already_exists",
+        }),
+      };
+    }
+    if (idpCode === "INVALID_EMAIL") {
+      return {
+        errorResponse: jsonResponse(400, {
+          error: "Enter a valid administrator email address.",
+          code: "invalid_email",
+        }),
+      };
+    }
+    if (idpCode === "WEAK_PASSWORD" || idpCode.startsWith("WEAK_PASSWORD")) {
+      return {
+        errorResponse: jsonResponse(400, {
+          error: "Password does not meet minimum security requirements.",
+          code: "weak_password",
+        }),
+      };
+    }
+    logWorkerDiagnostic("/music/admin/setup/complete", "identity_toolkit_mutate", "identity_toolkit_error", 503, {
+      upstreamStatus: mutateRes.status,
+      reasonHint: idpCode,
+    });
+    return {
+      errorResponse: jsonResponse(503, {
+        error: "Unable to link permanent Firebase Admin account.",
+        code: "identity_toolkit_error",
+        stage: "admin_setup_account_link",
+      }),
+    };
+  }
+
+  const mutateJson = await mutateRes.json();
+  if (mutateJson?.localId && mutateJson.localId !== ownerUid) {
+    logWorkerDiagnostic("/music/admin/setup/complete", "identity_toolkit_mutate", "owner_uid_mismatch", 500);
+    return {
+      errorResponse: jsonResponse(500, {
+        error: "Linked Firebase account UID did not match official VYNOZA owner UID.",
+        code: "owner_uid_mismatch",
+      }),
+    };
+  }
+
+  return { ok: true, mode: existingOwnerAccount ? "updated" : "created" };
+}
+
+function extractIdentityToolkitErrorCode(rawText) {
+  if (typeof rawText !== "string" || !rawText.trim()) return "unknown";
+  try {
+    const parsed = JSON.parse(rawText);
+    const msg = parsed?.error?.message;
+    if (typeof msg === "string" && msg.trim()) {
+      const token = msg.trim().split(/[\s:]/)[0];
+      if (/^[A-Z0-9_]{2,64}$/.test(token)) {
+        return token;
+      }
+    }
+  } catch {
+    // Ignore non-JSON upstream payloads
+  }
+  return "unknown";
+}
+
+async function handleMusicAdminSetupStatus(env, projectId, databaseId, fetchImpl, nowMs) {
+  const primaryOwnerUid = getPrimaryOwnerUid(env);
+  const setupPassword = getConfiguredSetupPassword(env);
+  const ownerConfigured = Boolean(primaryOwnerUid);
+  const setupConfigured = setupPassword.trim().length > 0;
+
+  if (!ownerConfigured || !setupConfigured) {
+    return jsonResponse(200, {
+      ok: true,
+      setupAvailable: false,
+      setupCompleted: false,
+      ownerConfigured,
+      setupConfigured,
+    });
+  }
+
+  const accessToken = await getGoogleAccessToken(env, fetchImpl, nowMs);
+  const setupCompleted = await isAdminSetupCompletedInFirestore(
+    env,
+    projectId,
+    databaseId,
+    accessToken,
+    fetchImpl
+  );
+  return jsonResponse(200, {
+    ok: true,
+    setupAvailable: !setupCompleted,
+    setupCompleted,
+    ownerConfigured: true,
+    setupConfigured: true,
+  });
+}
+
+async function handleMusicAdminSetupLogin(request, env, projectId, databaseId, fetchImpl, nowMs) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse(400, { error: "Malformed JSON body", code: "malformed_json" });
+  }
+
+  const username = typeof body?.username === "string" ? body.username.trim().toLowerCase() : "";
+  const password = typeof body?.password === "string" ? body.password : "";
+  if (!username || !password) {
+    return jsonResponse(400, {
+      error: "Username and setup password are required.",
+      code: "missing_credentials",
+    });
+  }
+
+  const primaryOwnerUid = getPrimaryOwnerUid(env);
+  if (!primaryOwnerUid) {
+    logWorkerDiagnostic("/music/admin/setup/login", "setup_config", "library_owner_not_configured", 503);
+    return jsonResponse(503, {
+      error: "LIBRARY_OWNER_UID secret is not configured on the Worker.",
+      code: "library_owner_not_configured",
+    });
+  }
+
+  const accessToken = await getGoogleAccessToken(env, fetchImpl, nowMs);
+  const setupCompleted = await isAdminSetupCompletedInFirestore(
+    env,
+    projectId,
+    databaseId,
+    accessToken,
+    fetchImpl
+  );
+  if (setupCompleted) {
+    logWorkerDiagnostic("/music/admin/setup/login", "setup_lock", "admin_setup_completed", 403);
+    return jsonResponse(403, {
+      error: "Initial Admin setup has already been completed. Sign in with your permanent Admin email and password.",
+      code: "admin_setup_completed",
+    });
+  }
+
+  const configuredPassword = getConfiguredSetupPassword(env);
+  if (!configuredPassword.trim()) {
+    logWorkerDiagnostic("/music/admin/setup/login", "setup_config", "admin_setup_not_configured", 503);
+    return jsonResponse(503, {
+      error: "ADMIN_SETUP_PASSWORD secret is not configured on the Worker.",
+      code: "admin_setup_not_configured",
+    });
+  }
+
+  const rateKey = getSetupClientRateKey(request);
+  if (isSetupAttemptRateLimited(rateKey, nowMs)) {
+    logWorkerDiagnostic("/music/admin/setup/login", "setup_rate_limit", "setup_rate_limited", 429);
+    return jsonResponse(429, {
+      error: "Too many failed setup attempts. Please wait 15 minutes and try again.",
+      code: "setup_rate_limited",
+    });
+  }
+
+  const passwordMatched =
+    username === "admin" && (await timingSafeEqualStrings(password, configuredPassword));
+  if (!passwordMatched) {
+    recordFailedSetupAttempt(rateKey, nowMs);
+    logWorkerDiagnostic("/music/admin/setup/login", "setup_auth", "invalid_setup_credentials", 401);
+    return jsonResponse(401, {
+      error: "Invalid administrator setup username or password.",
+      code: "invalid_setup_credentials",
+    });
+  }
+
+  failedAdminSetupAttemptsByIp.delete(rateKey);
+  const setupToken = await createAdminSetupToken(env, projectId, primaryOwnerUid, nowMs);
+  logWorkerDiagnostic("/music/admin/setup/login", "setup_auth", "setup_login_ok", 200);
+  return jsonResponse(200, {
+    ok: true,
+    requiresPermanentAccountSetup: true,
+    setupToken,
+    expiresInSec: ADMIN_SETUP_TOKEN_TTL_SEC,
+  });
+}
+
+async function handleMusicAdminSetupComplete(request, env, projectId, databaseId, fetchImpl, nowMs) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse(400, { error: "Malformed JSON body", code: "malformed_json" });
+  }
+
+  const setupToken = typeof body?.setupToken === "string" ? body.setupToken.trim() : "";
+  const cleanEmail = typeof body?.email === "string" ? body.email.trim().toLowerCase() : "";
+  const password = typeof body?.password === "string" ? body.password : "";
+  const confirmPassword = typeof body?.confirmPassword === "string" ? body.confirmPassword : "";
+
+  if (!setupToken) {
+    return jsonResponse(401, {
+      error: "Temporary Admin setup authorization is required.",
+      code: "invalid_setup_token",
+    });
+  }
+  if (cleanEmail.length < 5 || cleanEmail.length > 254 || !SETUP_EMAIL_REGEX.test(cleanEmail)) {
+    return jsonResponse(400, {
+      error: "Enter a valid administrator email address.",
+      code: "invalid_email",
+    });
+  }
+  if (password.length < 8 || password.length > 128) {
+    return jsonResponse(400, {
+      error: "Permanent password must be at least 8 characters long.",
+      code: "weak_password",
+    });
+  }
+  if (password !== confirmPassword) {
+    return jsonResponse(400, {
+      error: "Password and confirmation password must match.",
+      code: "password_mismatch",
+    });
+  }
+
+  const primaryOwnerUid = getPrimaryOwnerUid(env);
+  if (!primaryOwnerUid) {
+    logWorkerDiagnostic("/music/admin/setup/complete", "setup_config", "library_owner_not_configured", 503);
+    return jsonResponse(503, {
+      error: "LIBRARY_OWNER_UID secret is not configured on the Worker.",
+      code: "library_owner_not_configured",
+    });
+  }
+
+  const configuredPassword = getConfiguredSetupPassword(env);
+  if (!configuredPassword.trim()) {
+    logWorkerDiagnostic("/music/admin/setup/complete", "setup_config", "admin_setup_not_configured", 503);
+    return jsonResponse(503, {
+      error: "ADMIN_SETUP_PASSWORD secret is not configured on the Worker.",
+      code: "admin_setup_not_configured",
+    });
+  }
+
+  const adminAccessToken = await getGoogleAccessToken(env, fetchImpl, nowMs, {
+    scopes: ADMIN_SETUP_GOOGLE_OAUTH_SCOPES,
+    cacheKey: "google_oauth_admin_setup",
+  });
+
+  const setupCompleted = await isAdminSetupCompletedInFirestore(
+    env,
+    projectId,
+    databaseId,
+    adminAccessToken,
+    fetchImpl
+  );
+  if (setupCompleted) {
+    logWorkerDiagnostic("/music/admin/setup/complete", "setup_lock", "admin_setup_completed", 403);
+    return jsonResponse(403, {
+      error: "Initial Admin setup has already been completed. Temporary setup credentials are disabled.",
+      code: "admin_setup_completed",
+    });
+  }
+
+  const tokenCheck = await verifyAdminSetupToken(setupToken, env, projectId, primaryOwnerUid, nowMs);
+  if (!tokenCheck.valid) {
+    logWorkerDiagnostic("/music/admin/setup/complete", "setup_token", tokenCheck.code, 401);
+    return jsonResponse(401, {
+      error:
+        tokenCheck.code === "setup_token_expired"
+          ? "Setup session expired. Sign in again with the setup password."
+          : "Invalid Admin setup authorization token.",
+      code: tokenCheck.code,
+    });
+  }
+
+  const linkResult = await linkPermanentOwnerFirebaseAccount({
+    projectId,
+    ownerUid: primaryOwnerUid,
+    email: cleanEmail,
+    password,
+    accessToken: adminAccessToken,
+    fetchImpl,
+  });
+  if (linkResult.errorResponse) {
+    return linkResult.errorResponse;
+  }
+
+  const nowIso = new Date(nowMs).toISOString();
+  const [ownerUidHash, emailHash] = await Promise.all([
+    sha256Hex(primaryOwnerUid),
+    sha256Hex(cleanEmail),
+  ]);
+  const lockWrite = await firestoreCreateDocIfNotExists(
+    projectId,
+    databaseId,
+    ADMIN_SETUP_CONFIG_DOC_PATH,
+    {
+      completed: { booleanValue: true },
+      setupDisabled: { booleanValue: true },
+      completedAt: { timestampValue: nowIso },
+      ownerUidHash: { stringValue: ownerUidHash },
+      accountEmailHash: { stringValue: emailHash },
+    },
+    adminAccessToken,
+    fetchImpl
+  );
+
+  cachedAdminSetupCompleted.set(getAdminSetupCacheKey(projectId, databaseId), true);
+  if (!lockWrite.created) {
+    logWorkerDiagnostic("/music/admin/setup/complete", "setup_lock", "admin_setup_completed", 403);
+    return jsonResponse(403, {
+      error: "Initial Admin setup has already been completed.",
+      code: "admin_setup_completed",
+    });
+  }
+
+  logWorkerDiagnostic("/music/admin/setup/complete", "setup_complete", "ok", 200, {
+    linkMode: linkResult.mode,
+  });
+  return jsonResponse(200, {
+    ok: true,
+    setupCompleted: true,
+    accountLinked: true,
   });
 }
 
@@ -2495,15 +3334,21 @@ async function handleMusicAdminDelete(request, env, projectId, databaseId, actor
 }
 
 export async function handleRequest(request, env, dependencies = {}) {
+  const route = new URL(request.url).pathname;
   try {
     return await dispatchRequest(request, env, dependencies);
   } catch (err) {
     if (err instanceof ServiceAccountConfigError) {
-      return jsonResponse(503, { error: err.message, code: err.code });
+      logWorkerDiagnostic(route, err.stage, err.code, 503, err.meta);
+      return jsonResponse(503, { error: err.message, code: err.code, stage: err.stage });
     }
+    logWorkerDiagnostic(route, "dispatch", "internal_error", 500, {
+      errorName: err?.name || "Error",
+    });
     return jsonResponse(500, {
       error: "Internal Worker error",
       code: "internal_error",
+      stage: "dispatch",
     });
   }
 }
@@ -2531,6 +3376,9 @@ async function dispatchRequest(request, env, dependencies = {}) {
     "/media/playback-url",
     "/discover/creators",
     "/discover/username",
+    "/music/admin/setup/status",
+    "/music/admin/setup/login",
+    "/music/admin/setup/complete",
     "/music/admin/status",
     "/music/admin/upload-signature",
     "/music/admin/tracks/list",
@@ -2545,6 +3393,16 @@ async function dispatchRequest(request, env, dependencies = {}) {
   const databaseId = env.FIRESTORE_DATABASE_ID;
   if (!projectId || !databaseId) {
     return jsonResponse(500, { error: "Firebase project configuration missing" });
+  }
+
+  if (url.pathname === "/music/admin/setup/status") {
+    return handleMusicAdminSetupStatus(env, projectId, databaseId, fetchImpl, nowMs);
+  }
+  if (url.pathname === "/music/admin/setup/login") {
+    return handleMusicAdminSetupLogin(request, env, projectId, databaseId, fetchImpl, nowMs);
+  }
+  if (url.pathname === "/music/admin/setup/complete") {
+    return handleMusicAdminSetupComplete(request, env, projectId, databaseId, fetchImpl, nowMs);
   }
 
   const authResult = await authenticateActor(request, projectId, fetchImpl, nowMs);

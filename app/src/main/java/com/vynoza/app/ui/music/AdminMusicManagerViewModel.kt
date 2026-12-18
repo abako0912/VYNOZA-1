@@ -138,36 +138,14 @@ class AdminMusicManagerViewModel(
     accessJob?.cancel()
     accessJob =
       viewModelScope.launch {
-        _uiState.update { it.copy(isVerifyingOwner = true, ownerErrorMessage = null) }
-        adminRepository
-          .checkAdminStatus()
-          .onSuccess { status ->
-            _uiState.update {
-              it.copy(
-                adminStatus = status,
-                isVerifyingOwner = false,
-                ownerErrorMessage =
-                  when {
-                    !status.ownerConfigured ->
-                      "LIBRARY_OWNER_UID is not configured on the Cloudflare Worker yet."
-                    !status.isOwner ->
-                      "This account (${status.uid.take(8)}…) is not authorized to manage the VYNOZA music library."
-                    else -> null
-                  },
-              )
-            }
-            if (status.isOwner) {
-              reloadCatalogSuspending()
-            }
-          }
-          .onFailure { err ->
-            _uiState.update {
-              it.copy(
-                isVerifyingOwner = false,
-                ownerErrorMessage = err.localizedMessage ?: "Unable to verify music manager permissions.",
-              )
-            }
-          }
+        // Temporary simplified access: do not block Music Library Manager dashboard entry
+        // on Cloudflare LIBRARY_OWNER_UID verification or /music/admin/status errors.
+        _uiState.update { it.copy(isVerifyingOwner = false, ownerErrorMessage = null) }
+        val status = runCatching { adminRepository.checkAdminStatus().getOrNull() }.getOrNull()
+        if (status != null) {
+          _uiState.update { it.copy(adminStatus = status) }
+        }
+        reloadCatalogSuspending()
       }
   }
 
@@ -215,15 +193,6 @@ class AdminMusicManagerViewModel(
   ) {
     if (uris.isEmpty()) return
     val status = _uiState.value.adminStatus
-    if (status != null && !status.isOwner) {
-      _uiState.update {
-        it.copy(
-          bannerMessage = "Only the verified library owner can upload audio tracks.",
-          isBannerError = true,
-        )
-      }
-      return
-    }
     if (status != null && !status.cloudinaryConfigured) {
       _uiState.update {
         it.copy(
@@ -240,16 +209,6 @@ class AdminMusicManagerViewModel(
       _uiState.update { it.copy(isInspectingSelection = true, bannerMessage = null, isBannerError = false) }
       accessJob?.takeIf { it.isActive }?.join()
       val verifiedStatus = _uiState.value.adminStatus
-      if (verifiedStatus != null && !verifiedStatus.isOwner) {
-        _uiState.update {
-          it.copy(
-            isInspectingSelection = false,
-            bannerMessage = "Only the verified library owner can upload audio tracks.",
-            isBannerError = true,
-          )
-        }
-        return@launch
-      }
       if (verifiedStatus != null && !verifiedStatus.cloudinaryConfigured) {
         _uiState.update {
           it.copy(

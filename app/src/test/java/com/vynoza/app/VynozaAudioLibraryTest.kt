@@ -11,6 +11,8 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
@@ -21,12 +23,17 @@ import com.vynoza.app.core.model.FollowerEdge
 import com.vynoza.app.core.model.UserPublicProfile
 import com.vynoza.app.core.model.VideoComment
 import com.vynoza.app.core.model.VideoPost
+import com.vynoza.app.core.model.VynozaNotification
 import com.vynoza.app.core.studio.CreateStudioDraft
 import com.vynoza.app.core.studio.MusicDiscoverySection
 import com.vynoza.app.core.studio.MusicSource
 import com.vynoza.app.core.studio.MusicTrack
 import com.vynoza.app.core.studio.MusicTrimSelection
 import com.vynoza.app.data.music.AdminMusicSource
+import com.vynoza.app.data.music.AdminSetupLoginSession
+import com.vynoza.app.data.music.AdminSetupStatus
+import com.vynoza.app.data.music.AdminVerificationException
+import com.vynoza.app.data.music.AdminVerificationFailureReason
 import com.vynoza.app.data.music.AudioPreviewPlaybackState
 import com.vynoza.app.data.music.AudioWaveformExtractor
 import com.vynoza.app.data.music.AudiusLicenseEvaluator
@@ -43,18 +50,29 @@ import com.vynoza.app.data.music.VynozaMusicRepository
 import com.vynoza.app.data.music.VynozaMusicSource
 import com.vynoza.app.data.music.WaveformSampleResult
 import com.vynoza.app.data.preferences.InMemoryVynozaPreferences
+import com.vynoza.app.data.repository.VynozaNotificationSource
 import com.vynoza.app.data.repository.VynozaUserSource
 import com.vynoza.app.data.repository.VynozaVideoSource
 import com.vynoza.app.data.service.AuthOperationResult
+import com.vynoza.app.data.service.ClipSource
+import com.vynoza.app.data.service.ClipValidationResult
 import com.vynoza.app.data.service.CloudinaryMediaStorageService
+import com.vynoza.app.data.service.LocalVideoClip
+import com.vynoza.app.data.service.MediaStorageService
 import com.vynoza.app.data.service.VideoUploadResult
 import com.vynoza.app.data.service.VynozaAuthService
 import com.vynoza.app.data.studio.CreateStudioLocalStore
 import com.vynoza.app.data.studio.DataStoreCreateStudioStore
 import com.vynoza.app.data.studio.StudioVideoExporter
+import com.vynoza.app.ui.create.CreateViewModel
+import com.vynoza.app.ui.music.AdminLoginErrorType
+import com.vynoza.app.ui.music.AdminLoginScreen
+import com.vynoza.app.ui.music.AdminLoginStep
+import com.vynoza.app.ui.music.AdminLoginViewModel
 import com.vynoza.app.ui.music.AdminMusicManagerScreen
 import com.vynoza.app.ui.music.AdminMusicManagerViewModel
 import com.vynoza.app.ui.music.AdminUploadItemStatus
+import com.vynoza.app.ui.navigation.VynozaMainShell
 import com.vynoza.app.ui.profile.ProfileViewModel
 import com.vynoza.app.ui.settings.SettingsScreen
 import com.vynoza.app.ui.settings.SettingsViewModel
@@ -400,6 +418,45 @@ class VynozaAudioLibraryTest {
   }
 
   @Test
+  fun `AdminMusicManagerViewModel allows dashboard entry and catalog loading even when owner check returns non-owner or 503`() {
+    val existing = sampleVynozaTrack(id = "vyz_temp_open", title = "Open Access Beat", durationSeconds = 45)
+    val nonOwnerRepo =
+      FakeAdminMusicRepository(
+        initialStatus = MusicAdminStatus(isOwner = false, uid = "regular_user", ownerConfigured = false, cloudinaryConfigured = true),
+      ).apply { catalog.add(existing) }
+
+    val vmNonOwner = AdminMusicManagerViewModel(nonOwnerRepo, FakePreviewController())
+    waitUntilCondition(failureMessage = { "Expected catalog loaded despite isOwner=false: ${vmNonOwner.uiState.value}" }) {
+      !vmNonOwner.uiState.value.isVerifyingOwner &&
+        vmNonOwner.uiState.value.ownerErrorMessage == null &&
+        vmNonOwner.uiState.value.catalogTracks.any { it.id == "vyz_temp_open" }
+    }
+
+    // Explicit AdminMusicSource wrapper returning 503 on checkAdminStatus still loads catalog
+    val failingDelegate =
+      FakeAdminMusicRepository(initialStatus = MusicAdminStatus(isOwner = false, ownerConfigured = false))
+        .apply { catalog.add(existing) }
+    val repo503 =
+      object : AdminMusicSource by failingDelegate {
+        override suspend fun checkAdminStatus(): Result<MusicAdminStatus> =
+          Result.failure(
+            AdminVerificationException(
+              reason = AdminVerificationFailureReason.SERVER_ERROR,
+              httpStatus = 503,
+              errorCode = "service_account_private_key_invalid",
+              message = "Worker 503",
+            )
+          )
+      }
+    val vm503 = AdminMusicManagerViewModel(repo503, FakePreviewController())
+    waitUntilCondition(failureMessage = { "Expected catalog loaded despite Worker 503 status: ${vm503.uiState.value}" }) {
+      !vm503.uiState.value.isVerifyingOwner &&
+        vm503.uiState.value.ownerErrorMessage == null &&
+        vm503.uiState.value.catalogTracks.any { it.id == "vyz_temp_open" }
+    }
+  }
+
+  @Test
   fun `SettingsScreen hides Music Library Manager for regular users and shows it for verified Worker owner`() {
     val context = ApplicationProvider.getApplicationContext<Context>()
     val (store, scope) = createIsolatedStore(context)
@@ -461,6 +518,502 @@ class VynozaAudioLibraryTest {
       composeTestRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_item_music_manager"))
       composeTestRule.onNodeWithTag("settings_item_music_manager").assertIsDisplayed().performClick()
       assertEquals(1, openedManagerCount)
+    } finally {
+      scope.cancel()
+    }
+  }
+
+  @Test
+  fun `SettingsScreen Admin header button requires five quick taps within 2 seconds to open Admin Login and never displays tap count`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val (store, scope) = createIsolatedStore(context)
+    try {
+      val profileVm = ProfileViewModel(FakeProfileBackend(), FakeProfileBackend(), "regular_user")
+      val authService = FakeAuth().apply { currentUserUid = "regular_user" }
+      var fakeClockMs = 1_000L
+
+      var nonOwnerChecks = 0
+      val nonOwnerRepo =
+        object : AdminMusicSource by FakeAdminMusicRepository(
+          initialStatus = MusicAdminStatus(
+            isOwner = false,
+            uid = "regular_user",
+            ownerConfigured = true,
+            cloudinaryConfigured = true,
+          ),
+        ) {
+          override suspend fun checkAdminStatus(): Result<MusicAdminStatus> {
+            nonOwnerChecks++
+            return Result.success(
+              MusicAdminStatus(
+                isOwner = false,
+                uid = "regular_user",
+                ownerConfigured = true,
+                cloudinaryConfigured = true,
+              )
+            )
+          }
+        }
+      val nonOwnerVm =
+        SettingsViewModel(
+          preferencesSource = InMemoryVynozaPreferences(),
+          studioStore = store,
+          authService = authService,
+          currentUserId = "regular_user",
+          adminMusicRepository = nonOwnerRepo,
+          clockMs = { fakeClockMs },
+        )
+
+      var openedAdminLoginCount = 0
+      var openedDashboardCount = 0
+      composeTestRule.setContent {
+        VynozaTheme {
+          SettingsScreen(
+            profileViewModel = profileVm,
+            settingsViewModel = nonOwnerVm,
+            accountEmail = "user@vynoza.app",
+            onBack = {},
+            onOpenNotifications = {},
+            onSignOut = {},
+            onOpenMusicManager = { openedDashboardCount++ },
+            onOpenAdminLogin = { openedAdminLoginCount++ },
+          )
+        }
+      }
+      composeTestRule.waitForIdle()
+
+      waitUntilCondition(failureMessage = { "Expected initial background admin check for Music Library row" }) {
+        nonOwnerChecks >= 1
+      }
+      val checksBeforeTaps = nonOwnerChecks
+
+      // 1. Admin button is visible to every user at top-right of Settings and privacy header
+      composeTestRule.onNodeWithTag("settings_admin_entrance_button").assertIsDisplayed()
+      composeTestRule.onNodeWithText("Admin").assertIsDisplayed()
+      val headerBounds = composeTestRule.onNodeWithTag("settings_top_bar").fetchSemanticsNode().boundsInRoot
+      val titleBounds = composeTestRule.onNodeWithText("Settings and privacy").fetchSemanticsNode().boundsInRoot
+      val adminBounds = composeTestRule.onNodeWithTag("settings_admin_entrance_button").fetchSemanticsNode().boundsInRoot
+      assertTrue(adminBounds.left >= titleBounds.right)
+      assertTrue(adminBounds.right <= headerBounds.right + 1f)
+
+      // 2. Taps 1-4 do not open Admin Login or Admin Dashboard and never display a tap counter
+      repeat(4) { tapIndex ->
+        fakeClockMs += 200L
+        composeTestRule.onNodeWithTag("settings_admin_entrance_button").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("Admin").assertIsDisplayed()
+        assertFalse(
+          "Tap count must never be displayed to users",
+          composeTestRule.onAllNodesWithTag("settings_admin_entrance_button")
+            .fetchSemanticsNodes()
+            .any { node ->
+              node.config.toString().contains("${tapIndex + 1}/5")
+            },
+        )
+      }
+      assertEquals(0, openedAdminLoginCount)
+      assertEquals(0, openedDashboardCount)
+      assertEquals(checksBeforeTaps, nonOwnerChecks)
+
+      // 3. Waiting > 2 seconds resets the tap counter: next tap is tap 1 and does not open Admin Login
+      fakeClockMs += 2_200L
+      composeTestRule.onNodeWithTag("settings_admin_entrance_button").performClick()
+      composeTestRule.waitForIdle()
+      assertEquals(0, openedAdminLoginCount)
+      assertEquals(0, openedDashboardCount)
+
+      // 4. Four more quick consecutive taps reach 5 -> opens dedicated Admin Login screen (not dashboard directly)
+      repeat(4) {
+        fakeClockMs += 200L
+        composeTestRule.onNodeWithTag("settings_admin_entrance_button").performClick()
+        composeTestRule.waitForIdle()
+      }
+      assertEquals(1, openedAdminLoginCount)
+      assertEquals(0, openedDashboardCount)
+      assertEquals(checksBeforeTaps, nonOwnerChecks)
+    } finally {
+      scope.cancel()
+    }
+  }
+
+  @Test
+  fun `AdminLoginViewModel and AdminLoginScreen validate credentials, show Firebase and session errors, and admit authenticated users without Cloudflare owner check`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val authService = FakeAuth().apply { currentUserUid = "regular_user" }
+
+    val sessionStatusFlow =
+      MutableStateFlow(
+        SessionSyncStatus(userId = "regular_user", isSyncing = false, isSynced = false, revision = 0)
+      )
+    var forceSyncCalls = 0
+    var scriptedSessionValid = true
+    val fakePushSync =
+      object : VynozaPushSyncSource {
+        override val sessionSyncStatus: StateFlow<SessionSyncStatus> = sessionStatusFlow.asStateFlow()
+        override suspend fun syncSession(userId: String) {
+          sessionStatusFlow.value =
+            SessionSyncStatus(userId = userId, isSyncing = false, isSynced = true, revision = 1)
+        }
+        override suspend fun forceSyncSessionAndCheckValid(userId: String): Boolean {
+          forceSyncCalls++
+          sessionStatusFlow.value =
+            SessionSyncStatus(userId = userId, isSyncing = false, isSynced = scriptedSessionValid, revision = forceSyncCalls)
+          return scriptedSessionValid
+        }
+        override suspend fun syncTokenForUser(userId: String, tokenOverride: String?) = Unit
+        override suspend fun removeCurrentDeviceToken(userId: String) = Unit
+        override suspend fun saveNotificationPreferences(
+          userId: String,
+          pushEnabled: Boolean,
+          likesEnabled: Boolean,
+          commentsEnabled: Boolean,
+          followsEnabled: Boolean,
+        ) = Result.success(Unit)
+      }
+
+    var workerChecks = 0
+    val dynamicRepo =
+      object : AdminMusicSource by FakeAdminMusicRepository(
+        initialStatus = MusicAdminStatus(isOwner = false, ownerConfigured = false),
+      ) {
+        override suspend fun checkAdminStatus(): Result<MusicAdminStatus> {
+          workerChecks++
+          return Result.failure(
+            AdminVerificationException(
+              reason = AdminVerificationFailureReason.SERVER_ERROR,
+              httpStatus = 503,
+              errorCode = "service_account_private_key_invalid",
+              message = "Worker service account invalid",
+            )
+          )
+        }
+      }
+
+    val vm =
+      AdminLoginViewModel(
+        authService = authService,
+        adminMusicRepository = dynamicRepo,
+        pushSyncSource = fakePushSync,
+        accessRestrictedMessage = context.getString(R.string.admin_login_error_access_restricted),
+        serverUnavailableMessage = context.getString(R.string.admin_login_error_server_unavailable),
+        networkErrorMessage = context.getString(R.string.admin_login_error_network),
+        sessionRequiredMessage = context.getString(R.string.admin_login_error_session_required),
+        invalidEmailMessage = context.getString(R.string.admin_login_error_invalid_email),
+        missingPasswordMessage = context.getString(R.string.admin_login_error_missing_password),
+        shortPasswordMessage = context.getString(R.string.admin_login_error_short_password),
+      )
+
+    val authorizedUids = mutableListOf<String>()
+    composeTestRule.setContent {
+      VynozaTheme {
+        AdminLoginScreen(
+          viewModel = vm,
+          onBack = {},
+          onAuthorized = { authorizedUids.add(it) },
+        )
+      }
+    }
+    composeTestRule.waitForIdle()
+
+    // 1. Validation rejects invalid email and does NOT call Firebase or Worker
+    composeTestRule.onNodeWithTag("admin_login_email_input").performTextReplacement("not-an-email")
+    composeTestRule.onNodeWithTag("admin_login_password_input").performTextReplacement("secret123")
+    composeTestRule.onNodeWithTag("admin_login_submit_button").performClick()
+    composeTestRule.waitForIdle()
+    assertEquals(AdminLoginErrorType.VALIDATION, vm.uiState.value.errorType)
+    assertEquals(0, authService.signInCalls.size)
+    assertEquals(0, workerChecks)
+    composeTestRule.onNodeWithTag("admin_login_error_banner").assertIsDisplayed()
+
+    // 2. Firebase Auth error displays Firebase error message and blocks dashboard entry
+    authService.scriptedSignInResult = AuthOperationResult.Error("Incorrect email or password.")
+    composeTestRule.onNodeWithTag("admin_login_email_input").performTextReplacement("admin@vynoza.app")
+    composeTestRule.onNodeWithTag("admin_login_password_input").performTextReplacement("wrongpass")
+    composeTestRule.onNodeWithTag("admin_login_submit_button").performClick()
+    waitUntilCondition(failureMessage = { "Expected Firebase Auth error shown" }) {
+      vm.uiState.value.errorType == AdminLoginErrorType.FIREBASE_AUTH && !vm.uiState.value.isSubmitting
+    }
+    composeTestRule.waitForIdle()
+    assertEquals(1, authService.signInCalls.size)
+    assertEquals(0, workerChecks)
+    assertTrue(authorizedUids.isEmpty())
+    composeTestRule.onNodeWithText("Incorrect email or password.").assertIsDisplayed()
+
+    // 3. Revoked device session still blocks entry cleanly
+    authService.scriptedSignInResult = AuthOperationResult.Success
+    authService.nextSignInUid = "regular_user"
+    scriptedSessionValid = false
+    composeTestRule.onNodeWithTag("admin_login_email_input").performTextReplacement("user@vynoza.app")
+    composeTestRule.onNodeWithTag("admin_login_password_input").performTextReplacement("password123")
+    composeTestRule.onNodeWithTag("admin_login_submit_button").performClick()
+    waitUntilCondition(failureMessage = { "Expected SESSION_REQUIRED for revoked session" }) {
+      vm.uiState.value.errorType == AdminLoginErrorType.SESSION_REQUIRED && !vm.uiState.value.isSubmitting
+    }
+    composeTestRule.waitForIdle()
+    assertTrue(authorizedUids.isEmpty())
+    assertEquals("", vm.uiState.value.password)
+    composeTestRule.onNodeWithText(context.getString(R.string.admin_login_error_session_required)).assertIsDisplayed()
+
+    // 4. Successful Firebase login enters Admin Dashboard directly without Worker LIBRARY_OWNER_UID verification
+    scriptedSessionValid = true
+    authService.nextSignInUid = "regular_user"
+    composeTestRule.onNodeWithTag("admin_login_email_input").performTextReplacement("user@vynoza.app")
+    composeTestRule.onNodeWithTag("admin_login_password_input").performTextReplacement("password123")
+    composeTestRule.onNodeWithTag("admin_login_submit_button").performClick()
+    waitUntilCondition(failureMessage = { "Expected authenticated user admitted without owner verification" }) {
+      authorizedUids == listOf("regular_user") && !vm.uiState.value.isSubmitting
+    }
+    assertEquals(AdminLoginErrorType.NONE, vm.uiState.value.errorType)
+    assertEquals("", vm.uiState.value.password)
+    assertEquals(0, workerChecks)
+    assertTrue(forceSyncCalls >= 2)
+
+    // 5. Owner Firebase login also enters directly
+    authService.nextSignInUid = "owner_uid_1"
+    composeTestRule.onNodeWithTag("admin_login_email_input").performTextReplacement("owner@vynoza.app")
+    composeTestRule.onNodeWithTag("admin_login_password_input").performTextReplacement("ownerpass123")
+    composeTestRule.onNodeWithTag("admin_login_submit_button").performClick()
+    waitUntilCondition(failureMessage = { "Expected owner admitted without Worker verification" }) {
+      authorizedUids == listOf("regular_user", "owner_uid_1") && !vm.uiState.value.isSubmitting
+    }
+    assertEquals(0, workerChecks)
+  }
+
+  @Test
+  fun `AdminLoginViewModel and AdminLoginScreen support one-time admin setup, mandatory permanent account creation, permanent credential disablement, and temporary non-blocking Firebase login`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val workerSetupSecret = "WorkerOnlySetup#8842"
+    val permanentEmail = "vynoza-owner@vynoza.app"
+    val permanentPassword = "OwnerStrongPassword#2026"
+
+    val authService =
+      FakeAuth().apply {
+        currentUserUid = "regular_user"
+        registeredAccounts["regular@vynoza.app"] = ("RegularPass#1" to "regular_user")
+      }
+
+    val fakeRepo =
+      FakeAdminMusicRepository(
+        initialStatus = MusicAdminStatus(isOwner = false, uid = "regular_user", ownerConfigured = true, cloudinaryConfigured = true),
+        setupAvailable = true,
+        workerSetupPassword = workerSetupSecret,
+        officialOwnerUid = "owner_uid_1",
+      ).apply {
+        onPermanentAccountLinked = { email, password, ownerUid ->
+          authService.registeredAccounts[email] = (password to ownerUid)
+        }
+      }
+
+    val authorizedUids = mutableListOf<String>()
+    val vm =
+      AdminLoginViewModel(
+        authService = authService,
+        adminMusicRepository = fakeRepo,
+        accessRestrictedMessage = context.getString(R.string.admin_login_error_access_restricted),
+        serverUnavailableMessage = context.getString(R.string.admin_login_error_server_unavailable),
+        networkErrorMessage = context.getString(R.string.admin_login_error_network),
+        sessionRequiredMessage = context.getString(R.string.admin_login_error_session_required),
+        invalidEmailMessage = context.getString(R.string.admin_login_error_invalid_email),
+        invalidPermanentEmailMessage = context.getString(R.string.admin_login_error_invalid_permanent_email),
+        missingPasswordMessage = context.getString(R.string.admin_login_error_missing_password),
+        shortPasswordMessage = context.getString(R.string.admin_login_error_short_password),
+        shortPermanentPasswordMessage = context.getString(R.string.admin_login_error_short_permanent_password),
+        passwordMismatchMessage = context.getString(R.string.admin_login_error_password_mismatch),
+        invalidSetupCredentialsMessage = context.getString(R.string.admin_login_error_invalid_setup_credentials),
+        setupCompletedMessage = context.getString(R.string.admin_login_error_setup_completed),
+        setupRateLimitedMessage = context.getString(R.string.admin_login_error_setup_rate_limited),
+        setupExpiredMessage = context.getString(R.string.admin_login_error_setup_expired),
+      )
+
+    composeTestRule.setContent {
+      VynozaTheme {
+        AdminLoginScreen(
+          viewModel = vm,
+          onBack = {},
+          onAuthorized = { authorizedUids.add(it) },
+        )
+      }
+    }
+    waitUntilCondition(failureMessage = { "Expected initial setup availability banner" }) {
+      vm.uiState.value.setupAvailable == true
+    }
+    composeTestRule.onNodeWithTag("admin_login_setup_hint_banner").assertIsDisplayed()
+
+    // 1. Wrong temporary setup password fails cleanly and stays on SIGN_IN
+    composeTestRule.onNodeWithTag("admin_login_email_input").performScrollTo().performTextReplacement("admin")
+    composeTestRule.onNodeWithTag("admin_login_password_input").performScrollTo().performTextReplacement("wrong-temp-password")
+    composeTestRule.onNodeWithTag("admin_login_submit_button").performScrollTo().performClick()
+    waitUntilCondition(failureMessage = { "Expected wrong setup password error: ${vm.uiState.value}" }) {
+      vm.uiState.value.errorType == AdminLoginErrorType.FIREBASE_AUTH && !vm.uiState.value.isSubmitting
+    }
+    assertEquals(AdminLoginStep.SIGN_IN, vm.uiState.value.step)
+    assertTrue(authorizedUids.isEmpty())
+
+    // 2. Valid "admin" + Worker secret transitions immediately to mandatory Create Permanent Admin Account screen (does NOT admit directly)
+    composeTestRule.onNodeWithTag("admin_login_email_input").performScrollTo().performTextReplacement("admin")
+    composeTestRule.onNodeWithTag("admin_login_password_input").performScrollTo().performTextReplacement(workerSetupSecret)
+    composeTestRule.onNodeWithTag("admin_login_submit_button").performScrollTo().performClick()
+    waitUntilCondition(failureMessage = { "Expected transition to CREATE_PERMANENT_ADMIN: ${vm.uiState.value}" }) {
+      vm.uiState.value.step == AdminLoginStep.CREATE_PERMANENT_ADMIN && !vm.uiState.value.isSubmitting
+    }
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("admin_setup_create_section").performScrollTo().assertIsDisplayed()
+    assertEquals("", vm.uiState.value.password)
+    assertTrue("First login must force permanent credential creation before dashboard access", authorizedUids.isEmpty())
+
+    // 3. Mismatched password confirmation is rejected cleanly on mandatory setup screen
+    composeTestRule.onNodeWithTag("admin_setup_new_email_input").performScrollTo().performTextReplacement(permanentEmail)
+    composeTestRule.onNodeWithTag("admin_setup_new_password_input").performScrollTo().performTextReplacement(permanentPassword)
+    composeTestRule.onNodeWithTag("admin_setup_confirm_password_input").performScrollTo().performTextReplacement("Mismatch#2026")
+    composeTestRule.onNodeWithTag("admin_setup_complete_button").performScrollTo().performClick()
+    composeTestRule.waitForIdle()
+    assertEquals(AdminLoginErrorType.VALIDATION, vm.uiState.value.errorType)
+    assertEquals(AdminLoginStep.CREATE_PERMANENT_ADMIN, vm.uiState.value.step)
+    assertTrue(authorizedUids.isEmpty())
+
+    // 4. Completing permanent setup links official owner UID, signs into Firebase, verifies status, and enters dashboard
+    fakeRepo.statusFlow.value =
+      MusicAdminStatus(isOwner = true, uid = "owner_uid_1", ownerConfigured = true, cloudinaryConfigured = true)
+    composeTestRule.onNodeWithTag("admin_setup_confirm_password_input").performScrollTo().performTextReplacement(permanentPassword)
+    composeTestRule.onNodeWithTag("admin_setup_complete_button").performScrollTo().performClick()
+    waitUntilCondition(failureMessage = { "Expected permanent Admin setup to authorize official owner: ${vm.uiState.value}" }) {
+      authorizedUids == listOf("owner_uid_1") && !vm.uiState.value.isSubmitting
+    }
+    assertTrue(fakeRepo.setupCompleted)
+    assertFalse(fakeRepo.setupAvailable)
+
+    // 5. Old "admin" + setup password credentials are permanently rejected on subsequent login attempts
+    vm.resetForm()
+    vm.refreshSetupStatus()
+    vm.onEmailChanged("admin")
+    vm.onPasswordChanged(workerSetupSecret)
+    vm.submitAdminLogin { authorizedUids.add(it) }
+    waitUntilCondition(failureMessage = { "Expected old setup credentials permanently rejected" }) {
+      vm.uiState.value.errorType == AdminLoginErrorType.FIREBASE_AUTH && !vm.uiState.value.isSubmitting
+    }
+    assertEquals(AdminLoginStep.SIGN_IN, vm.uiState.value.step)
+    assertEquals(context.getString(R.string.admin_login_error_setup_completed), vm.uiState.value.errorMessage)
+
+    // 6. Temporary simplified access allows any valid Firebase-authenticated login without owner-verification block
+    // while invalid Firebase credentials are still rejected
+    fakeRepo.statusFlow.value =
+      MusicAdminStatus(isOwner = false, uid = "regular_user", ownerConfigured = false, cloudinaryConfigured = true)
+    vm.onEmailChanged("regular@vynoza.app")
+    vm.onPasswordChanged("WrongPass#999")
+    vm.submitAdminLogin { authorizedUids.add(it) }
+    waitUntilCondition(failureMessage = { "Expected invalid Firebase password rejected" }) {
+      vm.uiState.value.errorType == AdminLoginErrorType.FIREBASE_AUTH && !vm.uiState.value.isSubmitting
+    }
+    assertEquals(listOf("owner_uid_1"), authorizedUids)
+
+    vm.onEmailChanged("regular@vynoza.app")
+    vm.onPasswordChanged("RegularPass#1")
+    vm.submitAdminLogin { authorizedUids.add(it) }
+    waitUntilCondition(failureMessage = { "Expected valid Firebase login to enter dashboard without LIBRARY_OWNER_UID check" }) {
+      authorizedUids == listOf("owner_uid_1", "regular_user") && !vm.uiState.value.isSubmitting
+    }
+
+    // 7. Newly created permanent email and password also log in cleanly
+    fakeRepo.statusFlow.value =
+      MusicAdminStatus(isOwner = true, uid = "owner_uid_1", ownerConfigured = true, cloudinaryConfigured = true)
+    vm.onEmailChanged(permanentEmail)
+    vm.onPasswordChanged(permanentPassword)
+    vm.submitAdminLogin { authorizedUids.add(it) }
+    waitUntilCondition(failureMessage = { "Expected permanent email + password login to succeed" }) {
+      authorizedUids == listOf("owner_uid_1", "regular_user", "owner_uid_1") && !vm.uiState.value.isSubmitting
+    }
+  }
+
+  @Test
+  fun `VynozaMainShell routes Profile to Settings to 5-tap Admin Login, blocks invalid Firebase login, and opens Admin Dashboard on valid login without owner check`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val (store, scope) = createIsolatedStore(context)
+    try {
+      val backend = FakeProfileBackend()
+      val fakeAuth = FakeAuth().apply { currentUserUid = "regular_user" }
+      val fakeStorage =
+        object : MediaStorageService {
+          override fun inspectLocalClip(context: Context, uri: Uri, source: ClipSource) =
+            LocalVideoClip(uri, "nav.mp4", 512L, "video/mp4", source)
+          override fun validateClipForUpload(context: Context, clip: LocalVideoClip) =
+            ClipValidationResult.Valid("video/mp4", 512L)
+          override suspend fun uploadVideo(context: Context, clip: LocalVideoClip, onProgress: (Float?) -> Unit) =
+            VideoUploadResult.Success("https://res.cloudinary.com/idkq3e9l/video/upload/v1/nav.mp4", "nav")
+        }
+      val sharedCreateVm =
+        CreateViewModel(
+          mediaStorageService = fakeStorage,
+          currentUserId = "regular_user",
+          postPublisher = { _, _, _, _ -> Result.success("vid_nav_1") },
+        )
+
+      val fakeAdminRepo =
+        FakeAdminMusicRepository(
+          initialStatus = MusicAdminStatus(isOwner = false, uid = "regular_user", ownerConfigured = false),
+        ).apply { catalog.add(sampleVynozaTrack(id = "vyz_shell_1", title = "Shell Verified Anthem")) }
+
+      composeTestRule.setContent {
+        VynozaTheme {
+          VynozaMainShell(
+            currentUserId = "regular_user",
+            authService = fakeAuth,
+            userSource = backend,
+            videoSource = backend,
+            notificationSource = backend,
+            sharedCreateVm = sharedCreateVm,
+            preferencesSource = InMemoryVynozaPreferences(),
+            studioStore = store,
+            mediaStorageService = fakeStorage,
+            adminMusicRepositoryOverride = fakeAdminRepo,
+            checkAppUpdatesOnStart = false,
+          )
+        }
+      }
+      composeTestRule.waitForIdle()
+
+      // Navigate Profile -> Settings
+      composeTestRule.onNodeWithTag("nav_profile").assertIsDisplayed().performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithTag("profile_settings_button").assertIsDisplayed().performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithTag("settings_screen").assertIsDisplayed()
+
+      // 5 quick taps on Admin button open dedicated Admin Login screen
+      repeat(5) {
+        composeTestRule.onNodeWithTag("settings_admin_entrance_button").performClick()
+      }
+      waitUntilCondition(failureMessage = { "Expected 5 taps to open AdminLoginScreen" }) {
+        composeTestRule.onAllNodesWithTag("admin_login_screen").fetchSemanticsNodes().isNotEmpty()
+      }
+      composeTestRule.onNodeWithTag("admin_login_screen").assertIsDisplayed()
+
+      // Failed Firebase Auth login stays blocked on AdminLoginScreen
+      fakeAuth.scriptedSignInResult = AuthOperationResult.Error("Invalid credentials.")
+      composeTestRule.onNodeWithTag("admin_login_email_input").performTextReplacement("user@vynoza.app")
+      composeTestRule.onNodeWithTag("admin_login_password_input").performTextReplacement("wrongpass")
+      composeTestRule.onNodeWithTag("admin_login_submit_button").performClick()
+      waitUntilCondition(failureMessage = { "Expected invalid login blocked on AdminLoginScreen" }) {
+        composeTestRule.onAllNodesWithTag("admin_login_error_banner").fetchSemanticsNodes().isNotEmpty()
+      }
+      composeTestRule.onNodeWithText("Invalid credentials.").assertIsDisplayed()
+      assertEquals(0, composeTestRule.onAllNodesWithTag("admin_music_screen").fetchSemanticsNodes().size)
+
+      // Successful Firebase login enters AdminMusicManagerScreen directly even without LIBRARY_OWNER_UID check
+      fakeAuth.scriptedSignInResult = AuthOperationResult.Success
+      fakeAuth.nextSignInUid = "regular_user"
+      fakeAdminRepo.statusFlow.value =
+        MusicAdminStatus(isOwner = false, uid = "regular_user", ownerConfigured = false, cloudinaryConfigured = true)
+      composeTestRule.onNodeWithTag("admin_login_email_input").performTextReplacement("user@vynoza.app")
+      composeTestRule.onNodeWithTag("admin_login_password_input").performTextReplacement("password123")
+      composeTestRule.onNodeWithTag("admin_login_submit_button").performClick()
+      waitUntilCondition(failureMessage = { "Expected valid login to open AdminMusicManagerScreen without owner verification" }) {
+        composeTestRule.onAllNodesWithTag("admin_music_screen").fetchSemanticsNodes().isNotEmpty()
+      }
+      waitUntilCondition(failureMessage = { "Expected AdminMusicManagerScreen catalog item displayed" }) {
+        composeTestRule.onAllNodesWithTag("admin_music_catalog_item_vyz_shell_1").fetchSemanticsNodes().isNotEmpty()
+      }
+      composeTestRule.onNodeWithTag("admin_music_catalog_item_vyz_shell_1").assertIsDisplayed()
+      composeTestRule.onNodeWithText("Owner Verification Required").assertDoesNotExist()
     } finally {
       scope.cancel()
     }
@@ -998,8 +1551,14 @@ class VynozaAudioLibraryTest {
 
   private class FakeAdminMusicRepository(
     initialStatus: MusicAdminStatus,
+    var setupAvailable: Boolean = false,
+    private val workerSetupPassword: String = "test_worker_secret",
+    private val officialOwnerUid: String = "owner_uid_1",
   ) : AdminMusicSource {
     val statusFlow = MutableStateFlow(initialStatus)
+    var setupCompleted: Boolean = !setupAvailable
+    private val validSetupTokens = mutableSetOf<String>()
+    var onPermanentAccountLinked: ((email: String, password: String, ownerUid: String) -> Unit)? = null
     val catalog = mutableListOf<VynozaLibraryTrack>()
     val pickedByUri = mutableMapOf<String, PickedAudioMetadata>()
     var failNextUploadForUri: String? = null
@@ -1008,6 +1567,88 @@ class VynozaAudioLibraryTest {
     var catalogGate: CompletableDeferred<Unit>? = null
     val uploadCallsByTrackId = mutableMapOf<String, Int>()
     val deletedTrackIds = mutableListOf<String>()
+
+    override suspend fun checkAdminSetupStatus(): Result<AdminSetupStatus> =
+      Result.success(
+        AdminSetupStatus(
+          setupAvailable = setupAvailable && !setupCompleted,
+          setupCompleted = setupCompleted,
+          ownerConfigured = statusFlow.value.ownerConfigured,
+          setupConfigured = true,
+        )
+      )
+
+    override suspend fun loginWithAdminSetup(
+      username: String,
+      password: String,
+    ): Result<AdminSetupLoginSession> {
+      if (setupCompleted) {
+        return Result.failure(
+          AdminVerificationException(
+            reason = AdminVerificationFailureReason.FORBIDDEN,
+            httpStatus = 403,
+            errorCode = "admin_setup_completed",
+            message = "Initial Admin setup is permanently disabled.",
+          )
+        )
+      }
+      if (!username.trim().equals("admin", ignoreCase = true) || password != workerSetupPassword) {
+        return Result.failure(
+          AdminVerificationException(
+            reason = AdminVerificationFailureReason.AUTH_REQUIRED,
+            httpStatus = 401,
+            errorCode = "invalid_setup_credentials",
+            message = "Invalid administrator setup username or password.",
+          )
+        )
+      }
+      val token = "fake_setup_tok_${UUID.randomUUID()}"
+      validSetupTokens.add(token)
+      return Result.success(AdminSetupLoginSession(setupToken = token, expiresInSec = 600))
+    }
+
+    override suspend fun completeAdminSetup(
+      setupToken: String,
+      email: String,
+      password: String,
+      confirmPassword: String,
+    ): Result<Unit> {
+      if (setupCompleted) {
+        return Result.failure(
+          AdminVerificationException(
+            reason = AdminVerificationFailureReason.FORBIDDEN,
+            httpStatus = 403,
+            errorCode = "admin_setup_completed",
+            message = "Initial Admin setup is permanently disabled.",
+          )
+        )
+      }
+      if (!validSetupTokens.contains(setupToken)) {
+        return Result.failure(
+          AdminVerificationException(
+            reason = AdminVerificationFailureReason.AUTH_REQUIRED,
+            httpStatus = 401,
+            errorCode = "invalid_setup_token",
+            message = "Invalid setup token.",
+          )
+        )
+      }
+      if (password != confirmPassword || password.length < 8) {
+        return Result.failure(
+          AdminVerificationException(
+            reason = AdminVerificationFailureReason.SERVER_ERROR,
+            httpStatus = 400,
+            errorCode = "weak_password",
+            message = "Invalid permanent password.",
+          )
+        )
+      }
+      validSetupTokens.clear()
+      setupCompleted = true
+      setupAvailable = false
+      onPermanentAccountLinked?.invoke(email.trim(), password, officialOwnerUid)
+      return Result.success(Unit)
+    }
 
     override suspend fun checkAdminStatus(): Result<MusicAdminStatus> = Result.success(statusFlow.value)
 
@@ -1080,7 +1721,7 @@ class VynozaAudioLibraryTest {
     }
   }
 
-  private class FakeProfileBackend : VynozaUserSource, VynozaVideoSource {
+  private class FakeProfileBackend : VynozaUserSource, VynozaVideoSource, VynozaNotificationSource {
     private val profileFlow =
       MutableStateFlow<UserPublicProfile?>(
         UserPublicProfile(userId = "user_1", username = "vynoza_user", displayName = "Vynoza User", bio = "Creator")
@@ -1103,16 +1744,41 @@ class VynozaAudioLibraryTest {
     override fun observeVideoComments(videoId: String): Flow<List<VideoComment>> = MutableStateFlow(emptyList())
     override suspend fun addComment(userId: String, videoId: String, text: String) = Result.success(VideoComment(id = "c1"))
     override suspend fun deleteComment(userId: String, videoId: String, commentId: String) = Result.success(Unit)
+    override fun observeNotifications(userId: String): Flow<List<VynozaNotification>> = MutableStateFlow(emptyList())
+    override suspend fun markAsRead(userId: String, notificationId: String) = Result.success(Unit)
   }
 
   private class FakeAuth : VynozaAuthService {
     private val state = MutableStateFlow<FirebaseUser?>(null)
+    override var currentUserUid: String? = null
     override val currentUser: FirebaseUser? get() = state.value
+    var scriptedSignInResult: AuthOperationResult = AuthOperationResult.Success
+    var nextSignInUid: String? = null
+    val registeredAccounts = mutableMapOf<String, Pair<String, String>>()
+    val signInCalls = mutableListOf<Pair<String, String>>()
+
     override fun authStateFlow(): Flow<FirebaseUser?> = state.asStateFlow()
-    override suspend fun signInWithEmailAndPassword(email: String, password: String) = AuthOperationResult.Success
+    override suspend fun signInWithEmailAndPassword(email: String, password: String): AuthOperationResult {
+      signInCalls.add(email to password)
+      val cleanEmail = email.trim()
+      val registered = registeredAccounts[cleanEmail]
+      if (registered != null) {
+        return if (registered.first == password) {
+          currentUserUid = registered.second
+          AuthOperationResult.Success
+        } else {
+          AuthOperationResult.Error("Incorrect email or password.")
+        }
+      }
+      if (scriptedSignInResult == AuthOperationResult.Success) {
+        nextSignInUid?.let { currentUserUid = it }
+      }
+      return scriptedSignInResult
+    }
     override suspend fun createAccountWithEmailAndPassword(email: String, password: String, displayName: String) = AuthOperationResult.Success
     override suspend fun sendPasswordResetEmail(email: String) = AuthOperationResult.Success
     override fun signOut() {
+      currentUserUid = null
       state.value = null
     }
   }

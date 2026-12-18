@@ -102,7 +102,12 @@ async function generateRsaTestFixtures() {
   const pkcs8 = Buffer.from(await crypto.subtle.exportKey("pkcs8", saKeyPair.privateKey)).toString("base64");
   const pem = `-----BEGIN PRIVATE KEY-----\n${pkcs8.match(/.{1,64}/g).join("\n")}\n-----END PRIVATE KEY-----`;
 
-  return { firebasePrivateKey: firebaseKeyPair.privateKey, firebasePublicJwk, saPem: pem };
+  return {
+    firebasePrivateKey: firebaseKeyPair.privateKey,
+    firebasePublicJwk,
+    saPem: pem,
+    saPublicKey: saKeyPair.publicKey,
+  };
 }
 
 async function signFirebaseJwt(privateKey, uid, nowSec, ttlSec = 3600, authTimeSec = nowSec - 10) {
@@ -2621,7 +2626,942 @@ test("Worker safely decodes padded/unpadded Base64URL JWTs, handles quoted/JSON 
     { fetchImpl: mockFetch, nowMs: () => nowMs }
   );
   assert.equal(corruptRes.status, 503);
-  assert.equal((await corruptRes.json()).code, "service_account_key_invalid");
+  const corruptJson = await corruptRes.json();
+  assert.equal(corruptJson.code, "service_account_key_invalid_base64");
+  assert.equal(corruptJson.stage, "service_account_pem_decode");
 });
+
+test("POST /music/admin/status returns specific 503 diagnostic codes/stages and logs safely without secrets", async () => {
+  resetWorkerCachesForTest();
+  const { firebasePrivateKey, firebasePublicJwk, saPem } = await generateRsaTestFixtures();
+  const nowMs = 1_750_000_000_000;
+  const nowSec = Math.floor(nowMs / 1000);
+  const ownerUid = "vynoza_owner_uid_diag_01";
+  const installationId = "inst_diag_0123456789abcdef";
+  const saEmail = "vynoza-push-worker@gen-lang-client-0304923032.iam.gserviceaccount.com";
+
+  const headerB64 = uint8ToB64Url(Buffer.from(JSON.stringify({ alg: "RS256", kid: "test_kid_1" })));
+  const payloadB64 = uint8ToB64Url(
+    Buffer.from(
+      JSON.stringify({
+        aud: PROJECT_ID,
+        iss: `https://securetoken.google.com/${PROJECT_ID}`,
+        sub: ownerUid,
+        auth_time: nowSec - 10,
+        iat: nowSec - 10,
+        exp: nowSec + 3600,
+      })
+    )
+  );
+  const sigBytes = new Uint8Array(
+    await crypto.subtle.sign(
+      "RSASSA-PKCS1-v1_5",
+      firebasePrivateKey,
+      new TextEncoder().encode(`${headerB64}.${payloadB64}`)
+    )
+  );
+  const idToken = `${headerB64}.${payloadB64}.${uint8ToB64Url(sigBytes)}`;
+
+  const makeStatusRequest = () =>
+    new Request("https://worker.test/music/admin/status", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${idToken}`,
+        "x-vynoza-installation-id": installationId,
+        "content-type": "application/json",
+      },
+      body: "{}",
+    });
+
+  const baseEnv = {
+    FIREBASE_PROJECT_ID: PROJECT_ID,
+    FIRESTORE_DATABASE_ID: DATABASE_ID,
+    FIREBASE_SERVICE_ACCOUNT_EMAIL: saEmail,
+    FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY: saPem,
+    LIBRARY_OWNER_UID: ownerUid,
+  };
+
+  let oauthStatus = 200;
+  let oauthBody = { access_token: "sa_access_token_secret_value", expires_in: 3600 };
+
+  const mockFetch = async (url, init = {}) => {
+    const urlStr = String(url);
+    if (urlStr.includes("service_accounts/v1/jwk")) {
+      return new Response(JSON.stringify({ keys: [firebasePublicJwk] }), { status: 200 });
+    }
+    if (urlStr === "https://oauth2.googleapis.com/token") {
+      return new Response(JSON.stringify(oauthBody), { status: oauthStatus });
+    }
+    if (urlStr.includes(`/documents/users/${ownerUid}/sessions/${installationId}`)) {
+      return new Response(
+        JSON.stringify({
+          name: `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/users/${ownerUid}/sessions/${installationId}`,
+          fields: {
+            installationId: { stringValue: installationId },
+            userId: { stringValue: ownerUid },
+            revoked: { booleanValue: false },
+            createdAt: { timestampValue: new Date(nowMs - 10_000).toISOString() },
+            authTimeSec: { integerValue: String(nowSec - 10) },
+            expiresAt: { timestampValue: new Date(nowMs + 86_400_000).toISOString() },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response("{}", { status: 200 });
+  };
+
+  const capturedLogs = [];
+  const origError = console.error;
+  const origWarn = console.warn;
+  console.error = (...args) => capturedLogs.push(args.map(String).join(" "));
+  console.warn = (...args) => capturedLogs.push(args.map(String).join(" "));
+
+  try {
+    // 1. All 503 failure modes produce distinct safe codes & stages
+    const failureCases = [
+      {
+        label: "missing both service account secrets",
+        env: { ...baseEnv, FIREBASE_SERVICE_ACCOUNT_EMAIL: "", FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY: "" },
+        expectedCode: "service_account_not_configured",
+        expectedStage: "service_account_config",
+      },
+      {
+        label: "missing email",
+        env: { ...baseEnv, FIREBASE_SERVICE_ACCOUNT_EMAIL: "   " },
+        expectedCode: "service_account_email_missing",
+        expectedStage: "service_account_config",
+      },
+      {
+        label: "invalid email format",
+        env: { ...baseEnv, FIREBASE_SERVICE_ACCOUNT_EMAIL: "not-an-email" },
+        expectedCode: "service_account_email_invalid",
+        expectedStage: "service_account_config",
+      },
+      {
+        label: "missing private key",
+        env: { ...baseEnv, FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY: "" },
+        expectedCode: "service_account_key_missing",
+        expectedStage: "service_account_config",
+      },
+      {
+        label: "placeholder private key",
+        env: { ...baseEnv, FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY: "REPLACE_WITH_SERVICE_ACCOUNT_PRIVATE_KEY" },
+        expectedCode: "service_account_key_placeholder",
+        expectedStage: "service_account_pem_parse",
+      },
+      {
+        label: "truncated private key",
+        env: { ...baseEnv, FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY: "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg==" },
+        expectedCode: "service_account_key_truncated",
+        expectedStage: "service_account_pem_parse",
+      },
+      {
+        label: "PKCS#1 RSA key instead of PKCS#8",
+        env: { ...baseEnv, FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY: "-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----" },
+        expectedCode: "service_account_key_pkcs1_unsupported",
+        expectedStage: "service_account_pem_parse",
+      },
+      {
+        label: "encrypted PKCS#8 key",
+        env: { ...baseEnv, FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY: "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----" },
+        expectedCode: "service_account_key_encrypted_unsupported",
+        expectedStage: "service_account_pem_parse",
+      },
+      {
+        label: "valid base64 but invalid PKCS#8 DER bytes",
+        env: { ...baseEnv, FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY: "-----BEGIN PRIVATE KEY-----\nYWJjZGVmZ2g=\n-----END PRIVATE KEY-----" },
+        expectedCode: "service_account_key_pkcs8_invalid",
+        expectedStage: "service_account_key_import",
+      },
+    ];
+
+    for (const tc of failureCases) {
+      resetWorkerCachesForTest();
+      const res = await handleRequest(makeStatusRequest(), tc.env, {
+        fetchImpl: mockFetch,
+        nowMs: () => nowMs,
+      });
+      assert.equal(res.status, 503, `Expected 503 for ${tc.label}`);
+      const body = await res.json();
+      assert.equal(body.code, tc.expectedCode, `Code mismatch for ${tc.label}`);
+      assert.equal(body.stage, tc.expectedStage, `Stage mismatch for ${tc.label}`);
+    }
+
+    // 2. Google OAuth rejection produces 503 service_account_oauth_rejected
+    resetWorkerCachesForTest();
+    oauthStatus = 400;
+    oauthBody = { error: "invalid_grant", error_description: "Invalid JWT Signature." };
+    const oauthErrRes = await handleRequest(makeStatusRequest(), baseEnv, {
+      fetchImpl: mockFetch,
+      nowMs: () => nowMs,
+    });
+    assert.equal(oauthErrRes.status, 503);
+    const oauthErrBody = await oauthErrRes.json();
+    assert.equal(oauthErrBody.code, "service_account_oauth_rejected");
+    assert.equal(oauthErrBody.stage, "service_account_oauth_exchange");
+
+    // 3. Common copy-paste formatting variants succeed (200 ok)
+    oauthStatus = 200;
+    oauthBody = { access_token: "sa_access_token_secret_value", expires_in: 3600 };
+    const formattedVariants = [
+      {
+        label: "JSON private_key property snippet",
+        email: `"${saEmail}"`,
+        key: `"private_key": "${saPem.replace(/\n/g, "\\n")}\\n",`,
+      },
+      {
+        label: "env assignment prefix with double-escaped newlines",
+        email: `FIREBASE_SERVICE_ACCOUNT_EMAIL=${saEmail}`,
+        key: `FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY="${saPem.replace(/\n/g, "\\\\n")}"`,
+      },
+    ];
+    for (const variant of formattedVariants) {
+      resetWorkerCachesForTest();
+      const res = await handleRequest(
+        makeStatusRequest(),
+        {
+          ...baseEnv,
+          FIREBASE_SERVICE_ACCOUNT_EMAIL: variant.email,
+          FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY: variant.key,
+        },
+        { fetchImpl: mockFetch, nowMs: () => nowMs }
+      );
+      assert.equal(res.status, 200, `Expected 200 for ${variant.label}`);
+      const json = await res.json();
+      assert.equal(json.isOwner, true);
+      assert.equal(json.ownerConfigured, true);
+    }
+
+    // 4. Diagnostic logs record stage/code/status and NEVER leak secrets, tokens, emails, UIDs, or installation IDs
+    const diagEntries = capturedLogs
+      .map((line) => {
+        try {
+          return JSON.parse(line);
+        } catch {
+          return null;
+        }
+      })
+      .filter((entry) => entry?.tag === "vynoza_worker_diag");
+    assert.ok(diagEntries.length >= failureCases.length + 1);
+    const serializedLogs = capturedLogs.join("\n");
+    assert.ok(!serializedLogs.includes("BEGIN PRIVATE KEY"), "Logs must never include private key");
+    assert.ok(!serializedLogs.includes(idToken), "Logs must never include Firebase ID token");
+    assert.ok(!serializedLogs.includes("sa_access_token_secret_value"), "Logs must never include OAuth token");
+    assert.ok(!serializedLogs.includes(saEmail), "Logs must never include service account email");
+    assert.ok(!serializedLogs.includes(ownerUid), "Logs must never include UID");
+    assert.ok(!serializedLogs.includes(installationId), "Logs must never include installation ID");
+  } finally {
+    console.error = origError;
+    console.warn = origWarn;
+  }
+});
+
+test("Worker enforces one-time Admin setup with ADMIN_SETUP_PASSWORD, links permanent owner account to LIBRARY_OWNER_UID, permanently disables setup login, and keeps ordinary users denied", async () => {
+  resetWorkerCachesForTest();
+  const fixtures = await generateRsaTestFixtures();
+  const ownerUid = "vynoza_official_owner_uid_9";
+  const ordinaryUid = "ordinary_user_uid_42";
+  const setupPassword = "TempSetupPassword!2026";
+  const permanentEmail = "owner-admin@vynoza.app";
+  const permanentPassword = "PermanentOwnerPassword!99";
+  const saEmail = "firebase-adminsdk-setup@vynoza.iam.gserviceaccount.com";
+  const capturedLogs = [];
+  const origError = console.error;
+  const origWarn = console.warn;
+  console.error = (...args) => capturedLogs.push(args.map(String).join(" "));
+  console.warn = (...args) => capturedLogs.push(args.map(String).join(" "));
+
+  try {
+    let nowMs = 1_700_060_000_000;
+    const nowSec = Math.floor(nowMs / 1000);
+    const ownerJwt = await signFirebaseJwt(fixtures.firebasePrivateKey, ownerUid, nowSec);
+    const ordinaryJwt = await signFirebaseJwt(fixtures.firebasePrivateKey, ordinaryUid, nowSec);
+
+    let setupDoc = null;
+    let ownerAccountExists = true;
+    let failWithEmailExistsOnce = true;
+    const requestedScopes = [];
+    const identityMutations = [];
+
+    const mockFetch = async (url, init = {}) => {
+      const target = String(url);
+      if (target.includes("securetoken@system.gserviceaccount.com")) {
+        return new Response(JSON.stringify({ keys: [fixtures.firebasePublicJwk] }), { status: 200 });
+      }
+      if (target === "https://oauth2.googleapis.com/token") {
+        const params = new URLSearchParams(String(init.body || ""));
+        const assertion = params.get("assertion") || "";
+        const payload = JSON.parse(Buffer.from(decodeBase64UrlToBytes(assertion.split(".")[1])).toString("utf8"));
+        requestedScopes.push(payload.scope);
+        const token = payload.scope.includes("identitytoolkit") ? "sa_admin_setup_token" : "sa_default_token";
+        return new Response(JSON.stringify({ access_token: token, expires_in: 3600 }), { status: 200 });
+      }
+      if (target.includes("/documents/app_config/vynoza_admin_setup")) {
+        if ((init.method || "GET") === "GET") {
+          return setupDoc
+            ? new Response(JSON.stringify(setupDoc), { status: 200 })
+            : new Response(JSON.stringify({ error: { status: "NOT_FOUND" } }), { status: 404 });
+        }
+        if ((init.method || "GET") === "PATCH" && target.includes("currentDocument.exists=false")) {
+          const authHeader = String(init.headers?.authorization || "");
+          if (!authHeader.includes("sa_admin_setup_token")) {
+            return new Response(JSON.stringify({ error: { status: "PERMISSION_DENIED" } }), { status: 403 });
+          }
+          if (setupDoc) {
+            return new Response(JSON.stringify({ error: { status: "ALREADY_EXISTS" } }), { status: 409 });
+          }
+          const parsed = JSON.parse(String(init.body || "{}"));
+          setupDoc = {
+            name: `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/app_config/vynoza_admin_setup`,
+            fields: parsed.fields,
+          };
+          return new Response(JSON.stringify(setupDoc), { status: 200 });
+        }
+        return new Response(JSON.stringify({ error: { status: "PERMISSION_DENIED" } }), { status: 403 });
+      }
+      if (target.endsWith("/accounts:lookup")) {
+        const reqBody = JSON.parse(String(init.body || "{}"));
+        assert.deepEqual(reqBody.localId, [ownerUid]);
+        return new Response(
+          JSON.stringify({
+            users: ownerAccountExists ? [{ localId: ownerUid, email: "legacy-unusable@vynoza.app" }] : [],
+          }),
+          { status: 200 }
+        );
+      }
+      if (target.endsWith("/accounts:update") || target.endsWith("/accounts")) {
+        const reqBody = JSON.parse(String(init.body || "{}"));
+        identityMutations.push({ endpoint: target, body: reqBody });
+        if (failWithEmailExistsOnce) {
+          failWithEmailExistsOnce = false;
+          return new Response(JSON.stringify({ error: { code: 400, message: "EMAIL_EXISTS" } }), { status: 400 });
+        }
+        return new Response(
+          JSON.stringify({ localId: ownerUid, email: reqBody.email, emailVerified: true }),
+          { status: 200 }
+        );
+      }
+      if (target.includes(`/documents/users/${ownerUid}/sessions/inst_owner`)) {
+        return new Response(
+          JSON.stringify({
+            fields: {
+              userId: { stringValue: ownerUid },
+              revoked: { booleanValue: false },
+              expiresAt: { timestampValue: new Date(nowMs + 86_400_000).toISOString() },
+              authTimeSec: { integerValue: String(nowSec - 10) },
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (target.includes(`/documents/users/${ordinaryUid}/sessions/inst_user`)) {
+        return new Response(
+          JSON.stringify({
+            fields: {
+              userId: { stringValue: ordinaryUid },
+              revoked: { booleanValue: false },
+              expiresAt: { timestampValue: new Date(nowMs + 86_400_000).toISOString() },
+              authTimeSec: { integerValue: String(nowSec - 10) },
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ error: { status: "NOT_FOUND" } }), { status: 404 });
+    };
+
+    const env = {
+      FIREBASE_PROJECT_ID: PROJECT_ID,
+      FIRESTORE_DATABASE_ID: DATABASE_ID,
+      FIREBASE_SERVICE_ACCOUNT_EMAIL: saEmail,
+      FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY: fixtures.saPem,
+      LIBRARY_OWNER_UID: ownerUid,
+      ADMIN_SETUP_PASSWORD: setupPassword,
+      DB: createInMemoryD1(),
+    };
+
+    // 1. Setup status reports available before first-time completion
+    const statusBeforeRes = await handleRequest(
+      new Request("https://vynoza-push.workers.dev/music/admin/setup/status", { method: "POST" }),
+      env,
+      { fetchImpl: mockFetch, nowMs: () => nowMs }
+    );
+    assert.equal(statusBeforeRes.status, 200);
+    const statusBefore = await statusBeforeRes.json();
+    assert.equal(statusBefore.setupAvailable, true);
+    assert.equal(statusBefore.setupCompleted, false);
+    assert.equal(statusBefore.ownerConfigured, true);
+    assert.equal(statusBefore.setupConfigured, true);
+
+    // 2. Wrong username or wrong temp password is rejected; 5 failures trigger rate limiting
+    const badUsernameRes = await handleRequest(
+      new Request("https://vynoza-push.workers.dev/music/admin/setup/login", {
+        method: "POST",
+        headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.10" },
+        body: JSON.stringify({ username: "notadmin", password: setupPassword }),
+      }),
+      env,
+      { fetchImpl: mockFetch, nowMs: () => nowMs }
+    );
+    assert.equal(badUsernameRes.status, 401);
+    assert.equal((await badUsernameRes.json()).code, "invalid_setup_credentials");
+
+    for (let i = 0; i < 4; i += 1) {
+      const wrongPassRes = await handleRequest(
+        new Request("https://vynoza-push.workers.dev/music/admin/setup/login", {
+          method: "POST",
+          headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.10" },
+          body: JSON.stringify({ username: "admin", password: `wrong-${i}` }),
+        }),
+        env,
+        { fetchImpl: mockFetch, nowMs: () => nowMs }
+      );
+      assert.equal(wrongPassRes.status, 401);
+    }
+
+    const rateLimitedRes = await handleRequest(
+      new Request("https://vynoza-push.workers.dev/music/admin/setup/login", {
+        method: "POST",
+        headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.10" },
+        body: JSON.stringify({ username: "admin", password: setupPassword }),
+      }),
+      env,
+      { fetchImpl: mockFetch, nowMs: () => nowMs }
+    );
+    assert.equal(rateLimitedRes.status, 429);
+    assert.equal((await rateLimitedRes.json()).code, "setup_rate_limited");
+
+    // 3. Valid "admin" + ADMIN_SETUP_PASSWORD succeeds (from unblocked client / after window) and returns setupToken
+    const setupLoginRes = await handleRequest(
+      new Request("https://vynoza-push.workers.dev/music/admin/setup/login", {
+        method: "POST",
+        headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.11" },
+        body: JSON.stringify({ username: "admin", password: setupPassword }),
+      }),
+      env,
+      { fetchImpl: mockFetch, nowMs: () => nowMs }
+    );
+    assert.equal(setupLoginRes.status, 200);
+    const setupLoginBody = await setupLoginRes.json();
+    assert.equal(setupLoginBody.ok, true);
+    assert.equal(setupLoginBody.requiresPermanentAccountSetup, true);
+    assert.ok(typeof setupLoginBody.setupToken === "string" && setupLoginBody.setupToken.includes("."));
+
+    // 4. Forged token or ordinary user token cannot complete setup or alter LIBRARY_OWNER_UID
+    const forgedCompleteRes = await handleRequest(
+      new Request("https://vynoza-push.workers.dev/music/admin/setup/complete", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          setupToken: "forged.token",
+          email: "attacker@vynoza.app",
+          password: permanentPassword,
+          confirmPassword: permanentPassword,
+        }),
+      }),
+      env,
+      { fetchImpl: mockFetch, nowMs: () => nowMs }
+    );
+    assert.equal(forgedCompleteRes.status, 401);
+    assert.equal((await forgedCompleteRes.json()).code, "invalid_setup_token");
+
+    // 5. Validation & EMAIL_EXISTS conflict return controlled responses without consuming setup lock
+    const mismatchRes = await handleRequest(
+      new Request("https://vynoza-push.workers.dev/music/admin/setup/complete", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          setupToken: setupLoginBody.setupToken,
+          email: permanentEmail,
+          password: permanentPassword,
+          confirmPassword: "DifferentPassword!1",
+        }),
+      }),
+      env,
+      { fetchImpl: mockFetch, nowMs: () => nowMs }
+    );
+    assert.equal(mismatchRes.status, 400);
+    assert.equal((await mismatchRes.json()).code, "password_mismatch");
+
+    const emailConflictRes = await handleRequest(
+      new Request("https://vynoza-push.workers.dev/music/admin/setup/complete", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          setupToken: setupLoginBody.setupToken,
+          email: permanentEmail,
+          password: permanentPassword,
+          confirmPassword: permanentPassword,
+        }),
+      }),
+      env,
+      { fetchImpl: mockFetch, nowMs: () => nowMs }
+    );
+    assert.equal(emailConflictRes.status, 409);
+    assert.equal((await emailConflictRes.json()).code, "email_already_exists");
+    assert.equal(setupDoc, null);
+
+    // 6. Valid completion updates the existing official owner UID via Identity Toolkit and locks setup permanently
+    const completeRes = await handleRequest(
+      new Request("https://vynoza-push.workers.dev/music/admin/setup/complete", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          setupToken: setupLoginBody.setupToken,
+          email: permanentEmail,
+          password: permanentPassword,
+          confirmPassword: permanentPassword,
+        }),
+      }),
+      env,
+      { fetchImpl: mockFetch, nowMs: () => nowMs }
+    );
+    assert.equal(completeRes.status, 200);
+    const completeBody = await completeRes.json();
+    assert.equal(completeBody.setupCompleted, true);
+    assert.equal(completeBody.accountLinked, true);
+    assert.ok(requestedScopes.some((scope) => scope.includes("identitytoolkit")));
+    const lastMutation = identityMutations[identityMutations.length - 1];
+    assert.ok(lastMutation.endpoint.endsWith("/accounts:update"));
+    assert.equal(lastMutation.body.localId, ownerUid);
+    assert.equal(lastMutation.body.email, permanentEmail);
+    assert.equal(setupDoc?.fields?.completed?.booleanValue, true);
+    assert.equal(setupDoc?.fields?.setupDisabled?.booleanValue, true);
+
+    // 7. Reset Worker memory caches (simulating cold isolate) and confirm permanent disablement & replay rejection
+    resetWorkerCachesForTest();
+    const statusAfterRes = await handleRequest(
+      new Request("https://vynoza-push.workers.dev/music/admin/setup/status", { method: "POST" }),
+      env,
+      { fetchImpl: mockFetch, nowMs: () => nowMs }
+    );
+    assert.equal(statusAfterRes.status, 200);
+    const statusAfter = await statusAfterRes.json();
+    assert.equal(statusAfter.setupAvailable, false);
+    assert.equal(statusAfter.setupCompleted, true);
+
+    const oldCredsRejectedRes = await handleRequest(
+      new Request("https://vynoza-push.workers.dev/music/admin/setup/login", {
+        method: "POST",
+        headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.12" },
+        body: JSON.stringify({ username: "admin", password: setupPassword }),
+      }),
+      env,
+      { fetchImpl: mockFetch, nowMs: () => nowMs }
+    );
+    assert.equal(oldCredsRejectedRes.status, 403);
+    assert.equal((await oldCredsRejectedRes.json()).code, "admin_setup_completed");
+
+    const replayRejectedRes = await handleRequest(
+      new Request("https://vynoza-push.workers.dev/music/admin/setup/complete", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          setupToken: setupLoginBody.setupToken,
+          email: "hijack@vynoza.app",
+          password: permanentPassword,
+          confirmPassword: permanentPassword,
+        }),
+      }),
+      env,
+      { fetchImpl: mockFetch, nowMs: () => nowMs }
+    );
+    assert.equal(replayRejectedRes.status, 403);
+    assert.equal((await replayRejectedRes.json()).code, "admin_setup_completed");
+
+    // 8. Also verify missing owner auth user path creates account strictly with localId = LIBRARY_OWNER_UID
+    resetWorkerCachesForTest();
+    setupDoc = null;
+    ownerAccountExists = false;
+    const secondLoginRes = await handleRequest(
+      new Request("https://vynoza-push.workers.dev/music/admin/setup/login", {
+        method: "POST",
+        headers: { "content-type": "application/json", "cf-connecting-ip": "203.0.113.13" },
+        body: JSON.stringify({ username: "admin", password: setupPassword }),
+      }),
+      env,
+      { fetchImpl: mockFetch, nowMs: () => nowMs }
+    );
+    const secondLoginBody = await secondLoginRes.json();
+    const createAccountRes = await handleRequest(
+      new Request("https://vynoza-push.workers.dev/music/admin/setup/complete", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          setupToken: secondLoginBody.setupToken,
+          email: permanentEmail,
+          password: permanentPassword,
+          confirmPassword: permanentPassword,
+        }),
+      }),
+      env,
+      { fetchImpl: mockFetch, nowMs: () => nowMs }
+    );
+    assert.equal(createAccountRes.status, 200);
+    const createMutation = identityMutations[identityMutations.length - 1];
+    assert.ok(createMutation.endpoint.endsWith("/accounts"));
+    assert.equal(createMutation.body.localId, ownerUid);
+
+    // 9. Owner passes /music/admin/status while ordinary users remain strictly denied
+    const ownerStatusRes = await handleRequest(
+      new Request("https://vynoza-push.workers.dev/music/admin/status", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${ownerJwt}`,
+          "x-vynoza-installation-id": "inst_owner",
+        },
+      }),
+      env,
+      { fetchImpl: mockFetch, nowMs: () => nowMs }
+    );
+    assert.equal(ownerStatusRes.status, 200);
+    assert.equal((await ownerStatusRes.json()).isOwner, true);
+
+    const ordinaryStatusRes = await handleRequest(
+      new Request("https://vynoza-push.workers.dev/music/admin/status", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${ordinaryJwt}`,
+          "x-vynoza-installation-id": "inst_user",
+        },
+      }),
+      env,
+      { fetchImpl: mockFetch, nowMs: () => nowMs }
+    );
+    assert.equal(ordinaryStatusRes.status, 200);
+    assert.equal((await ordinaryStatusRes.json()).isOwner, false);
+
+    // 10. Diagnostic logs never leak passwords, setup tokens, emails, UIDs, or keys
+    const serializedLogs = capturedLogs.join("\n");
+    assert.ok(!serializedLogs.includes(setupPassword));
+    assert.ok(!serializedLogs.includes(permanentPassword));
+    assert.ok(!serializedLogs.includes(permanentEmail));
+    assert.ok(!serializedLogs.includes(setupLoginBody.setupToken));
+    assert.ok(!serializedLogs.includes(ownerUid));
+    assert.ok(!serializedLogs.includes("BEGIN PRIVATE KEY"));
+  } finally {
+    console.error = origError;
+    console.warn = origWarn;
+  }
+});
+
+test("Worker private key parsing handles PKCS#8 PEM, escaped newlines, JSON snippets, rejects malformed/invalid Base64 cleanly, and verifies upload-signature + full upload flow", async () => {
+  resetWorkerCachesForTest();
+  const fixtures = await generateRsaTestFixtures();
+  const expectedPkcs8 = pemToPkcs8Bytes(fixtures.saPem);
+
+  // 1. Valid unencrypted PKCS#8 PEM & escaped-newline / JSON-serialization variants
+  const escapedSingle = fixtures.saPem.replace(/\n/g, "\\n");
+  const escapedDouble = fixtures.saPem.replace(/\n/g, "\\\\n");
+  const escapedTriple = fixtures.saPem.replace(/\n/g, "\\\\\\n");
+  const crlfPem = fixtures.saPem.replace(/\n/g, "\r\n");
+  const escapedCrlf = fixtures.saPem.replace(/\n/g, "\\r\\n");
+  const jsonEscapedSlashAndPad = fixtures.saPem
+    .replace(/\n/g, "\\n")
+    .replace(/\//g, "\\/")
+    .replace(/=/g, "\\u003d");
+  const nestedSmartQuoted = `\uFEFF“"${escapedSingle}\\n"”,\u200B`;
+  const partialJsonSnippet = `"private_key_id": "abc123", "private_key": "${jsonEscapedSlashAndPad}",`;
+  const trailingCommaJson = `{ "type": "service_account", "private_key": "${escapedSingle}", }`;
+  const singleLinePem = fixtures.saPem.replace(/\n/g, "");
+  const base64WrappedJson = Buffer.from(
+    JSON.stringify({ type: "service_account", private_key: fixtures.saPem }),
+    "utf8"
+  )
+    .toString("base64")
+    .replace(/=+$/, "");
+
+  for (const [label, variant] of [
+    ["standard LF PKCS#8 PEM", fixtures.saPem],
+    ["CRLF PKCS#8 PEM", crlfPem],
+    ["single-line PKCS#8 PEM", singleLinePem],
+    ["escaped \\n", escapedSingle],
+    ["double-escaped \\\\n", escapedDouble],
+    ["triple-escaped \\\\\\n", escapedTriple],
+    ["escaped \\r\\n", escapedCrlf],
+    ["JSON-escaped \\/ and \\u003d", `"${jsonEscapedSlashAndPad}"`],
+    ["BOM + smart/nested quotes + zero-width space", nestedSmartQuoted],
+    ["partial JSON snippet", partialJsonSnippet],
+    ["JSON object with trailing comma", trailingCommaJson],
+    ["Base64-wrapped service-account JSON", base64WrappedJson],
+  ]) {
+    assert.deepEqual(pemToPkcs8Bytes(variant), expectedPkcs8, `Failed to normalize PEM variant: ${label}`);
+  }
+
+  // 2. Malformed keys & invalid Base64 cases produce typed ServiceAccountConfigError codes
+  const malformedCases = [
+    ["empty string", "   ", "service_account_key_missing"],
+    ["empty PEM body", "-----BEGIN PRIVATE KEY-----\n   \n-----END PRIVATE KEY-----", "service_account_key_invalid_base64"],
+    ["missing END marker", "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg==", "service_account_key_truncated"],
+    ["missing BEGIN marker", "MIIEvQIBADANBg==\n-----END PRIVATE KEY-----", "service_account_key_truncated"],
+    [
+      "swapped END and BEGIN markers",
+      "-----END PRIVATE KEY-----\nMIIEvQIBADANBg==\n-----BEGIN PRIVATE KEY-----",
+      "service_account_key_truncated",
+    ],
+    [
+      "unsupported PUBLIC KEY PEM",
+      "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END PUBLIC KEY-----",
+      "service_account_key_unsupported_pem",
+    ],
+    [
+      "unsupported EC PRIVATE KEY PEM",
+      "-----BEGIN EC PRIVATE KEY-----\nMHQCAQEE\n-----END EC PRIVATE KEY-----",
+      "service_account_key_unsupported_pem",
+    ],
+    [
+      "invalid Base64 characters inside PEM (*)",
+      "-----BEGIN PRIVATE KEY-----\nMIIEvQIB*DANBg==\n-----END PRIVATE KEY-----",
+      "service_account_key_invalid_base64",
+    ],
+    [
+      "Base64URL dashes/underscores inside PEM body",
+      "-----BEGIN PRIVATE KEY-----\nMIIEvQ-B_DANBg==\n-----END PRIVATE KEY-----",
+      "service_account_key_invalid_base64",
+    ],
+    [
+      "mid-body Base64 padding =",
+      "-----BEGIN PRIVATE KEY-----\nMIIE=vQIBADANBg==\n-----END PRIVATE KEY-----",
+      "service_account_key_invalid_base64",
+    ],
+    [
+      "impossible Base64 length mod 4 === 1",
+      "-----BEGIN PRIVATE KEY-----\nABCDE\n-----END PRIVATE KEY-----",
+      "service_account_key_invalid_base64",
+    ],
+    ["invalid JSON wrapper", "{not-valid-json", "service_account_key_json_invalid"],
+  ];
+
+  for (const [label, badPem, expectedCode] of malformedCases) {
+    assert.throws(
+      () => pemToPkcs8Bytes(badPem),
+      (err) => err?.code === expectedCode,
+      `Expected ${expectedCode} for malformed PEM case: ${label}`
+    );
+  }
+
+  // 3. End-to-end /music/admin/upload-signature -> Cloudinary upload check -> /tracks/save -> /tracks/list
+  //    using escaped '\n' secret and real RS256 cryptographic verification of the OAuth JWT assertion
+  const ownerUid = "owner_uid_upload_test";
+  const ordinaryUid = "ordinary_user_upload_test";
+  const nowMs = 1_760_000_000_000;
+  const nowSec = Math.floor(nowMs / 1000);
+  const ownerJwt = await signFirebaseJwt(fixtures.firebasePrivateKey, ownerUid, nowSec);
+  const ordinaryJwt = await signFirebaseJwt(fixtures.firebasePrivateKey, ordinaryUid, nowSec);
+  const savedTracks = new Map();
+  let verifiedOAuthAssertions = 0;
+
+  const sha256Fake = "a1b2c3d4e5f6".repeat(5) + "abcd";
+  const expectedTrackId = `vyz_${sha256Fake.slice(0, 24)}`;
+
+  const mockFetch = async (url, init = {}) => {
+    const target = String(url);
+    if (target.includes("service_accounts/v1/jwk")) {
+      return new Response(JSON.stringify({ keys: [fixtures.firebasePublicJwk] }), { status: 200 });
+    }
+    if (target === "https://oauth2.googleapis.com/token") {
+      const params = new URLSearchParams(String(init.body || ""));
+      assert.equal(params.get("grant_type"), "urn:ietf:params:oauth:grant-type:jwt-bearer");
+      const assertion = params.get("assertion") || "";
+      const parts = assertion.split(".");
+      assert.equal(parts.length, 3);
+      const header = JSON.parse(Buffer.from(decodeBase64UrlToBytes(parts[0])).toString("utf8"));
+      const claims = JSON.parse(Buffer.from(decodeBase64UrlToBytes(parts[1])).toString("utf8"));
+      assert.equal(header.alg, "RS256");
+      assert.equal(claims.iss, "vynoza-push-worker@gen-lang-client-0304923032.iam.gserviceaccount.com");
+      assert.equal(claims.aud, "https://oauth2.googleapis.com/token");
+      const sigOk = await crypto.subtle.verify(
+        "RSASSA-PKCS1-v1_5",
+        fixtures.saPublicKey,
+        decodeBase64UrlToBytes(parts[2]),
+        new TextEncoder().encode(`${parts[0]}.${parts[1]}`)
+      );
+      assert.equal(sigOk, true, "Service-account OAuth JWT assertion signature must verify cryptographically");
+      verifiedOAuthAssertions += 1;
+      return new Response(JSON.stringify({ access_token: "verified_sa_oauth_tok", expires_in: 3600 }), {
+        status: 200,
+      });
+    }
+    if (target.includes(`/documents/users/${ownerUid}/sessions/inst_owner_up`)) {
+      return new Response(
+        JSON.stringify({
+          fields: {
+            userId: { stringValue: ownerUid },
+            revoked: { booleanValue: false },
+            expiresAt: { timestampValue: new Date(nowMs + 86_400_000).toISOString() },
+            authTimeSec: { integerValue: String(nowSec - 10) },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (target.includes(`/documents/users/${ordinaryUid}/sessions/inst_user_up`)) {
+      return new Response(
+        JSON.stringify({
+          fields: {
+            userId: { stringValue: ordinaryUid },
+            revoked: { booleanValue: false },
+            expiresAt: { timestampValue: new Date(nowMs + 86_400_000).toISOString() },
+            authTimeSec: { integerValue: String(nowSec - 10) },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (target.includes(":runQuery")) {
+      return new Response(JSON.stringify([]), { status: 200 });
+    }
+    if (target.includes("/documents/music_tracks?")) {
+      return new Response(JSON.stringify({ documents: Array.from(savedTracks.values()) }), { status: 200 });
+    }
+    const trackMatch = target.match(/\/documents\/music_tracks\/([^/?]+)/);
+    if (trackMatch) {
+      const tid = decodeURIComponent(trackMatch[1]);
+      if ((init.method || "GET") === "GET") {
+        const doc = savedTracks.get(tid);
+        return doc
+          ? new Response(JSON.stringify(doc), { status: 200 })
+          : new Response(JSON.stringify({ error: { status: "NOT_FOUND" } }), { status: 404 });
+      }
+      if (init.method === "PATCH") {
+        const parsed = JSON.parse(String(init.body || "{}"));
+        const doc = {
+          name: `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/music_tracks/${tid}`,
+          fields: parsed.fields,
+        };
+        savedTracks.set(tid, doc);
+        return new Response(JSON.stringify(doc), { status: 200 });
+      }
+    }
+    return new Response("Not found", { status: 404 });
+  };
+
+  const env = {
+    FIREBASE_PROJECT_ID: PROJECT_ID,
+    FIRESTORE_DATABASE_ID: DATABASE_ID,
+    FIREBASE_SERVICE_ACCOUNT_EMAIL: "vynoza-push-worker@gen-lang-client-0304923032.iam.gserviceaccount.com",
+    FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY: `"${escapedSingle}\\n"`,
+    CLOUDINARY_CLOUD_NAME: "idkq3e9l",
+    CLOUDINARY_API_KEY: "cloud_api_key_test",
+    CLOUDINARY_API_SECRET: "cloud_api_secret_test",
+    LIBRARY_OWNER_UID: ownerUid,
+  };
+
+  // Unauthenticated caller -> 401
+  const unauthSigRes = await handleRequest(
+    new Request("https://vynoza-push.workers.dev/music/admin/upload-signature", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ publicId: expectedTrackId }),
+    }),
+    env,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(unauthSigRes.status, 401);
+
+  // Ordinary authenticated user -> 403 (server-side owner check preserved)
+  const ordinarySigRes = await handleRequest(
+    new Request("https://vynoza-push.workers.dev/music/admin/upload-signature", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ordinaryJwt}`,
+        "x-vynoza-installation-id": "inst_user_up",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ publicId: expectedTrackId }),
+    }),
+    env,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(ordinarySigRes.status, 403);
+  assert.equal((await ordinarySigRes.json()).code, "music_admin_forbidden");
+  assert.equal(verifiedOAuthAssertions, 1);
+
+  // Authorized owner gets valid upload-signature
+  const sigRes = await handleRequest(
+    new Request("https://vynoza-push.workers.dev/music/admin/upload-signature", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ownerJwt}`,
+        "x-vynoza-installation-id": "inst_owner_up",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ publicId: expectedTrackId }),
+    }),
+    env,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(sigRes.status, 200);
+  const sigBody = await sigRes.json();
+  assert.equal(sigBody.signed, true);
+  assert.equal(sigBody.cloudName, "idkq3e9l");
+  assert.equal(sigBody.folder, "vynoza/music");
+  assert.equal(sigBody.publicId, expectedTrackId);
+  assert.equal(sigBody.overwrite, "false");
+  assert.equal(sigBody.resourceType, "video");
+  assert.equal(sigBody.uploadEndpoint, "https://api.cloudinary.com/v1_1/idkq3e9l/video/upload");
+
+  // Verify Cloudinary SHA-1 signature matches expected canonical sorted parameters
+  const expectedToSign =
+    `allowed_formats=${sigBody.allowedFormats}&folder=${sigBody.folder}&overwrite=${sigBody.overwrite}` +
+    `&public_id=${sigBody.publicId}&timestamp=${sigBody.timestamp}cloud_api_secret_test`;
+  const expectedDigest = Buffer.from(
+    await crypto.subtle.digest("SHA-1", new TextEncoder().encode(expectedToSign))
+  ).toString("hex");
+  assert.equal(sigBody.signature, expectedDigest);
+
+  // Complete upload flow: save track metadata -> list tracks
+  const streamUrl = `https://res.cloudinary.com/idkq3e9l/video/upload/v1760000000/vynoza/music/${expectedTrackId}.mp3`;
+  const saveRes = await handleRequest(
+    new Request("https://vynoza-push.workers.dev/music/admin/tracks/save", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ownerJwt}`,
+        "x-vynoza-installation-id": "inst_owner_up",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        trackId: expectedTrackId,
+        title: "Midnight Pulse",
+        artistName: "VYNOZA Sound",
+        genre: "Electronic",
+        durationSeconds: 120,
+        fileSizeBytes: 2_400_000,
+        mimeType: "audio/mpeg",
+        sha256: sha256Fake,
+        streamUrl,
+        cloudinaryPublicId: `vynoza/music/${expectedTrackId}`,
+        published: true,
+      }),
+    }),
+    env,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(saveRes.status, 200);
+  const saveBody = await saveRes.json();
+  assert.equal(saveBody.ok, true);
+  assert.equal(saveBody.track.trackId, expectedTrackId);
+
+  const listRes = await handleRequest(
+    new Request("https://vynoza-push.workers.dev/music/admin/tracks/list", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ownerJwt}`,
+        "x-vynoza-installation-id": "inst_owner_up",
+      },
+    }),
+    env,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(listRes.status, 200);
+  const listBody = await listRes.json();
+  assert.equal(listBody.tracks.length, 1);
+  assert.equal(listBody.tracks[0].trackId, expectedTrackId);
+  assert.equal(listBody.tracks[0].streamUrl, streamUrl);
+});
+
+
+
 
 
