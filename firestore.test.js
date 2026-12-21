@@ -40,11 +40,76 @@ beforeEach(async () => {
   }
 });
 
-test("Unauthenticated users cannot read or write any collection", async () => {
+test("Unauthenticated guests can read only public non-private content and cannot write any collection", async () => {
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    const now = new Date(Date.now() - 10000);
+    await db.collection("users").doc(ALICE_UID).set({
+      userId: ALICE_UID,
+      email: "alice@vynoza.app",
+      accountTier: "standard",
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.collection("users_public").doc(ALICE_UID).set({
+      userId: ALICE_UID,
+      username: "alice_pub",
+      displayName: "Alice Public",
+      bio: "",
+      discoverable: true,
+      privateAccount: false,
+      followersCount: 0,
+      followingCount: 0,
+      videosCount: 1,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.collection("videos").doc("vid_guest_pub").set({
+      authorId: ALICE_UID,
+      authorUsername: "alice_pub",
+      caption: "Public clip",
+      visibility: "public",
+      status: "ready",
+      likesCount: 0,
+      commentsCount: 0,
+      sharesCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.collection("videos").doc("vid_guest_priv").set({
+      authorId: ALICE_UID,
+      authorUsername: "alice_pub",
+      caption: "Private clip",
+      visibility: "private",
+      status: "ready",
+      likesCount: 0,
+      commentsCount: 0,
+      sharesCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
+  });
+
   const unauthDb = testEnv.unauthenticatedContext().firestore();
+  // Allowed: discoverable non-private public profiles and author-pinned public videos
+  await assertSucceeds(
+    unauthDb
+      .collection("users_public")
+      .where("discoverable", "==", true)
+      .where("privateAccount", "==", false)
+      .get()
+  );
+  await assertSucceeds(
+    unauthDb
+      .collection("videos")
+      .where("authorId", "==", ALICE_UID)
+      .where("visibility", "==", "public")
+      .get()
+  );
+  // Denied: private PII, unpinned videos list, private videos, and all writes
   await assertFails(unauthDb.collection("users").doc(ALICE_UID).get());
-  await assertFails(unauthDb.collection("users_public").where("discoverable", "==", true).get());
   await assertFails(unauthDb.collection("videos").where("visibility", "==", "public").get());
+  await assertFails(unauthDb.collection("videos").doc("vid_guest_priv").get());
   await assertFails(
     unauthDb.collection("users_public").doc(ALICE_UID).set({
       userId: ALICE_UID,
@@ -2791,3 +2856,241 @@ test("VYNOZA Music Library (/music_tracks & /library_admins): public published r
 
   await assertSucceeds(ownerDb.collection("music_tracks").doc("vyz_owner_new").delete());
 });
+
+test("v1.0.17 regression: guest and signed-in Profile, Home/Community/Following, Public Profile, and Notifications queries", async () => {
+  const CARA_UID = "user_cara_v1017";
+  const DAVE_UID = "user_dave_v1017";
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    const now = new Date(Date.now() - 10000);
+    await db.collection("users").doc(ALICE_UID).set({
+      userId: ALICE_UID,
+      email: "alice@vynoza.app",
+      accountTier: "standard",
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.collection("users_public").doc(ALICE_UID).set({
+      userId: ALICE_UID,
+      username: "alice_v",
+      displayName: "Alice",
+      bio: "Public creator",
+      discoverable: true,
+      privateAccount: false,
+      showFollowersList: true,
+      showFollowingList: true,
+      followersCount: 1,
+      followingCount: 0,
+      videosCount: 3,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.collection("users_public").doc(CARA_UID).set({
+      userId: CARA_UID,
+      username: "cara_priv",
+      displayName: "Cara Private",
+      bio: "",
+      discoverable: false,
+      privateAccount: true,
+      showFollowersList: false,
+      showFollowingList: false,
+      followersCount: 1,
+      followingCount: 0,
+      videosCount: 2,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.collection("users").doc(CARA_UID).collection("followers").doc(BOB_UID).set({
+      followerId: BOB_UID,
+      targetUserId: CARA_UID,
+      followerUsername: "bob_v",
+      createdAt: now,
+    });
+    await db.collection("users").doc(BOB_UID).collection("following").doc(CARA_UID).set({
+      followerId: BOB_UID,
+      targetUserId: CARA_UID,
+      targetUsername: "cara_priv",
+      createdAt: now,
+    });
+    await db.collection("users").doc(ALICE_UID).collection("blocked").doc(DAVE_UID).set({
+      blockedUserId: DAVE_UID,
+      blockedUsername: "dave_blk",
+      blockedDisplayName: "Dave",
+      createdAt: now,
+    });
+    await db.collection("videos").doc("v_alice_pub").set({
+      authorId: ALICE_UID,
+      authorUsername: "alice_v",
+      caption: "Community showcase",
+      visibility: "public",
+      status: "ready",
+      likesCount: 0,
+      commentsCount: 0,
+      sharesCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.collection("videos").doc("v_alice_fol").set({
+      authorId: ALICE_UID,
+      authorUsername: "alice_v",
+      caption: "Followers only",
+      visibility: "followers",
+      status: "ready",
+      likesCount: 0,
+      commentsCount: 0,
+      sharesCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.collection("videos").doc("v_alice_priv").set({
+      authorId: ALICE_UID,
+      authorUsername: "alice_v",
+      caption: "Private draft",
+      visibility: "private",
+      status: "ready",
+      likesCount: 0,
+      commentsCount: 0,
+      sharesCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.collection("videos").doc("v_alice_mod").set({
+      authorId: ALICE_UID,
+      authorUsername: "alice_v",
+      caption: "Hidden by moderation",
+      visibility: "private",
+      moderationHidden: true,
+      status: "ready",
+      likesCount: 0,
+      commentsCount: 0,
+      sharesCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.collection("videos").doc("v_cara_pub").set({
+      authorId: CARA_UID,
+      authorUsername: "cara_priv",
+      caption: "Cara public clip",
+      visibility: "public",
+      status: "ready",
+      likesCount: 0,
+      commentsCount: 0,
+      sharesCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.collection("videos").doc("v_cara_fol").set({
+      authorId: CARA_UID,
+      authorUsername: "cara_priv",
+      caption: "Cara followers clip",
+      visibility: "followers",
+      status: "ready",
+      likesCount: 0,
+      commentsCount: 0,
+      sharesCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
+  });
+
+  const guestDb = testEnv.unauthenticatedContext().firestore();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const daveDb = testEnv.authenticatedContext(DAVE_UID).firestore();
+
+  // Guest: Discover creators + per-author public videos + public profile succeed
+  const guestCreators = await assertSucceeds(
+    guestDb
+      .collection("users_public")
+      .where("discoverable", "==", true)
+      .where("privateAccount", "==", false)
+      .limit(20)
+      .get()
+  );
+  if (guestCreators.docs.length !== 1 || guestCreators.docs[0].id !== ALICE_UID) {
+    throw new Error(`Expected only public creator ${ALICE_UID}, got ${guestCreators.docs.map((d) => d.id)}`);
+  }
+  await assertSucceeds(guestDb.collection("users_public").doc(ALICE_UID).get());
+  const guestAliceVids = await assertSucceeds(
+    guestDb
+      .collection("videos")
+      .where("authorId", "==", ALICE_UID)
+      .where("visibility", "==", "public")
+      .get()
+  );
+  if (guestAliceVids.docs.length !== 1 || guestAliceVids.docs[0].id !== "v_alice_pub") {
+    throw new Error(`Expected only v_alice_pub for guest, got ${guestAliceVids.docs.map((d) => d.id)}`);
+  }
+
+  // Guest privacy denials
+  await assertFails(guestDb.collection("users").doc(ALICE_UID).get());
+  await assertFails(guestDb.collection("users_public").doc(CARA_UID).get());
+  await assertFails(guestDb.collection("videos").where("visibility", "==", "public").get());
+  await assertFails(
+    guestDb.collection("videos").where("authorId", "==", CARA_UID).where("visibility", "==", "public").get()
+  );
+  await assertFails(guestDb.collection("videos").doc("v_alice_fol").get());
+  await assertFails(guestDb.collection("videos").doc("v_alice_priv").get());
+  await assertFails(guestDb.collection("videos").doc("v_alice_mod").get());
+  await assertFails(guestDb.collection("users").doc(ALICE_UID).collection("followers").get());
+
+  // Signed-in owner ProfileViewModel + Notifications queries succeed (no Null value error on list)
+  await assertSucceeds(aliceDb.collection("users_public").doc(ALICE_UID).get());
+  await assertSucceeds(aliceDb.collection("users").doc(ALICE_UID).collection("followers").get());
+  await assertSucceeds(aliceDb.collection("users").doc(ALICE_UID).collection("following").get());
+  await assertSucceeds(aliceDb.collection("users").doc(ALICE_UID).collection("blocked").get());
+  await assertSucceeds(aliceDb.collection("users").doc(ALICE_UID).collection("liked_videos").get());
+  await assertSucceeds(aliceDb.collection("users").doc(ALICE_UID).collection("saved_videos").get());
+  await assertSucceeds(aliceDb.collection("users").doc(ALICE_UID).collection("notifications").get());
+  const aliceOwnVids = await assertSucceeds(
+    aliceDb.collection("videos").where("authorId", "==", ALICE_UID).limit(50).get()
+  );
+  if (aliceOwnVids.docs.length !== 4) {
+    throw new Error(`Expected owner to list all 4 own videos, got ${aliceOwnVids.docs.length}`);
+  }
+
+  // Signed-in viewer (Bob): public creator feed + followed private creator feed + followers-only exclusive posts
+  const bobAliceVids = await assertSucceeds(
+    bobDb
+      .collection("videos")
+      .where("authorId", "==", ALICE_UID)
+      .where("visibility", "==", "public")
+      .get()
+  );
+  if (bobAliceVids.docs.length !== 1 || bobAliceVids.docs[0].id !== "v_alice_pub") {
+    throw new Error(`Expected only v_alice_pub for Bob, got ${bobAliceVids.docs.map((d) => d.id)}`);
+  }
+  const bobCaraVids = await assertSucceeds(
+    bobDb
+      .collection("videos")
+      .where("authorId", "==", CARA_UID)
+      .where("visibility", "in", ["public", "followers"])
+      .get()
+  );
+  if (bobCaraVids.docs.length !== 2) {
+    throw new Error(`Expected 2 visible videos for follower Bob, got ${bobCaraVids.docs.length}`);
+  }
+  const bobCaraExclusive = await assertSucceeds(
+    bobDb
+      .collection("videos")
+      .where("authorId", "==", CARA_UID)
+      .where("visibility", "==", "followers")
+      .get()
+  );
+  if (bobCaraExclusive.docs.length !== 1 || bobCaraExclusive.docs[0].id !== "v_cara_fol") {
+    throw new Error(`Expected only v_cara_fol, got ${bobCaraExclusive.docs.map((d) => d.id)}`);
+  }
+
+  // Signed-in privacy denials (unfiltered, moderationHidden, blocked, non-follower private)
+  await assertFails(bobDb.collection("videos").where("authorId", "==", ALICE_UID).get());
+  await assertFails(bobDb.collection("videos").doc("v_alice_mod").get());
+  await assertFails(daveDb.collection("users_public").doc(ALICE_UID).get());
+  await assertFails(
+    daveDb.collection("videos").where("authorId", "==", ALICE_UID).where("visibility", "==", "public").get()
+  );
+  await assertFails(
+    daveDb.collection("videos").where("authorId", "==", CARA_UID).where("visibility", "==", "public").get()
+  );
+});
+

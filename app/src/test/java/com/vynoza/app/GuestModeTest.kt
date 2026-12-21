@@ -379,6 +379,25 @@ class GuestModeTest {
     assertEquals(0, videoRepo.deleteCommentCalls)
   }
 
+  @Test
+  fun `guest public profile never marks matching id as own profile`() = runBlocking {
+    val userRepo = TrackingUserRepo(listOf(publicCreator))
+    val videoRepo = TrackingVideoRepo(listOf(publicVideo))
+    val publicProfileVm =
+      PublicProfileViewModel(
+        userRepository = userRepo,
+        videoRepository = videoRepo,
+        targetUserId = "creator_1",
+        currentUserId = "creator_1",
+        isGuest = true,
+      )
+    val job = launch { publicProfileVm.publicProfileState.collect {} }
+    val loaded = publicProfileVm.publicProfileState.first { it is UiState.Success } as UiState.Success
+    assertFalse(loaded.data.isOwnProfile)
+    assertEquals(1, loaded.data.videos.size)
+    job.cancel()
+  }
+
   private class TrackingUserRepo(
     creators: List<UserPublicProfile>,
   ) : VynozaUserSource {

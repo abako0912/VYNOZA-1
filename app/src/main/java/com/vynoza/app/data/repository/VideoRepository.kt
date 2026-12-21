@@ -16,6 +16,7 @@ import com.vynoza.app.R
 import com.vynoza.app.core.error.OperationType
 import com.vynoza.app.core.error.handleFirestoreError
 import com.vynoza.app.core.model.PostVisibility
+import com.vynoza.app.core.model.UserPublicProfile
 import com.vynoza.app.core.model.VideoComment
 import com.vynoza.app.core.model.VideoPost
 import com.vynoza.app.data.preferences.VynozaPreferencesProvider
@@ -181,20 +182,22 @@ class VideoRepository(
     val uid = currentUserIdProvider()
     if (uid == null) {
       emitAll(
-        db.collection("videos")
-          .whereEqualTo("visibility", "public")
-          .limit((INITIAL_PER_AUTHOR_VIDEOS_LIMIT * 3).coerceAtMost(INITIAL_FEED_CAP.toLong()))
+        db.collection("users_public")
+          .whereEqualTo("discoverable", true)
+          .whereEqualTo("privateAccount", false)
+          .limit(INITIAL_AUTHORS_WINDOW_LIMIT.toLong())
           .snapshots()
           .map { snapshot ->
             snapshot
               .toObjects(
-                VideoPost::class.java,
+                UserPublicProfile::class.java,
                 DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
               )
-              .filter { !it.moderationHidden && it.visibility == PostVisibility.EVERYONE.wireValue }
-              .distinctBy { it.id }
-              .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
-              .take(INITIAL_FEED_CAP)
+              .filter { it.discoverable && !it.privateAccount }
+              .mapNotNull { profile ->
+                profile.userId.ifBlank { profile.id }.trim().takeIf { it.isNotEmpty() }
+              }
+              .distinct()
           }
           .catch { error ->
             val firestoreError =
@@ -205,6 +208,49 @@ class VideoRepository(
               currentCoroutineContext().ensureActive()
             }
             emit(emptyList())
+          }
+          .flatMapLatest { authorIds ->
+            if (authorIds.isEmpty()) {
+              flowOf(emptyList())
+            } else {
+              val perAuthorFlows =
+                authorIds.map { authorId ->
+                  db.collection("videos")
+                    .whereEqualTo("authorId", authorId)
+                    .whereEqualTo("visibility", "public")
+                    .limit(INITIAL_PER_AUTHOR_VIDEOS_LIMIT)
+                    .snapshots()
+                    .map { snapshot ->
+                      snapshot
+                        .toObjects(
+                          VideoPost::class.java,
+                          DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+                        )
+                        .filter {
+                          !it.moderationHidden && it.visibility == PostVisibility.EVERYONE.wireValue
+                        }
+                    }
+                    .catch { error ->
+                      val firestoreError =
+                        generateSequence(error) { it.cause }
+                          .filterIsInstance<FirebaseFirestoreException>()
+                          .firstOrNull()
+                      if (firestoreError == null && error is CancellationException) {
+                        currentCoroutineContext().ensureActive()
+                      }
+                      emit(emptyList())
+                    }
+                }
+              combine(perAuthorFlows) { creatorLists ->
+                creatorLists
+                  .asSequence()
+                  .flatMap { it.asSequence() }
+                  .distinctBy { it.id }
+                  .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
+                  .take(INITIAL_FEED_CAP)
+                  .toList()
+              }
+            }
           }
       )
       return@flow

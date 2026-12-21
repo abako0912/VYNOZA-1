@@ -255,7 +255,7 @@ class PublicProfileViewModel(
         UiState.Error("This creator profile is unavailable.")
       } else {
         val (videos, activeLimit) = videosAndLimit
-        val isOwnProfile = targetUserId == currentUserId
+        val isOwnProfile = !isGuest && targetUserId == currentUserId
         val blockedIds = blockedUsers.mapTo(mutableSetOf()) { it.blockedUserId }
         val isBlocked = !isOwnProfile && targetUserId in blockedIds
         val persistedFollowing = !isBlocked && followingEdges.any { it.targetUserId == targetUserId }

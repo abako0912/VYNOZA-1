@@ -57,19 +57,23 @@ service cloud.firestore {
     }
 
     function canViewFollowersList(targetId) {
-      return isOwner(targetId) ||
-             (!isBlockedBetween(targetId, request.auth.uid) &&
-              (!isPrivateAccountAuthor(targetId) || isFollowerOf(targetId, request.auth.uid)) &&
-              (!exists(/databases/$(database)/documents/users_public/$(targetId)) ||
-               get(/databases/$(database)/documents/users_public/$(targetId)).data.get('showFollowersList', true) == true));
+      return isSignedIn() && (
+               isOwner(targetId) ||
+               (!isBlockedBetween(targetId, request.auth.uid) &&
+                (!isPrivateAccountAuthor(targetId) || isFollowerOf(targetId, request.auth.uid)) &&
+                (!exists(/databases/$(database)/documents/users_public/$(targetId)) ||
+                 get(/databases/$(database)/documents/users_public/$(targetId)).data.get('showFollowersList', true) == true))
+             );
     }
 
     function canViewFollowingList(targetId) {
-      return isOwner(targetId) ||
-             (!isBlockedBetween(targetId, request.auth.uid) &&
-              (!isPrivateAccountAuthor(targetId) || isFollowerOf(targetId, request.auth.uid)) &&
-              (!exists(/databases/$(database)/documents/users_public/$(targetId)) ||
-               get(/databases/$(database)/documents/users_public/$(targetId)).data.get('showFollowingList', true) == true));
+      return isSignedIn() && (
+               isOwner(targetId) ||
+               (!isBlockedBetween(targetId, request.auth.uid) &&
+                (!isPrivateAccountAuthor(targetId) || isFollowerOf(targetId, request.auth.uid)) &&
+                (!exists(/databases/$(database)/documents/users_public/$(targetId)) ||
+                 get(/databases/$(database)/documents/users_public/$(targetId)).data.get('showFollowingList', true) == true))
+             );
     }
 
     function canUserViewVideo(videoData, viewerId) {
@@ -716,11 +720,14 @@ service cloud.firestore {
 
     // 3. Videos Collection (Metadata & Storage References)
     match /videos/{videoId} {
-      allow get, list: if isValidId(videoId) &&
-                        (
-                          (request.auth == null && existing().visibility == 'public' && existing().get('moderationHidden', false) != true && !isPrivateAccountAuthor(existing().authorId)) ||
-                          (isSignedIn() && canViewVideo(existing()))
-                        );
+      allow get: if isValidId(videoId) &&
+                    (
+                      (request.auth == null && existing().visibility == 'public' && existing().get('moderationHidden', false) != true && !isPrivateAccountAuthor(existing().authorId)) ||
+                      (isSignedIn() && canViewVideo(existing()))
+                    );
+
+      allow list: if (request.auth == null && existing().visibility == 'public' && existing().get('moderationHidden', false) != true && !isPrivateAccountAuthor(existing().authorId)) ||
+                     (isSignedIn() && canViewVideo(existing()));
 
       allow create: if isSignedIn() &&
                        isValidId(videoId) &&
