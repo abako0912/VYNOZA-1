@@ -179,6 +179,7 @@ internal fun AppPreferencesDialog(
   preferences: VynozaAppPreferences,
   onSetStartFeedMuted: (Boolean) -> Unit,
   onSetAutoCheckUpdates: (Boolean) -> Unit,
+  onSetVideoDownloadEnabled: (Boolean) -> Unit = {},
   onOpenPushPreferences: () -> Unit = {},
   onDismiss: () -> Unit,
 ) {
@@ -196,7 +197,7 @@ internal fun AppPreferencesDialog(
     },
     text = {
       Column(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(12.dp),
       ) {
         PreferenceToggleCard(
@@ -205,6 +206,13 @@ internal fun AppPreferencesDialog(
           checked = preferences.startFeedMuted,
           onCheckedChange = onSetStartFeedMuted,
           switchTestTag = "settings_pref_mute_switch",
+        )
+        PreferenceToggleCard(
+          title = stringResource(R.string.settings_video_download_title),
+          subtitle = stringResource(R.string.settings_video_download_subtitle),
+          checked = preferences.videoDownloadEnabled,
+          onCheckedChange = onSetVideoDownloadEnabled,
+          switchTestTag = "settings_pref_video_download_switch",
         )
         PreferenceToggleCard(
           title = "Auto-check updates on launch",

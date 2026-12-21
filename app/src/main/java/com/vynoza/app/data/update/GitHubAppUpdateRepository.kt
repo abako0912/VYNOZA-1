@@ -5,14 +5,14 @@ import android.content.SharedPreferences
 import com.vynoza.app.core.update.AppReleaseInfo
 import com.vynoza.app.core.update.AppUpdateCheckResult
 import com.vynoza.app.core.update.AppVersionComparator
+import com.vynoza.app.core.update.UpdateDownloadStage
+import com.vynoza.app.core.update.UpdateErrorClassifier
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
-import java.io.IOException
-import java.util.concurrent.TimeUnit
 
 interface AppUpdateSource {
   suspend fun checkForLatestUpdate(
@@ -74,8 +74,16 @@ class GitHubAppUpdateRepository(
             )
           }
           if (!response.isSuccessful) {
+            val failure =
+              UpdateErrorClassifier.forHttpStatus(
+                status = response.code,
+                stage = UpdateDownloadStage.CHECK_RELEASE,
+              )
             return@withContext AppUpdateCheckResult.Error(
-              "Unable to check updates (HTTP ${response.code})."
+              message = failure.userMessage,
+              category = failure.category,
+              stage = failure.stage,
+              httpStatus = failure.httpStatus,
             )
           }
 
@@ -106,15 +114,13 @@ class GitHubAppUpdateRepository(
         }
       } catch (e: CancellationException) {
         throw e
-      } catch (e: IOException) {
-        AppUpdateCheckResult.Error(
-          e.localizedMessage?.takeIf { it.isNotBlank() }
-            ?: "Network error while checking for updates."
-        )
       } catch (e: Exception) {
+        val failure = UpdateErrorClassifier.classify(e, UpdateDownloadStage.CHECK_RELEASE)
         AppUpdateCheckResult.Error(
-          e.localizedMessage?.takeIf { it.isNotBlank() }
-            ?: "Failed to read update information."
+          message = failure.userMessage,
+          category = failure.category,
+          stage = failure.stage,
+          httpStatus = failure.httpStatus,
         )
       }
     }
@@ -147,7 +153,7 @@ class GitHubAppUpdateRepository(
   }
 
   private fun fetchMetadataJson(url: String, currentVersionName: String): String? {
-    if (!url.startsWith("https://", ignoreCase = true)) return null
+    if (!UpdateNetworkSecurity.isSafeHttpsUrl(url)) return null
     return try {
       val request =
         Request.Builder()
@@ -180,11 +186,12 @@ class GitHubAppUpdateRepository(
     private const val AUTO_CHECK_COOLDOWN_MS = 4L * 60L * 60L * 1000L
 
     private fun defaultClient(): OkHttpClient =
-      OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .callTimeout(30, TimeUnit.SECONDS)
-        .build()
+      UpdateNetworkSecurity.buildHardenedClient(
+        connectTimeoutSeconds = 15,
+        readTimeoutSeconds = 20,
+        callTimeoutSeconds = 30,
+        stage = UpdateDownloadStage.CHECK_RELEASE,
+      )
 
     internal fun extractMetadataJsonAssetUrl(releaseJsonText: String): String? {
       if (releaseJsonText.isBlank()) return null
@@ -197,7 +204,7 @@ class GitHubAppUpdateRepository(
           val url = asset.optString("browser_download_url", "").trim()
           if (
             (name == "vynoza-update.json" || name == "update.json") &&
-              url.startsWith("https://", ignoreCase = true)
+              UpdateNetworkSecurity.isSafeHttpsUrl(url)
           ) {
             return url
           }
@@ -220,14 +227,14 @@ class GitHubAppUpdateRepository(
       val releaseTitle = root.optString("name", "").trim().ifBlank { tagName }
       val rawBody = root.optString("body", "").trim()
       val publishedAt = root.optString("published_at", "").trim().takeIf { it.isNotBlank() }
-      val htmlUrl = root.optString("html_url", "").trim().takeIf { it.startsWith("https://") }
+      val htmlUrl =
+        root.optString("html_url", "").trim().takeIf { UpdateNetworkSecurity.isSafeHttpsUrl(it) }
 
       val metaObj =
         metadataJsonText?.takeIf { it.isNotBlank() }?.let { raw ->
           runCatching { JSONObject(raw) }.getOrNull()
         }
 
-      // Locate APK asset from GitHub release assets (or metadata override if HTTPS)
       var apkUrl: String? = null
       var apkName = "vynoza-update.apk"
       var apkSize: Long? = null
@@ -242,7 +249,7 @@ class GitHubAppUpdateRepository(
           val isApk =
             name.endsWith(".apk", ignoreCase = true) ||
               contentType.equals("application/vnd.android.package-archive", ignoreCase = true)
-          if (isApk && url.startsWith("https://", ignoreCase = true)) {
+          if (isApk && UpdateNetworkSecurity.isSafeHttpsUrl(url)) {
             apkUrl = url
             apkName = name.ifBlank { apkName }
             apkSize = asset.optLong("size", -1L).takeIf { it > 0L }
@@ -253,7 +260,7 @@ class GitHubAppUpdateRepository(
 
       if (apkUrl == null) {
         val metaApkUrl = metaObj?.optString("apkUrl", "")?.trim().orEmpty()
-        if (metaApkUrl.startsWith("https://", ignoreCase = true)) {
+        if (UpdateNetworkSecurity.isSafeHttpsUrl(metaApkUrl)) {
           apkUrl = metaApkUrl
         }
       }
@@ -273,9 +280,15 @@ class GitHubAppUpdateRepository(
           "Includes improvements, stability updates, and the latest VYNOZA features."
         }
 
-      val metaSha256 =
-        metaObj?.optString("sha256", "")?.trim()?.lowercase()?.takeIf { isValidSha256Hex(it) }
-      val resolvedSha256 = metaSha256 ?: parseSha256(rawBody)
+      // Preserve explicitly supplied sha256 values (even malformed ones) so the verifier
+      // fails closed instead of silently skipping a broken integrity check.
+      val rawMetaSha256 =
+        metaObj?.takeIf { it.has("sha256") && !it.isNull("sha256") }
+          ?.optString("sha256", "")
+          ?.trim()
+          ?.lowercase()
+          ?.takeIf { it.isNotBlank() }
+      val resolvedSha256 = rawMetaSha256 ?: parseSha256(rawBody)
 
       val metaSize = metaObj?.optLong("apkSizeBytes", -1L)?.takeIf { it > 0L }
       val resolvedSize = apkSize ?: metaSize
@@ -323,9 +336,9 @@ class GitHubAppUpdateRepository(
 
     internal fun parseSha256(body: String): String? {
       val match =
-        Regex("""(?:sha256|sha-256)\s*[:=]\s*([a-fA-F0-9]{64})""", RegexOption.IGNORE_CASE)
+        Regex("""(?:sha256|sha-256)\s*[:=]\s*([^\s]+)""", RegexOption.IGNORE_CASE)
           .find(body)
-      return match?.groupValues?.getOrNull(1)?.lowercase()?.takeIf { isValidSha256Hex(it) }
+      return match?.groupValues?.getOrNull(1)?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
     }
 
     internal fun normalizeVersionName(tagName: String, fallbackTitle: String): String {
@@ -352,10 +365,6 @@ class GitHubAppUpdateRepository(
         }
         .joinToString("\n")
         .trim()
-    }
-
-    private fun isValidSha256Hex(value: String): Boolean {
-      return value.length == 64 && value.all { it in '0'..'9' || it in 'a'..'f' }
     }
   }
 }

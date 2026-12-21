@@ -37,6 +37,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -81,6 +82,7 @@ fun AuthScreen(
   viewModel: AuthViewModel,
   onAuthSuccess: () -> Unit,
   savedAccounts: List<SavedAccountSummary> = emptyList(),
+  onContinueAsGuest: (() -> Unit)? = null,
   modifier: Modifier = Modifier,
 ) {
   val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -363,6 +365,24 @@ fun AuthScreen(
                   AuthMode.RESET_PASSWORD -> stringResource(R.string.auth_reset_password_cta)
                 }
               Text(text = ctaLabel, style = MaterialTheme.typography.titleMedium)
+            }
+          }
+
+          if (onContinueAsGuest != null && uiState.mode != AuthMode.RESET_PASSWORD) {
+            OutlinedButton(
+              onClick = onContinueAsGuest,
+              shape = RoundedCornerShape(14.dp),
+              border = BorderStroke(1.dp, VynozaBorderSubtle),
+              colors = ButtonDefaults.outlinedButtonColors(
+                contentColor = MaterialTheme.colorScheme.onSurface,
+                containerColor = VynozaSurfaceDeep,
+              ),
+              modifier = Modifier
+                .fillMaxWidth()
+                .height(52.dp)
+                .testTag("auth_continue_guest_button"),
+            ) {
+              Text(text = "Continue as Guest", style = MaterialTheme.typography.titleMedium)
             }
           }
 

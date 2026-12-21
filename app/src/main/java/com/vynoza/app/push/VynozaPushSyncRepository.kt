@@ -77,6 +77,11 @@ interface VynozaPushSyncSource {
       followsEnabled = followsEnabled,
     )
 
+  suspend fun saveMessagesNotificationPreference(
+    userId: String,
+    messagesEnabled: Boolean,
+  ): Result<Unit> = Result.success(Unit)
+
   suspend fun revokeDeviceSession(userId: String, targetInstallationId: String): Result<Unit> =
     Result.success(Unit)
 
@@ -483,6 +488,7 @@ class VynozaPushSyncRepository(
         val repliesEnabled = prefSnap.getBoolean("repliesEnabled") ?: commentsEnabled
         val followsEnabled = prefSnap.getBoolean("followsEnabled") ?: true
         val mentionsEnabled = prefSnap.getBoolean("mentionsEnabled") ?: true
+        val messagesEnabled = prefSnap.getBoolean("messagesEnabled") ?: true
         val announcementsEnabled = prefSnap.getBoolean("announcementsEnabled") ?: true
         preferencesSource.setExpandedNotificationPreferencesForUser(
           userId = userId,
@@ -493,6 +499,10 @@ class VynozaPushSyncRepository(
           followsEnabled = followsEnabled,
           mentionsEnabled = mentionsEnabled,
           announcementsEnabled = announcementsEnabled,
+        )
+        preferencesSource.setMessagesNotificationPreferenceForUser(
+          userId = userId,
+          enabled = messagesEnabled,
         )
       }
     } catch (e: CancellationException) {
@@ -542,6 +552,19 @@ class VynozaPushSyncRepository(
         announcementsEnabled = announcementsEnabled,
       )
       if (auth.currentUser?.uid == userId) {
+        val currentMessagesEnabled = preferencesSource.preferencesFlowForUser(userId)
+          .let { flow ->
+            var value = true
+            runCatching {
+              kotlinx.coroutines.withTimeoutOrNull(150L) {
+                flow.collect { prefs ->
+                  value = prefs.messagesNotificationsEnabled
+                  throw kotlinx.coroutines.CancellationException("read_once")
+                }
+              }
+            }
+            value
+          }
         db.collection("users")
           .document(userId)
           .collection("preferences")
@@ -554,6 +577,7 @@ class VynozaPushSyncRepository(
               "repliesEnabled" to repliesEnabled,
               "followsEnabled" to followsEnabled,
               "mentionsEnabled" to mentionsEnabled,
+              "messagesEnabled" to currentMessagesEnabled,
               "announcementsEnabled" to announcementsEnabled,
               "securityAlertsEnabled" to true,
               "updatedAt" to FieldValue.serverTimestamp(),
@@ -566,6 +590,43 @@ class VynozaPushSyncRepository(
       throw e
     } catch (e: Exception) {
       Log.w(TAG, "Failed to persist notification preferences to Firestore", e)
+      Result.failure(e)
+    }
+  }
+
+  override suspend fun saveMessagesNotificationPreference(
+    userId: String,
+    messagesEnabled: Boolean,
+  ): Result<Unit> {
+    return try {
+      preferencesSource.setMessagesNotificationPreferenceForUser(userId = userId, enabled = messagesEnabled)
+      if (auth.currentUser?.uid == userId) {
+        val prefRef =
+          db.collection("users")
+            .document(userId)
+            .collection("preferences")
+            .document("notifications")
+        val existing = prefRef.get().await()
+        val payload =
+          mapOf(
+            "pushEnabled" to (existing.getBoolean("pushEnabled") ?: true),
+            "likesEnabled" to (existing.getBoolean("likesEnabled") ?: true),
+            "commentsEnabled" to (existing.getBoolean("commentsEnabled") ?: true),
+            "repliesEnabled" to (existing.getBoolean("repliesEnabled") ?: true),
+            "followsEnabled" to (existing.getBoolean("followsEnabled") ?: true),
+            "mentionsEnabled" to (existing.getBoolean("mentionsEnabled") ?: true),
+            "messagesEnabled" to messagesEnabled,
+            "announcementsEnabled" to (existing.getBoolean("announcementsEnabled") ?: true),
+            "securityAlertsEnabled" to true,
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+        prefRef.set(payload).await()
+      }
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      Log.w(TAG, "Failed to persist messages notification preference to Firestore", e)
       Result.failure(e)
     }
   }

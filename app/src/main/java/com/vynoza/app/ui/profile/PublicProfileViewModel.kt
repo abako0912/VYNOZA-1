@@ -4,10 +4,12 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.firebase.firestore.FirebaseFirestoreException
+import com.vynoza.app.core.model.DirectMessagingContracts
 import com.vynoza.app.core.model.UiState
 import com.vynoza.app.core.model.UserPublicProfile
 import com.vynoza.app.core.model.VideoComment
 import com.vynoza.app.core.model.VideoPost
+import com.vynoza.app.data.repository.MessagingSource
 import com.vynoza.app.data.repository.UserRepository
 import com.vynoza.app.data.repository.VynozaUserSource
 import com.vynoza.app.data.repository.VynozaVideoSource
@@ -53,6 +55,8 @@ class PublicProfileViewModel(
   private val videoRepository: VynozaVideoSource,
   val targetUserId: String,
   private val currentUserId: String,
+  private val messagingRepository: MessagingSource? = null,
+  private val isGuest: Boolean = false,
 ) : ViewModel() {
 
   private val _videoLimit = MutableStateFlow(PAGE_SIZE)
@@ -64,6 +68,9 @@ class PublicProfileViewModel(
 
   private val _isBlockInFlight = MutableStateFlow(false)
   val isBlockInFlight: StateFlow<Boolean> = _isBlockInFlight.asStateFlow()
+
+  private val _isOpeningChat = MutableStateFlow(false)
+  val isOpeningChat: StateFlow<Boolean> = _isOpeningChat.asStateFlow()
 
   private val _optimisticFollowOverride = MutableStateFlow<Boolean?>(null)
 
@@ -108,13 +115,28 @@ class PublicProfileViewModel(
         }
     }
 
+  private val myFollowingEdgesFlow =
+    if (isGuest) flowOf(emptyList()) else userRepository.observeFollowing(currentUserId)
+
+  private val myBlockedUsersFlow =
+    if (isGuest) flowOf(emptyList()) else userRepository.observeBlockedUsers(currentUserId)
+
+  private val myProfileFlow =
+    if (isGuest) flowOf(null) else userRepository.observePublicProfile(currentUserId)
+
+  private val myLikedVideoIdsFlow =
+    if (isGuest) flowOf(emptySet()) else videoRepository.observeLikedVideoIds(currentUserId)
+
+  private val mySavedVideoIdsFlow =
+    if (isGuest) flowOf(emptyList<String>()) else videoRepository.observeSavedVideoIds(currentUserId)
+
   private val observedAccessState =
     combine(
       observedProfile,
-      userRepository.observeFollowing(currentUserId),
-      userRepository.observeBlockedUsers(currentUserId),
+      myFollowingEdgesFlow,
+      myBlockedUsersFlow,
     ) { profile, followingEdges, blockedUsers ->
-      val isOwn = targetUserId == currentUserId
+      val isOwn = !isGuest && targetUserId == currentUserId
       val isBlocked = !isOwn && blockedUsers.any { it.blockedUserId == targetUserId }
       val persistedFollowing = !isBlocked && followingEdges.any { it.targetUserId == targetUserId }
       val isPrivateRestricted =
@@ -163,7 +185,7 @@ class PublicProfileViewModel(
 
   private val observedFollowers =
     observedAccessState.flatMapLatest { (_, canReadDetails, _) ->
-      if (!canReadDetails) {
+      if (!canReadDetails || isGuest) {
         flowOf(emptyList())
       } else {
         userRepository
@@ -201,16 +223,16 @@ class PublicProfileViewModel(
         Triple(profileAndFollowers, videosAndLimit, isLoadingMore)
       },
       combine(
-        userRepository.observeFollowing(currentUserId),
+        myFollowingEdgesFlow,
         _optimisticFollowOverride,
-        userRepository.observePublicProfile(currentUserId),
-        userRepository.observeBlockedUsers(currentUserId),
+        myProfileFlow,
+        myBlockedUsersFlow,
       ) { followingEdges, followOverride, myProfile, blockedUsers ->
         listOf(followingEdges, followOverride, myProfile, blockedUsers)
       },
       combine(
-        videoRepository.observeLikedVideoIds(currentUserId),
-        videoRepository.observeSavedVideoIds(currentUserId),
+        myLikedVideoIdsFlow,
+        mySavedVideoIdsFlow,
         _optimisticSaveOverrides,
       ) { likedIds, savedIds, saveOverrides ->
         val effectiveSaved = savedIds.toMutableSet()
@@ -312,6 +334,7 @@ class PublicProfileViewModel(
   }
 
   fun toggleFollow() {
+    if (isGuest) return
     val currentData = (publicProfileState.value as? UiState.Success)?.data ?: return
     if (currentData.isOwnProfile || _isFollowInFlight.value) return
     val currentlyFollowing = currentData.isFollowing
@@ -356,6 +379,7 @@ class PublicProfileViewModel(
     video: VideoPost,
     currentlyLiked: Boolean,
   ) {
+    if (isGuest) return
     val videoId = video.id
     if (videoId.isBlank() || videoId in _likingVideoIds.value) return
     val actorUsername = (publicProfileState.value as? UiState.Success)?.data?.currentUsername
@@ -382,6 +406,7 @@ class PublicProfileViewModel(
     video: VideoPost,
     currentlySaved: Boolean,
   ) {
+    if (isGuest) return
     val videoId = video.id
     if (videoId.isBlank() || videoId in _savingVideoIds.value) return
     val desiredSaved = !currentlySaved
@@ -406,6 +431,7 @@ class PublicProfileViewModel(
   }
 
   fun blockTargetUser() {
+    if (isGuest) return
     val currentData = (publicProfileState.value as? UiState.Success)?.data ?: return
     if (currentData.isOwnProfile || _isBlockInFlight.value) return
     _isBlockInFlight.value = true
@@ -423,6 +449,7 @@ class PublicProfileViewModel(
   }
 
   fun unblockTargetUser() {
+    if (isGuest) return
     val currentData = (publicProfileState.value as? UiState.Success)?.data ?: return
     if (currentData.isOwnProfile || _isBlockInFlight.value) return
     _isBlockInFlight.value = true
@@ -447,10 +474,44 @@ class PublicProfileViewModel(
     _actionError.value = message
   }
 
+  fun openDirectChat(onOpened: (conversationId: String, peerUserId: String) -> Unit) {
+    if (isGuest) return
+    val currentData = (publicProfileState.value as? UiState.Success)?.data ?: return
+    if (currentData.isOwnProfile || currentData.isBlocked || _isOpeningChat.value) return
+    val resolvedTargetId = currentData.profile.userId.ifBlank { targetUserId }.trim()
+    if (resolvedTargetId.isBlank() || resolvedTargetId == currentUserId) return
+    val repo = messagingRepository
+    if (repo == null) {
+      onOpened(
+        DirectMessagingContracts.canonicalConversationId(currentUserId, resolvedTargetId),
+        resolvedTargetId,
+      )
+      return
+    }
+    _isOpeningChat.value = true
+    _actionError.value = null
+    viewModelScope.launch {
+      try {
+        repo.openConversation(currentUserId, resolvedTargetId)
+          .onSuccess { outcome ->
+            onOpened(outcome.conversation.resolvedId(), resolvedTargetId)
+          }
+          .onFailure { err ->
+            _actionError.value = err.localizedMessage ?: "Unable to start private conversation."
+          }
+      } finally {
+        _isOpeningChat.value = false
+      }
+    }
+  }
+
   suspend fun resolveVideoPlaybackMedia(video: VideoPost): ProtectedPlaybackMedia? =
     videoRepository.resolveVideoPlaybackMedia(video).getOrNull()
 
-  fun openComments(videoId: String) = commentsDelegate.openComments(videoId)
+  fun openComments(videoId: String) {
+    if (isGuest) return
+    commentsDelegate.openComments(videoId)
+  }
 
   fun closeComments() = commentsDelegate.closeComments()
 
@@ -462,9 +523,15 @@ class PublicProfileViewModel(
 
   fun cancelCommentReply() = commentsDelegate.cancelReply()
 
-  fun submitComment() = commentsDelegate.submitComment()
+  fun submitComment() {
+    if (isGuest) return
+    commentsDelegate.submitComment()
+  }
 
-  fun deleteComment(comment: VideoComment) = commentsDelegate.deleteComment(comment)
+  fun deleteComment(comment: VideoComment) {
+    if (isGuest) return
+    commentsDelegate.deleteComment(comment)
+  }
 
   fun clearCommentError() = commentsDelegate.clearActionError()
 

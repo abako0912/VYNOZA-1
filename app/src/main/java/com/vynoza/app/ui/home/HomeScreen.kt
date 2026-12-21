@@ -1,12 +1,17 @@
 package com.vynoza.app.ui.home
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,61 +23,60 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.Comment
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Bookmark
-import androidx.compose.material.icons.rounded.BookmarkBorder
-import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Favorite
-import androidx.compose.material.icons.rounded.FavoriteBorder
-import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Group
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vynoza.app.R
 import com.vynoza.app.core.model.UiState
 import com.vynoza.app.core.model.UserPublicProfile
 import com.vynoza.app.core.model.VideoPost
+import com.vynoza.app.data.media.VideoDownloadHelper
+import com.vynoza.app.data.media.VideoDownloadResult
 import com.vynoza.app.data.service.ProtectedPlaybackMedia
 import com.vynoza.app.ui.components.CommentsBottomSheet
-import com.vynoza.app.ui.components.VynozaCreatorAvatar
 import com.vynoza.app.ui.components.VynozaEmptyStateCard
 import com.vynoza.app.ui.components.VynozaErrorCard
+import com.vynoza.app.ui.components.VynozaVerifiedBadge
 import com.vynoza.app.ui.components.VynozaVideoPlayer
-import com.vynoza.app.ui.components.VynozaWordmark
 import com.vynoza.app.ui.components.launchVideoShareSheet
 import com.vynoza.app.ui.theme.VynozaBorderSubtle
 import com.vynoza.app.ui.theme.VynozaLavenderSoft
@@ -81,30 +85,92 @@ import com.vynoza.app.ui.theme.VynozaPurplePrimary
 import com.vynoza.app.ui.theme.VynozaRoseAccent
 import com.vynoza.app.ui.theme.VynozaSurfaceDeep
 import com.vynoza.app.ui.theme.VynozaSurfaceElevated
-import com.vynoza.app.ui.theme.VynozaWarning
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 @Composable
 fun HomeScreen(
   viewModel: HomeViewModel,
   onNavigateToCreate: () -> Unit,
   onOpenCreatorProfile: (String) -> Unit = {},
+  onOpenSearch: () -> Unit = {},
+  onOpenFollowingAccounts: () -> Unit = {},
   isScreenVisible: Boolean = true,
   startFeedMuted: Boolean = false,
+  videoDownloadEnabled: Boolean = false,
   targetVideoId: String? = null,
   onTargetVideoConsumed: () -> Unit = {},
   targetCommentId: String? = null,
   onTargetCommentConsumed: () -> Unit = {},
+  moderationSource: com.vynoza.app.data.moderation.ModerationSource? = null,
+  isGuest: Boolean = false,
+  onRequireAuth: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
+  val scope = rememberCoroutineScope()
   val feedState by viewModel.feedState.collectAsStateWithLifecycle()
   val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
+  val shuffleEpoch by viewModel.shuffleEpoch.collectAsStateWithLifecycle()
   val likingVideoIds by viewModel.likingVideoIds.collectAsStateWithLifecycle()
   val savingVideoIds by viewModel.savingVideoIds.collectAsStateWithLifecycle()
   val followingUserIds by viewModel.followingUserIds.collectAsStateWithLifecycle()
   val actionError by viewModel.actionError.collectAsStateWithLifecycle()
   val commentsState by viewModel.commentsState.collectAsStateWithLifecycle()
   val shareUnavailableMsg = stringResource(R.string.share_unavailable)
+  val downloadDisabledMsg = stringResource(R.string.home_download_disabled)
+  val downloadStartedMsg = stringResource(R.string.home_download_started)
+  val reportSubmittedMsg = stringResource(R.string.report_submitted_message)
+
+  var downloadStatusBanner by remember { mutableStateOf<String?>(null) }
+  var downloadingVideoIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+  var reportTargetVideo by remember { mutableStateOf<VideoPost?>(null) }
+  var isSubmittingReport by remember { mutableStateOf(false) }
+  var reportError by remember { mutableStateOf<String?>(null) }
+
+  reportTargetVideo?.let { targetVideo ->
+    if (moderationSource != null) {
+      com.vynoza.app.ui.components.ReportContentDialog(
+        targetType = com.vynoza.app.data.moderation.ReportTargetType.VIDEO,
+        targetLabel = "@${targetVideo.authorUsername}'s video",
+        isSubmitting = isSubmittingReport,
+        errorMessage = reportError,
+        onSubmit = { reason, details ->
+          isSubmittingReport = true
+          reportError = null
+          scope.launch {
+            moderationSource.submitReport(
+              targetType = com.vynoza.app.data.moderation.ReportTargetType.VIDEO,
+              targetUserId = targetVideo.authorId,
+              targetVideoId = targetVideo.id,
+              reason = reason,
+              details = details,
+            ).onSuccess {
+              isSubmittingReport = false
+              reportTargetVideo = null
+              downloadStatusBanner = reportSubmittedMsg
+            }.onFailure { err ->
+              isSubmittingReport = false
+              reportError = err.localizedMessage ?: "Unable to submit report."
+            }
+          }
+        },
+        onDismiss = {
+          if (!isSubmittingReport) {
+            reportTargetVideo = null
+            reportError = null
+          }
+        },
+      )
+    }
+  }
+
+  LaunchedEffect(downloadStatusBanner) {
+    if (downloadStatusBanner != null) {
+      delay(3_200L)
+      downloadStatusBanner = null
+    }
+  }
 
   LaunchedEffect(targetVideoId) {
     if (!targetVideoId.isNullOrBlank()) {
@@ -115,6 +181,26 @@ fun HomeScreen(
   LaunchedEffect(isScreenVisible) {
     if (isScreenVisible) {
       viewModel.refreshStaleAuthorProfiles()
+    }
+  }
+
+  val startVideoDownload: (VideoPost, String?) -> Unit = { post, resolvedUrl ->
+    if (!videoDownloadEnabled) {
+      downloadStatusBanner = downloadDisabledMsg
+    } else if (post.id !in downloadingVideoIds) {
+      downloadingVideoIds = downloadingVideoIds + post.id
+      downloadStatusBanner = downloadStartedMsg
+      scope.launch {
+        val result = VideoDownloadHelper.downloadVideoToDevice(context, post, resolvedUrl)
+        downloadingVideoIds = downloadingVideoIds - post.id
+        downloadStatusBanner =
+          when (result) {
+            is VideoDownloadResult.Success ->
+              context.getString(R.string.home_download_success, result.locationLabel)
+            is VideoDownloadResult.Error ->
+              context.getString(R.string.home_download_failed, result.message)
+          }
+      }
     }
   }
 
@@ -182,16 +268,66 @@ fun HomeScreen(
               .padding(horizontal = 24.dp),
             contentAlignment = Alignment.Center,
           ) {
-            VynozaEmptyStateCard(
-              icon = Icons.Rounded.Videocam,
-              title = stringResource(R.string.home_empty_title),
-              subtitle = stringResource(R.string.home_empty_subtitle),
-              actionLabel = stringResource(R.string.home_empty_cta),
-              onActionClick = onNavigateToCreate,
-            )
+            val emptyTitle =
+              when (selectedTab) {
+                HomeFeedTab.DRAMA -> stringResource(R.string.home_empty_drama_title)
+                HomeFeedTab.COMMUNITY -> stringResource(R.string.home_empty_community_title)
+                HomeFeedTab.FOLLOWING -> stringResource(R.string.home_empty_following_title)
+                HomeFeedTab.FOR_YOU -> stringResource(R.string.home_empty_title)
+              }
+            val emptySubtitle =
+              when (selectedTab) {
+                HomeFeedTab.DRAMA -> stringResource(R.string.home_empty_drama_subtitle)
+                HomeFeedTab.COMMUNITY -> stringResource(R.string.home_empty_community_subtitle)
+                HomeFeedTab.FOLLOWING -> stringResource(R.string.home_empty_following_subtitle)
+                HomeFeedTab.FOR_YOU -> stringResource(R.string.home_empty_subtitle)
+              }
+            Column(
+              horizontalAlignment = Alignment.CenterHorizontally,
+              verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+              VynozaEmptyStateCard(
+                icon = if (selectedTab == HomeFeedTab.FOLLOWING) Icons.Rounded.Group else Icons.Rounded.Videocam,
+                title = emptyTitle,
+                subtitle = emptySubtitle,
+                actionLabel = if (selectedTab == HomeFeedTab.FOLLOWING) null else stringResource(R.string.home_empty_cta),
+                onActionClick = { if (isGuest) onRequireAuth() else onNavigateToCreate() },
+              )
+              if (selectedTab == HomeFeedTab.FOLLOWING) {
+                OutlinedButton(
+                  onClick = { if (isGuest) onRequireAuth() else onOpenFollowingAccounts() },
+                  shape = RoundedCornerShape(14.dp),
+                  border = BorderStroke(1.dp, VynozaPurplePrimary.copy(alpha = 0.7f)),
+                  modifier = Modifier.height(48.dp).testTag("home_empty_following_list_button"),
+                ) {
+                  Icon(
+                    imageVector = Icons.Rounded.Group,
+                    contentDescription = null,
+                    tint = VynozaLavenderSoft,
+                    modifier = Modifier.size(18.dp),
+                  )
+                  Spacer(modifier = Modifier.width(8.dp))
+                  Text(
+                    text = stringResource(R.string.home_following_list_action),
+                    color = VynozaLavenderSoft,
+                  )
+                }
+              }
+            }
           }
         } else {
           val pagerState = rememberPagerState(pageCount = { videos.size })
+
+          LaunchedEffect(pagerState.currentPage, videos, selectedTab) {
+            val activePost = videos.getOrNull(pagerState.currentPage)
+            if (selectedTab == HomeFeedTab.FOR_YOU && activePost != null) {
+              viewModel.markVideoViewed(activePost.id)
+              viewModel.loadMoreForYouIfNeeded(
+                currentPage = pagerState.currentPage,
+                totalCount = videos.size,
+              )
+            }
+          }
 
           LaunchedEffect(targetVideoId, targetCommentId, videos) {
             if (!targetVideoId.isNullOrBlank()) {
@@ -208,6 +344,18 @@ fun HomeScreen(
                 }
                 onTargetVideoConsumed()
               }
+            }
+          }
+
+          LaunchedEffect(shuffleEpoch) {
+            if (shuffleEpoch > 0 && targetVideoId.isNullOrBlank() && selectedTab == HomeFeedTab.FOR_YOU) {
+              pagerState.scrollToPage(0)
+            }
+          }
+
+          LaunchedEffect(selectedTab, videos.firstOrNull()?.id) {
+            if (targetVideoId.isNullOrBlank() && selectedTab == HomeFeedTab.FOR_YOU && pagerState.currentPage >= videos.size) {
+              pagerState.scrollToPage(0)
             }
           }
 
@@ -238,27 +386,52 @@ fun HomeScreen(
               isFollowingCreator = isFollowingCreator,
               isFollowInFlight = isFollowInFlight,
               onToggleFollow = {
-                viewModel.toggleFollowCreator(
-                  video = post,
-                  currentlyFollowing = isFollowingCreator,
-                  creatorProfile = creatorProfile,
-                  actorUsername = data.currentUsername,
-                )
+                if (isGuest) {
+                  onRequireAuth()
+                } else {
+                  viewModel.toggleFollowCreator(
+                    video = post,
+                    currentlyFollowing = isFollowingCreator,
+                    creatorProfile = creatorProfile,
+                    actorUsername = data.currentUsername,
+                  )
+                }
               },
               isLiked = isLiked,
               isLikeInFlight = isLikeInFlight,
               onToggleLike = {
-                viewModel.toggleLike(
-                  video = post,
-                  currentlyLiked = isLiked,
-                  actorUsername = data.currentUsername,
-                )
+                if (isGuest) {
+                  onRequireAuth()
+                } else {
+                  viewModel.toggleLike(
+                    video = post,
+                    currentlyLiked = isLiked,
+                    actorUsername = data.currentUsername,
+                  )
+                }
               },
-              onOpenComments = { viewModel.openComments(post.id) },
+              onDoubleTapLike = {
+                if (isGuest) {
+                  onRequireAuth()
+                } else if (!isLiked && !isLikeInFlight) {
+                  viewModel.toggleLike(
+                    video = post,
+                    currentlyLiked = false,
+                    actorUsername = data.currentUsername,
+                  )
+                }
+              },
+              onOpenComments = {
+                if (isGuest) onRequireAuth() else viewModel.openComments(post.id)
+              },
               isSaved = isSaved,
               isSaveInFlight = isSaveInFlight,
               onToggleSave = {
-                viewModel.toggleSave(video = post, currentlySaved = isSaved)
+                if (isGuest) {
+                  onRequireAuth()
+                } else {
+                  viewModel.toggleSave(video = post, currentlySaved = isSaved)
+                }
               },
               onShare = {
                 if (!launchVideoShareSheet(context, post)) {
@@ -270,6 +443,20 @@ fun HomeScreen(
                   onOpenCreatorProfile(post.authorId)
                 }
               },
+              videoDownloadEnabled = videoDownloadEnabled,
+              isDownloading = post.id in downloadingVideoIds,
+              onDownloadRequest = { resolvedUrl -> startVideoDownload(post, resolvedUrl) },
+              onReport =
+                if (moderationSource != null && !isOwnVideo) {
+                  {
+                    if (isGuest) {
+                      onRequireAuth()
+                    } else {
+                      reportError = null
+                      reportTargetVideo = post
+                    }
+                  }
+                } else null,
               startFeedMuted = startFeedMuted,
               onResolvePlaybackMedia = viewModel::resolveVideoPlaybackMedia,
             )
@@ -278,43 +465,131 @@ fun HomeScreen(
       }
     }
 
-    // Top overlay bar with brand wordmark & For You / Following tabs
+    // Translucent TikTok-style top navigation: Drama | Community | Following | For You | Search
     Column(
       modifier = Modifier
         .fillMaxWidth()
+        .background(
+          Brush.verticalGradient(
+            colors = listOf(
+              VynozaObsidian.copy(alpha = 0.85f),
+              VynozaObsidian.copy(alpha = 0.35f),
+              Color.Transparent,
+            )
+          )
+        )
         .statusBarsPadding()
-        .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 4.dp),
+        .padding(start = 12.dp, end = 8.dp, top = 4.dp, bottom = 10.dp),
       verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
       Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
       ) {
-        VynozaWordmark()
+        Row(
+          modifier = Modifier
+            .weight(1f)
+            .horizontalScroll(rememberScrollState()),
+          horizontalArrangement = Arrangement.spacedBy(2.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          HomeTopNavTab(
+            label = stringResource(R.string.home_tab_drama),
+            selected = selectedTab == HomeFeedTab.DRAMA,
+            onClick = { viewModel.selectTab(HomeFeedTab.DRAMA) },
+            modifier = Modifier.testTag("home_tab_drama"),
+          )
+          HomeTopNavTab(
+            label = stringResource(R.string.home_tab_community),
+            selected = selectedTab == HomeFeedTab.COMMUNITY,
+            onClick = { viewModel.selectTab(HomeFeedTab.COMMUNITY) },
+            modifier = Modifier.testTag("home_tab_community"),
+          )
+          HomeTopNavTab(
+            label = stringResource(R.string.home_tab_following),
+            selected = selectedTab == HomeFeedTab.FOLLOWING,
+            onClick = {
+              if (isGuest) {
+                onRequireAuth()
+              } else if (selectedTab == HomeFeedTab.FOLLOWING) {
+                onOpenFollowingAccounts()
+              } else {
+                viewModel.selectTab(HomeFeedTab.FOLLOWING)
+              }
+            },
+            modifier = Modifier.testTag("home_tab_following"),
+          )
+          HomeTopNavTab(
+            label = stringResource(R.string.home_tab_for_you),
+            selected = selectedTab == HomeFeedTab.FOR_YOU,
+            onClick = {
+              if (selectedTab == HomeFeedTab.FOR_YOU) {
+                viewModel.refreshForYouFeed()
+              } else {
+                viewModel.selectTab(HomeFeedTab.FOR_YOU)
+              }
+            },
+            modifier = Modifier.testTag("home_tab_for_you"),
+          )
+        }
 
+        IconButton(
+          onClick = onOpenSearch,
+          modifier = Modifier.size(48.dp).testTag("home_search_button"),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.Search,
+            contentDescription = stringResource(R.string.home_search_cd),
+            tint = MaterialTheme.colorScheme.onBackground,
+          )
+        }
+      }
+
+      if (selectedTab == HomeFeedTab.FOLLOWING) {
+        val followedCount = successFeedData?.followedUserIds?.size ?: 0
         Surface(
-          shape = RoundedCornerShape(20.dp),
-          color = VynozaSurfaceElevated.copy(alpha = 0.85f),
-          border = BorderStroke(1.dp, VynozaBorderSubtle),
+          onClick = onOpenFollowingAccounts,
+          shape = RoundedCornerShape(999.dp),
+          color = VynozaSurfaceElevated.copy(alpha = 0.88f),
+          border = BorderStroke(1.dp, VynozaPurplePrimary.copy(alpha = 0.45f)),
+          modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .testTag("home_open_following_list_button"),
         ) {
           Row(
-            modifier = Modifier.padding(4.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
           ) {
-            FeedTabPill(
-              label = stringResource(R.string.home_tab_for_you),
-              selected = selectedTab == HomeFeedTab.FOR_YOU,
-              onClick = { viewModel.selectTab(HomeFeedTab.FOR_YOU) },
-              modifier = Modifier.testTag("home_tab_for_you"),
+            Icon(
+              imageVector = Icons.Rounded.Group,
+              contentDescription = null,
+              tint = VynozaLavenderSoft,
+              modifier = Modifier.size(16.dp),
             )
-            FeedTabPill(
-              label = stringResource(R.string.home_tab_following),
-              selected = selectedTab == HomeFeedTab.FOLLOWING,
-              onClick = { viewModel.selectTab(HomeFeedTab.FOLLOWING) },
-              modifier = Modifier.testTag("home_tab_following"),
+            Text(
+              text = "${stringResource(R.string.home_following_list_action)} ($followedCount)",
+              style = MaterialTheme.typography.labelMedium,
+              color = VynozaLavenderSoft,
             )
           }
+        }
+      }
+
+      val bannerMessage = downloadStatusBanner
+      if (bannerMessage != null) {
+        Surface(
+          shape = RoundedCornerShape(14.dp),
+          color = VynozaSurfaceElevated.copy(alpha = 0.94f),
+          border = BorderStroke(1.dp, VynozaPurplePrimary.copy(alpha = 0.55f)),
+          modifier = Modifier.fillMaxWidth().padding(end = 64.dp).testTag("home_download_banner"),
+        ) {
+          Text(
+            text = bannerMessage,
+            style = MaterialTheme.typography.bodySmall,
+            color = VynozaLavenderSoft,
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+          )
         }
       }
 
@@ -326,7 +601,7 @@ fun HomeScreen(
           modifier =
             Modifier
               .fillMaxWidth()
-              .padding(end = 72.dp)
+              .padding(end = 64.dp)
               .testTag("home_like_error_banner"),
         ) {
           Row(
@@ -355,28 +630,36 @@ fun HomeScreen(
 }
 
 @Composable
-private fun FeedTabPill(
+private fun HomeTopNavTab(
   label: String,
   selected: Boolean,
   onClick: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
-  val bg = if (selected) VynozaPurplePrimary else VynozaSurfaceElevated.copy(alpha = 0f)
-  val textColor =
-    if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
-  Box(
+  Column(
     modifier = modifier
-      .clip(RoundedCornerShape(16.dp))
-      .background(bg)
+      .clip(RoundedCornerShape(10.dp))
       .clickable(onClick = onClick)
       .minimumInteractiveComponentSize()
-      .padding(horizontal = 14.dp, vertical = 8.dp),
-    contentAlignment = Alignment.Center,
+      .padding(horizontal = 10.dp, vertical = 8.dp),
+    horizontalAlignment = Alignment.CenterHorizontally,
+    verticalArrangement = Arrangement.spacedBy(4.dp),
   ) {
     Text(
       text = label,
-      style = MaterialTheme.typography.labelLarge,
-      color = textColor,
+      style = MaterialTheme.typography.titleSmall.copy(
+        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+      ),
+      color = if (selected) Color.White else Color.White.copy(alpha = 0.68f),
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis,
+    )
+    Box(
+      modifier = Modifier
+        .height(2.5.dp)
+        .width(if (selected) 24.dp else 0.dp)
+        .clip(RoundedCornerShape(99.dp))
+        .background(if (selected) VynozaLavenderSoft else Color.Transparent)
     )
   }
 }
@@ -393,12 +676,17 @@ private fun VideoFeedCard(
   isLiked: Boolean,
   isLikeInFlight: Boolean,
   onToggleLike: () -> Unit,
+  onDoubleTapLike: () -> Unit,
   onOpenComments: () -> Unit,
   isSaved: Boolean,
   isSaveInFlight: Boolean,
   onToggleSave: () -> Unit,
   onShare: () -> Unit,
   onOpenCreatorProfile: () -> Unit,
+  videoDownloadEnabled: Boolean,
+  isDownloading: Boolean,
+  onDownloadRequest: (String?) -> Unit,
+  onReport: (() -> Unit)? = null,
   startFeedMuted: Boolean = false,
   onResolvePlaybackMedia: (suspend (VideoPost) -> ProtectedPlaybackMedia?)? = null,
 ) {
@@ -407,6 +695,15 @@ private fun VideoFeedCard(
   var resolvedPlaybackUrl by remember(post.id, directPlaybackUrl) { mutableStateOf(directPlaybackUrl) }
   var isResolvingPlayback by remember(post.id, directPlaybackUrl) {
     mutableStateOf(directPlaybackUrl == null && post.canAttemptPlayback() && onResolvePlaybackMedia != null)
+  }
+  var showLikeBurst by remember(post.id) { mutableStateOf(false) }
+  var swipeLeftAccum by remember(post.id) { mutableFloatStateOf(0f) }
+
+  LaunchedEffect(showLikeBurst) {
+    if (showLikeBurst) {
+      delay(650L)
+      showLikeBurst = false
+    }
   }
 
   LaunchedEffect(post.id, post.deliveryType, directPlaybackUrl) {
@@ -435,25 +732,47 @@ private fun VideoFeedCard(
           colors = listOf(VynozaSurfaceDeep, VynozaObsidian)
         )
       )
+      .pointerInput(post.id, post.authorId) {
+        detectHorizontalDragGestures(
+          onDragStart = { swipeLeftAccum = 0f },
+          onDragCancel = { swipeLeftAccum = 0f },
+          onDragEnd = {
+            if (swipeLeftAccum < -120f && post.authorId.isNotBlank()) {
+              onOpenCreatorProfile()
+            }
+            swipeLeftAccum = 0f
+          },
+          onHorizontalDrag = { _, dragAmount ->
+            if (dragAmount < 0f) {
+              swipeLeftAccum += dragAmount
+            }
+          },
+        )
+      }
   ) {
     if (playbackUrl != null) {
       VynozaVideoPlayer(
         playbackUrl = playbackUrl,
         isActive = isActive,
-        muteButtonTopPadding = 64.dp,
+        muteButtonTopPadding = 82.dp,
         initialMuted = startFeedMuted,
+        onDoubleTap = {
+          showLikeBurst = true
+          onDoubleTapLike()
+        },
+        onLongPress = { onDownloadRequest(playbackUrl) },
         modifier = Modifier.fillMaxSize(),
       )
       Box(
         modifier = Modifier
           .align(Alignment.BottomCenter)
           .fillMaxWidth()
-          .height(220.dp)
+          .height(240.dp)
           .background(
             Brush.verticalGradient(
               colors = listOf(
-                VynozaObsidian.copy(alpha = 0f),
-                VynozaObsidian.copy(alpha = 0.82f),
+                Color.Transparent,
+                VynozaObsidian.copy(alpha = 0.88f),
               )
             )
           )
@@ -490,7 +809,24 @@ private fun VideoFeedCard(
       }
     }
 
-    // Bottom creator caption + TikTok-inspired right-side vertical engagement rail
+    // Center double-tap heart burst feedback
+    AnimatedVisibility(
+      visible = showLikeBurst,
+      enter = scaleIn(
+        spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium)
+      ) + fadeIn(),
+      exit = scaleOut() + fadeOut(),
+      modifier = Modifier.align(Alignment.Center),
+    ) {
+      Icon(
+        imageVector = Icons.Rounded.Favorite,
+        contentDescription = stringResource(R.string.home_double_tap_liked),
+        tint = VynozaRoseAccent.copy(alpha = 0.92f),
+        modifier = Modifier.size(96.dp),
+      )
+    }
+
+    // Bottom creator metadata + right-side vertical engagement rail
     Row(
       modifier = Modifier
         .align(Alignment.BottomCenter)
@@ -503,25 +839,46 @@ private fun VideoFeedCard(
         modifier = Modifier.weight(1f).padding(end = 16.dp, bottom = 6.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
       ) {
-        Text(
-          text = "@${post.authorUsername}",
-          style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-          color = VynozaLavenderSoft,
-          modifier =
-            Modifier
-              .clip(RoundedCornerShape(8.dp))
-              .clickable(enabled = post.authorId.isNotBlank(), onClick = onOpenCreatorProfile)
-              .minimumInteractiveComponentSize()
-              .padding(vertical = 4.dp, horizontal = 2.dp)
-              .testTag("home_creator_username_${post.id}"),
-        )
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+          Text(
+            text = "@${post.authorUsername}",
+            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+            color = VynozaLavenderSoft,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier =
+              Modifier
+                .weight(1f, fill = false)
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(enabled = post.authorId.isNotBlank(), onClick = onOpenCreatorProfile)
+                .minimumInteractiveComponentSize()
+                .padding(vertical = 4.dp, horizontal = 2.dp)
+                .testTag("home_creator_username_${post.id}"),
+          )
+          if (creatorProfile?.verifiedOwner == true) {
+            VynozaVerifiedBadge(
+              size = 16.dp,
+              testTag = "home_creator_verified_badge_${post.id}",
+            )
+          }
+        }
         if (post.caption.isNotBlank()) {
           Text(
             text = post.caption,
             style = MaterialTheme.typography.bodyLarge,
             color = MaterialTheme.colorScheme.onBackground,
+            maxLines = 4,
+            overflow = TextOverflow.Ellipsis,
           )
         }
+        Text(
+          text = stringResource(R.string.home_swipe_left_hint),
+          style = MaterialTheme.typography.labelSmall,
+          color = Color.White.copy(alpha = 0.55f),
+        )
       }
 
       Column(
@@ -562,299 +919,20 @@ private fun VideoFeedCard(
           sharesCount = post.sharesCount,
           onClick = onShare,
         )
-      }
-    }
-  }
-}
-
-@Composable
-private fun FeedCreatorFollowAvatar(
-  videoId: String,
-  creatorDisplayName: String,
-  creatorUsername: String,
-  avatarUrl: String?,
-  isOwnVideo: Boolean,
-  isFollowing: Boolean,
-  isInFlight: Boolean,
-  onAvatarClick: () -> Unit,
-  onToggleFollow: () -> Unit,
-) {
-  val followContentDesc =
-    if (isFollowing) {
-      stringResource(R.string.quick_following_creator, creatorUsername)
-    } else {
-      stringResource(R.string.quick_follow_creator, creatorUsername)
-    }
-
-  Box(
-    modifier =
-      Modifier
-        .padding(bottom = if (isOwnVideo) 2.dp else 4.dp)
-        .size(width = 52.dp, height = if (isOwnVideo) 48.dp else 78.dp),
-    contentAlignment = Alignment.TopCenter,
-  ) {
-    VynozaCreatorAvatar(
-      displayName = creatorDisplayName,
-      avatarUrl = avatarUrl,
-      size = 48.dp,
-      modifier =
-        Modifier
-          .align(Alignment.TopCenter)
-          .clip(CircleShape)
-          .clickable(onClick = onAvatarClick)
-          .border(1.5.dp, Color.White.copy(alpha = 0.85f), CircleShape)
-          .testTag("home_creator_avatar_$videoId"),
-    )
-
-    if (!isOwnVideo) {
-      Box(
-        modifier =
-          Modifier
-            .align(Alignment.BottomCenter)
-            .size(48.dp)
-            .clip(CircleShape)
-            .clickable(enabled = !isInFlight, role = Role.Button, onClick = onToggleFollow)
-            .semantics { contentDescription = followContentDesc }
-            .testTag("home_follow_button_$videoId"),
-        contentAlignment = Alignment.Center,
-      ) {
-        Box(
-          modifier =
-            Modifier
-              .size(22.dp)
-              .clip(CircleShape)
-              .background(if (isFollowing) VynozaSurfaceElevated else VynozaRoseAccent)
-              .border(
-                width = 1.5.dp,
-                color = if (isFollowing) VynozaLavenderSoft else Color.White,
-                shape = CircleShape,
-              ),
-          contentAlignment = Alignment.Center,
-        ) {
-          if (isInFlight) {
-            CircularProgressIndicator(
-              modifier = Modifier.size(12.dp),
-              strokeWidth = 1.5.dp,
-              color = Color.White,
-            )
-          } else {
-            Icon(
-              imageVector = if (isFollowing) Icons.Rounded.Check else Icons.Rounded.Add,
-              contentDescription = null,
-              tint = if (isFollowing) VynozaLavenderSoft else Color.White,
-              modifier = Modifier.size(15.dp),
-            )
-          }
+        if (videoDownloadEnabled) {
+          FeedDownloadIndicatorBadge(
+            videoId = post.id,
+            isDownloading = isDownloading,
+            onClick = { onDownloadRequest(playbackUrl) },
+          )
+        }
+        if (onReport != null) {
+          FeedReportButton(
+            videoId = post.id,
+            onClick = onReport,
+          )
         }
       }
     }
-  }
-}
-
-@Composable
-private fun FeedLikeButton(
-  videoId: String,
-  likesCount: Long,
-  isLiked: Boolean,
-  isInFlight: Boolean,
-  onClick: () -> Unit,
-) {
-  val iconScale by
-    animateFloatAsState(
-      targetValue = if (isLiked) 1.12f else 1.0f,
-      animationSpec =
-        spring(
-          dampingRatio = Spring.DampingRatioMediumBouncy,
-          stiffness = Spring.StiffnessMedium,
-        ),
-      label = "like_heart_scale",
-    )
-
-  val likeActionLabel =
-    when {
-      isInFlight -> stringResource(R.string.updating_like)
-      isLiked -> stringResource(R.string.unlike_video)
-      else -> stringResource(R.string.like_video)
-    }
-
-  Box(
-    modifier = Modifier.size(width = 56.dp, height = 60.dp),
-    contentAlignment = Alignment.TopCenter,
-  ) {
-    Box(
-      modifier =
-        Modifier
-          .align(Alignment.TopCenter)
-          .size(48.dp)
-          .clip(CircleShape)
-          .background(
-            if (isLiked) VynozaRoseAccent.copy(alpha = 0.22f)
-            else VynozaObsidian.copy(alpha = 0.45f)
-          )
-          .clickable(enabled = !isInFlight, role = Role.Button, onClick = onClick)
-          .semantics { contentDescription = likeActionLabel }
-          .testTag("home_like_button_$videoId"),
-      contentAlignment = Alignment.Center,
-    ) {
-      Icon(
-        imageVector = if (isLiked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-        contentDescription = null,
-        tint =
-          when {
-            isLiked -> VynozaRoseAccent
-            else -> MaterialTheme.colorScheme.onBackground
-          },
-        modifier = Modifier.size(26.dp).scale(iconScale),
-      )
-      if (isInFlight) {
-        CircularProgressIndicator(
-          modifier = Modifier.size(38.dp),
-          strokeWidth = 2.dp,
-          color = VynozaLavenderSoft,
-        )
-      }
-    }
-    Text(
-      text = likesCount.toString(),
-      style = MaterialTheme.typography.labelMedium,
-      color = if (isLiked) VynozaRoseAccent else MaterialTheme.colorScheme.onSurfaceVariant,
-      modifier = Modifier.align(Alignment.BottomCenter).testTag("home_like_count_$videoId"),
-    )
-  }
-}
-
-@Composable
-private fun FeedCommentButton(
-  videoId: String,
-  commentsCount: Long,
-  onClick: () -> Unit,
-) {
-  val openCommentsLabel = stringResource(R.string.open_comments)
-  Box(
-    modifier = Modifier.size(width = 56.dp, height = 60.dp),
-    contentAlignment = Alignment.TopCenter,
-  ) {
-    Box(
-      modifier =
-        Modifier
-          .align(Alignment.TopCenter)
-          .size(48.dp)
-          .clip(CircleShape)
-          .background(VynozaObsidian.copy(alpha = 0.45f))
-          .clickable(role = Role.Button, onClick = onClick)
-          .semantics { contentDescription = openCommentsLabel }
-          .testTag("home_comment_button_$videoId"),
-      contentAlignment = Alignment.Center,
-    ) {
-      Icon(
-        imageVector = Icons.AutoMirrored.Rounded.Comment,
-        contentDescription = null,
-        tint = MaterialTheme.colorScheme.onBackground,
-        modifier = Modifier.size(24.dp),
-      )
-    }
-    Text(
-      text = commentsCount.toString(),
-      style = MaterialTheme.typography.labelMedium,
-      color = MaterialTheme.colorScheme.onSurfaceVariant,
-      modifier = Modifier.align(Alignment.BottomCenter).testTag("home_comment_count_$videoId"),
-    )
-  }
-}
-
-@Composable
-private fun FeedSaveButton(
-  videoId: String,
-  isSaved: Boolean,
-  isInFlight: Boolean,
-  onClick: () -> Unit,
-) {
-  val saveActionLabel =
-    when {
-      isInFlight -> stringResource(R.string.updating_save)
-      isSaved -> stringResource(R.string.unsave_video)
-      else -> stringResource(R.string.save_video)
-    }
-
-  Box(
-    modifier = Modifier.size(width = 56.dp, height = 60.dp),
-    contentAlignment = Alignment.TopCenter,
-  ) {
-    Box(
-      modifier =
-        Modifier
-          .align(Alignment.TopCenter)
-          .size(48.dp)
-          .clip(CircleShape)
-          .background(
-            if (isSaved) VynozaWarning.copy(alpha = 0.22f)
-            else VynozaObsidian.copy(alpha = 0.45f)
-          )
-          .clickable(enabled = !isInFlight, role = Role.Button, onClick = onClick)
-          .semantics { contentDescription = saveActionLabel }
-          .testTag("home_save_button_$videoId"),
-      contentAlignment = Alignment.Center,
-    ) {
-      Icon(
-        imageVector = if (isSaved) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
-        contentDescription = null,
-        tint = if (isSaved) VynozaWarning else MaterialTheme.colorScheme.onBackground,
-        modifier = Modifier.size(25.dp),
-      )
-      if (isInFlight) {
-        CircularProgressIndicator(
-          modifier = Modifier.size(38.dp),
-          strokeWidth = 2.dp,
-          color = VynozaWarning,
-        )
-      }
-    }
-    Text(
-      text = stringResource(if (isSaved) R.string.saved_label else R.string.save_label),
-      style = MaterialTheme.typography.labelMedium,
-      color = if (isSaved) VynozaWarning else MaterialTheme.colorScheme.onSurfaceVariant,
-      modifier = Modifier.align(Alignment.BottomCenter).testTag("home_save_label_$videoId"),
-    )
-  }
-}
-
-@Composable
-private fun FeedShareButton(
-  videoId: String,
-  sharesCount: Long,
-  onClick: () -> Unit,
-) {
-  val shareLabel = stringResource(R.string.share_video)
-  Box(
-    modifier = Modifier.size(width = 56.dp, height = 60.dp),
-    contentAlignment = Alignment.TopCenter,
-  ) {
-    Box(
-      modifier =
-        Modifier
-          .align(Alignment.TopCenter)
-          .size(48.dp)
-          .clip(CircleShape)
-          .background(VynozaObsidian.copy(alpha = 0.45f))
-          .clickable(role = Role.Button, onClick = onClick)
-          .semantics { contentDescription = shareLabel }
-          .testTag("home_share_button_$videoId"),
-      contentAlignment = Alignment.Center,
-    ) {
-      Icon(
-        imageVector = Icons.Rounded.Share,
-        contentDescription = null,
-        tint = MaterialTheme.colorScheme.onBackground,
-        modifier = Modifier.size(24.dp),
-      )
-    }
-    Text(
-      text =
-        if (sharesCount > 0L) sharesCount.toString()
-        else stringResource(R.string.share_label),
-      style = MaterialTheme.typography.labelMedium,
-      color = MaterialTheme.colorScheme.onSurfaceVariant,
-      modifier = Modifier.align(Alignment.BottomCenter).testTag("home_share_label_$videoId"),
-    )
   }
 }

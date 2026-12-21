@@ -63,6 +63,7 @@ import com.vynoza.app.core.model.UserPublicProfile
 import com.vynoza.app.core.model.VideoPost
 import com.vynoza.app.ui.components.CommentsBottomSheet
 import com.vynoza.app.ui.components.VynozaCreatorAvatar
+import com.vynoza.app.ui.components.VynozaVerifiedBadge
 import com.vynoza.app.ui.components.VynozaEmptyStateCard
 import com.vynoza.app.ui.components.VynozaErrorCard
 import com.vynoza.app.ui.components.VynozaVideoPlayerDialog
@@ -80,6 +81,8 @@ import com.vynoza.app.ui.theme.VynozaVioletContainer
 fun DiscoverScreen(
   viewModel: DiscoverViewModel,
   onOpenCreatorProfile: (String) -> Unit = {},
+  isGuest: Boolean = false,
+  onRequireAuth: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
@@ -137,20 +140,33 @@ fun DiscoverScreen(
       isLiked = isLiked,
       isLikeInFlight = selectedVideo.id in likingVideoIds,
       onToggleLike = {
-        viewModel.toggleLike(
-          video = selectedVideo,
-          currentlyLiked = isLiked,
-          currentUsername = successData.currentUsername,
-        )
+        if (isGuest) {
+          onRequireAuth()
+        } else {
+          viewModel.toggleLike(
+            video = selectedVideo,
+            currentlyLiked = isLiked,
+            currentUsername = successData.currentUsername,
+          )
+        }
       },
-      onOpenComments = { viewModel.openComments(selectedVideo.id) },
+      onOpenComments = {
+        if (isGuest) onRequireAuth() else viewModel.openComments(selectedVideo.id)
+      },
       isSaved = isSaved,
       isSaveInFlight = selectedVideo.id in savingVideoIds,
-      onToggleSave = { viewModel.toggleSave(video = selectedVideo, currentlySaved = isSaved) },
+      onToggleSave = {
+        if (isGuest) {
+          onRequireAuth()
+        } else {
+          viewModel.toggleSave(video = selectedVideo, currentlySaved = isSaved)
+        }
+      },
       onShare = { launchVideoShareSheet(context, selectedVideo) },
       onOpenCreatorProfile = onOpenCreatorProfile,
       creatorAvatarUrl = selectedCreatorProfile?.avatarUrl,
       creatorDisplayName = selectedCreatorProfile?.displayName ?: selectedVideo.authorUsername,
+      creatorVerified = selectedCreatorProfile?.verifiedOwner == true,
       onResolvePlaybackMedia = viewModel::resolveVideoPlaybackMedia,
     )
   }
@@ -290,7 +306,11 @@ fun DiscoverScreen(
                   isFollowing = isFollowing,
                   isFollowInFlight = isFollowInFlight,
                   onToggleFollow = {
-                    viewModel.toggleFollow(creator, isFollowing, data.currentUsername)
+                    if (isGuest) {
+                      onRequireAuth()
+                    } else {
+                      viewModel.toggleFollow(creator, isFollowing, data.currentUsername)
+                    }
                   },
                   onOpenProfile = {
                     if (creator.userId.isNotBlank()) {
@@ -320,16 +340,23 @@ fun DiscoverScreen(
                   video = video,
                   authorAvatarUrl = authorProfile?.avatarUrl,
                   authorDisplayName = authorProfile?.displayName ?: video.authorUsername,
+                  isAuthorVerified = authorProfile?.verifiedOwner == true,
                   isLiked = isLiked,
                   isLikeInFlight = isLikeInFlight,
                   onToggleLike = {
-                    viewModel.toggleLike(
-                      video = video,
-                      currentlyLiked = isLiked,
-                      currentUsername = data.currentUsername,
-                    )
+                    if (isGuest) {
+                      onRequireAuth()
+                    } else {
+                      viewModel.toggleLike(
+                        video = video,
+                        currentlyLiked = isLiked,
+                        currentUsername = data.currentUsername,
+                      )
+                    }
                   },
-                  onOpenComments = { viewModel.openComments(video.id) },
+                  onOpenComments = {
+                    if (isGuest) onRequireAuth() else viewModel.openComments(video.id)
+                  },
                   onOpenCreatorProfile = {
                     if (video.authorId.isNotBlank()) {
                       onOpenCreatorProfile(video.authorId)
@@ -412,13 +439,25 @@ private fun CreatorResultRow(
           maxLines = 1,
           overflow = TextOverflow.Ellipsis,
         )
-        Text(
-          text = "@${creator.username}",
-          style = MaterialTheme.typography.bodyMedium,
-          color = VynozaLavenderSoft,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-        )
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+          Text(
+            text = "@${creator.username}",
+            style = MaterialTheme.typography.bodyMedium,
+            color = VynozaLavenderSoft,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
+          )
+          if (creator.verifiedOwner) {
+            VynozaVerifiedBadge(
+              size = 14.dp,
+              testTag = "discover_creator_verified_badge_${creator.userId}",
+            )
+          }
+        }
         if (creator.bio.isNotBlank()) {
           Text(
             text = creator.bio,
@@ -460,6 +499,7 @@ private fun VideoResultCard(
   video: VideoPost,
   authorAvatarUrl: String?,
   authorDisplayName: String,
+  isAuthorVerified: Boolean = false,
   isLiked: Boolean,
   isLikeInFlight: Boolean,
   onToggleLike: () -> Unit,
@@ -514,7 +554,14 @@ private fun VideoResultCard(
             color = VynozaLavenderSoft,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
           )
+          if (isAuthorVerified) {
+            VynozaVerifiedBadge(
+              size = 13.dp,
+              testTag = "discover_video_verified_badge_${video.id}",
+            )
+          }
         }
         Spacer(modifier = Modifier.height(4.dp))
         Text(

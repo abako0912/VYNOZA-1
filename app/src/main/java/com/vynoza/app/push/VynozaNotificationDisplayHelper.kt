@@ -50,12 +50,37 @@ object VynozaNotificationDisplayHelper {
     return runCatching { context.startActivity(intent) }.isSuccess
   }
 
+  private val recentDeliveredNotificationKeys = LinkedHashSet<String>()
+
+  internal fun resetDeliveredCacheForTest() {
+    synchronized(recentDeliveredNotificationKeys) {
+      recentDeliveredNotificationKeys.clear()
+    }
+  }
+
+  private fun markAndCheckDuplicateKey(key: String?): Boolean {
+    val cleanKey = key?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+    synchronized(recentDeliveredNotificationKeys) {
+      if (!recentDeliveredNotificationKeys.add(cleanKey)) {
+        return true
+      }
+      while (recentDeliveredNotificationKeys.size > 200) {
+        val oldest = recentDeliveredNotificationKeys.firstOrNull() ?: break
+        recentDeliveredNotificationKeys.remove(oldest)
+      }
+    }
+    return false
+  }
+
   internal fun shouldDisplayNotification(
     type: String?,
     recipientId: String?,
     signedInUid: String?,
     preferences: VynozaAppPreferences,
     isNotificationsScreenVisible: Boolean = VynozaForegroundTracker.isNotificationsScreenVisible,
+    conversationId: String? = null,
+    activeConversationId: String? = VynozaForegroundTracker.activeConversationId,
+    alreadyRead: Boolean = false,
   ): Boolean {
     if (signedInUid.isNullOrBlank()) {
       return false
@@ -67,6 +92,15 @@ object VynozaNotificationDisplayHelper {
     // Security alerts are critical and protected against accidental opt-out.
     if (resolvedType == NotificationType.SECURITY_ALERT) {
       return true
+    }
+    if (alreadyRead) {
+      return false
+    }
+    if (resolvedType == NotificationType.MESSAGE) {
+      if (!conversationId.isNullOrBlank() && conversationId == activeConversationId) {
+        return false
+      }
+      return preferences.pushEnabled && preferences.messagesNotificationsEnabled
     }
     if (isNotificationsScreenVisible) {
       return false
@@ -80,6 +114,7 @@ object VynozaNotificationDisplayHelper {
       NotificationType.REPLY -> preferences.repliesNotificationsEnabled
       NotificationType.FOLLOW -> preferences.followsNotificationsEnabled
       NotificationType.MENTION -> preferences.mentionsNotificationsEnabled
+      NotificationType.MESSAGE -> preferences.messagesNotificationsEnabled
       NotificationType.ANNOUNCEMENT -> preferences.announcementsNotificationsEnabled
       NotificationType.SECURITY_ALERT -> true
       NotificationType.SYSTEM -> true
@@ -95,10 +130,28 @@ object VynozaNotificationDisplayHelper {
   ): Boolean {
     val type = data["type"] ?: NotificationType.SYSTEM.wireValue
     val recipientId = data["recipientId"]
-    if (!shouldDisplayNotification(type, recipientId, signedInUid, preferences)) {
+    val conversationId = data["conversationId"]
+    val alreadyRead = data["read"]?.equals("true", ignoreCase = true) == true
+    if (
+      !shouldDisplayNotification(
+        type = type,
+        recipientId = recipientId,
+        signedInUid = signedInUid,
+        preferences = preferences,
+        conversationId = conversationId,
+        alreadyRead = alreadyRead,
+      )
+    ) {
       return false
     }
     if (!hasPostNotificationsPermission(context)) {
+      return false
+    }
+
+    val deduplicationKey =
+      data["messageId"]?.takeIf { it.isNotBlank() }?.let { "msg:$it" }
+        ?: data["notificationId"]?.takeIf { it.isNotBlank() }
+    if (markAndCheckDuplicateKey(deduplicationKey)) {
       return false
     }
 
@@ -113,6 +166,7 @@ object VynozaNotificationDisplayHelper {
         NotificationType.REPLY -> "New Reply"
         NotificationType.MENTION -> "New Mention"
         NotificationType.FOLLOW -> "New Follower"
+        NotificationType.MESSAGE -> "New Message"
         NotificationType.SECURITY_ALERT -> "Security Alert"
         NotificationType.ANNOUNCEMENT -> "VYNOZA Update"
         NotificationType.SYSTEM -> context.getString(R.string.app_name)
@@ -124,6 +178,7 @@ object VynozaNotificationDisplayHelper {
         NotificationType.REPLY -> "@$actorUsername replied to your comment"
         NotificationType.MENTION -> "@$actorUsername mentioned you in a comment"
         NotificationType.FOLLOW -> "@$actorUsername started following you"
+        NotificationType.MESSAGE -> "@$actorUsername sent you a message"
         NotificationType.SECURITY_ALERT -> "New sign-in detected on your VYNOZA account."
         NotificationType.ANNOUNCEMENT -> "New VYNOZA announcement available."
         NotificationType.SYSTEM -> "You have a new update on VYNOZA."
@@ -132,8 +187,12 @@ object VynozaNotificationDisplayHelper {
     val title = data["title"]?.trim()?.takeIf { it.isNotEmpty() } ?: defaultTitle
     val body = data["body"]?.trim()?.takeIf { it.isNotEmpty() } ?: defaultBody
     val notificationKey =
-      data["notificationId"]?.takeIf { it.isNotBlank() }
-        ?: "${type}:${data["actorId"].orEmpty()}:${data["targetVideoId"].orEmpty()}"
+      if (resolvedType == NotificationType.MESSAGE && !conversationId.isNullOrBlank()) {
+        "chat:$conversationId"
+      } else {
+        data["notificationId"]?.takeIf { it.isNotBlank() }
+          ?: "${type}:${data["actorId"].orEmpty()}:${data["targetVideoId"].orEmpty()}"
+      }
     val systemNotificationId = notificationKey.hashCode()
 
     val launchIntent =
@@ -146,6 +205,7 @@ object VynozaNotificationDisplayHelper {
             targetCommentId = data["targetCommentId"],
             actorId = data["actorId"],
             notificationId = data["notificationId"],
+            conversationId = conversationId,
           ),
       )
 
@@ -163,6 +223,7 @@ object VynozaNotificationDisplayHelper {
         resolvedType == NotificationType.COMMENT ||
         resolvedType == NotificationType.REPLY ||
         resolvedType == NotificationType.MENTION ||
+        resolvedType == NotificationType.MESSAGE ||
         resolvedType == NotificationType.SECURITY_ALERT
       ) {
         NotificationCompat.PRIORITY_HIGH
@@ -170,10 +231,10 @@ object VynozaNotificationDisplayHelper {
         NotificationCompat.PRIORITY_DEFAULT
       }
     val category =
-      if (resolvedType == NotificationType.SECURITY_ALERT) {
-        NotificationCompat.CATEGORY_ALARM
-      } else {
-        NotificationCompat.CATEGORY_SOCIAL
+      when (resolvedType) {
+        NotificationType.SECURITY_ALERT -> NotificationCompat.CATEGORY_ALARM
+        NotificationType.MESSAGE -> NotificationCompat.CATEGORY_MESSAGE
+        else -> NotificationCompat.CATEGORY_SOCIAL
       }
 
     val notification =

@@ -1,6 +1,7 @@
 package com.vynoza.app.ui.components
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -46,11 +47,18 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsPropertyKey
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -58,6 +66,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import com.vynoza.app.ui.theme.VynozaVerifiedBlue
 import com.vynoza.app.R
 import com.vynoza.app.core.model.VideoPost
 import com.vynoza.app.data.service.ProtectedPlaybackMedia
@@ -293,6 +302,7 @@ fun VynozaVideoThumbnailTile(
   creatorAvatarUrl: String? = null,
   creatorDisplayName: String? = null,
   creatorUsername: String? = null,
+  creatorVerified: Boolean = false,
   showCreatorBadge: Boolean = false,
   avatarTag: String? = null,
   onResolvePlaybackMedia: (suspend (VideoPost) -> ProtectedPlaybackMedia?)? = null,
@@ -427,7 +437,14 @@ fun VynozaVideoThumbnailTile(
                 color = VynozaLavenderSoft,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
               )
+              if (creatorVerified) {
+                VynozaVerifiedBadge(
+                  size = 12.dp,
+                  testTag = "tile_verified_badge_${video.id}",
+                )
+              }
             }
           }
         }
@@ -461,4 +478,49 @@ fun VynozaVideoThumbnailTile(
     }
   }
 }
+
+@Composable
+fun VynozaVerifiedBadge(
+  modifier: Modifier = Modifier,
+  size: Dp = 15.dp,
+  testTag: String? = null,
+) {
+  val description = stringResource(R.string.verified_owner_badge_cd)
+  Canvas(
+    modifier =
+      modifier
+        .size(size)
+        .semantics {
+          contentDescription = description
+          role = Role.Image
+        }
+        .let { base -> if (testTag != null) base.testTag(testTag) else base },
+  ) {
+    val diameter = this.size.minDimension
+    val radius = diameter / 2f
+    val center = Offset(this.size.width / 2f, this.size.height / 2f)
+    drawCircle(
+      color = VynozaVerifiedBlue,
+      radius = radius,
+      center = center,
+    )
+    val checkPath =
+      Path().apply {
+        moveTo(center.x - radius * 0.40f, center.y + radius * 0.02f)
+        lineTo(center.x - radius * 0.12f, center.y + radius * 0.30f)
+        lineTo(center.x + radius * 0.44f, center.y - radius * 0.28f)
+      }
+    drawPath(
+      path = checkPath,
+      color = Color.White,
+      style =
+        Stroke(
+          width = (diameter * 0.14f).coerceAtLeast(1.5f),
+          cap = StrokeCap.Round,
+          join = StrokeJoin.Round,
+        ),
+    )
+  }
+}
+
 

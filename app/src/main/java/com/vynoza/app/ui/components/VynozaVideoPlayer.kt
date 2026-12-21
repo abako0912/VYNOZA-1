@@ -3,8 +3,10 @@ package com.vynoza.app.ui.components
 import android.view.ViewGroup
 import androidx.annotation.OptIn
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -56,6 +58,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -83,6 +86,7 @@ import com.vynoza.app.ui.theme.VynozaSurfaceElevated
 import com.vynoza.app.ui.theme.VynozaWarning
 
 @OptIn(UnstableApi::class)
+@kotlin.OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun VynozaVideoPlayer(
   playbackUrl: String,
@@ -91,6 +95,8 @@ fun VynozaVideoPlayer(
   muteButtonTopPadding: Dp = 12.dp,
   resizeMode: Int = AspectRatioFrameLayout.RESIZE_MODE_ZOOM,
   initialMuted: Boolean = false,
+  onDoubleTap: (() -> Unit)? = null,
+  onLongPress: (() -> Unit)? = null,
 ) {
   val context = LocalContext.current
   val lifecycleOwner = LocalLifecycleOwner.current
@@ -163,7 +169,7 @@ fun VynozaVideoPlayer(
     modifier =
       modifier
         .background(VynozaObsidian)
-        .clickable(
+        .combinedClickable(
           interactionSource = remember { MutableInteractionSource() },
           indication = null,
           onClick = {
@@ -171,6 +177,8 @@ fun VynozaVideoPlayer(
               userPaused = !userPaused
             }
           },
+          onDoubleClick = onDoubleTap,
+          onLongClick = onLongPress,
         ),
   ) {
     AndroidView(
@@ -294,6 +302,7 @@ fun VynozaVideoPlayerDialog(
   onOpenCreatorProfile: ((String) -> Unit)? = null,
   creatorAvatarUrl: String? = null,
   creatorDisplayName: String? = null,
+  creatorVerified: Boolean = false,
   onResolvePlaybackMedia: (suspend (VideoPost) -> ProtectedPlaybackMedia?)? = null,
 ) {
   val directUrl =
@@ -368,8 +377,11 @@ fun VynozaVideoPlayerDialog(
                 text = "@${post.authorUsername}",
                 style = MaterialTheme.typography.titleMedium,
                 color = VynozaLavenderSoft,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
                 modifier =
                   Modifier
+                    .weight(1f, fill = false)
                     .clip(RoundedCornerShape(8.dp))
                     .clickable(enabled = onOpenCreatorProfile != null && post.authorId.isNotBlank()) {
                       onDismiss()
@@ -378,6 +390,12 @@ fun VynozaVideoPlayerDialog(
                     .padding(vertical = 4.dp, horizontal = 4.dp)
                     .testTag("player_dialog_author_${post.id}"),
               )
+              if (creatorVerified) {
+                VynozaVerifiedBadge(
+                  size = 16.dp,
+                  testTag = "player_dialog_verified_badge_${post.id}",
+                )
+              }
             }
             IconButton(onClick = onDismiss) {
               Icon(

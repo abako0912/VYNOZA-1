@@ -95,6 +95,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.runBlocking
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -1006,7 +1007,11 @@ class VynozaAudioLibraryTest {
       composeTestRule.onNodeWithTag("admin_login_email_input").performTextReplacement("user@vynoza.app")
       composeTestRule.onNodeWithTag("admin_login_password_input").performTextReplacement("password123")
       composeTestRule.onNodeWithTag("admin_login_submit_button").performClick()
-      waitUntilCondition(failureMessage = { "Expected valid login to open AdminMusicManagerScreen without owner verification" }) {
+      waitUntilCondition(failureMessage = { "Expected valid login to open AdminDashboardScreen without owner verification" }) {
+        composeTestRule.onAllNodesWithTag("admin_dashboard_open_music_manager").fetchSemanticsNodes().isNotEmpty()
+      }
+      composeTestRule.onNodeWithTag("admin_dashboard_open_music_manager").performClick()
+      waitUntilCondition(failureMessage = { "Expected AdminMusicManagerScreen to open from AdminDashboardScreen" }) {
         composeTestRule.onAllNodesWithTag("admin_music_screen").fetchSemanticsNodes().isNotEmpty()
       }
       waitUntilCondition(failureMessage = { "Expected AdminMusicManagerScreen catalog item displayed" }) {
@@ -1165,6 +1170,91 @@ class VynozaAudioLibraryTest {
     assertTrue(wireText.contains("aac,flac,m4a,mp3,ogg,opus,wav"))
     assertTrue(wireText.contains("vynoza/music"))
     assertTrue(wireText.contains("vyz_0123456789abcdef01234567"))
+  }
+
+  @Test
+  fun `signed music upload sends exact 5 unencoded signable fields and surfaces 401 Invalid Signature cleanly`() {
+    val service = CloudinaryMediaStorageService()
+    val apiKey = "382910475612345"
+    val timestamp = "1760000000"
+    val folder = "vynoza/music"
+    val publicId = "vyz_0123456789abcdef01234567"
+    val overwrite = "false"
+    val allowedFormats = "aac,flac,m4a,mp3,ogg,opus,wav"
+    val secret = "test_secret_value"
+    val stringToSign =
+      "allowed_formats=$allowedFormats&folder=$folder&overwrite=$overwrite&public_id=$publicId&timestamp=$timestamp"
+    val validSignature =
+      java.security.MessageDigest.getInstance("SHA-1")
+        .digest((stringToSign + secret).toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it) }
+
+    val request =
+      service.buildSignedMusicUploadRequest(
+        fileName = "track.mp3",
+        fileBody = ByteArray(8).toRequestBody("audio/mpeg".toMediaType()),
+        apiKey = apiKey,
+        timestamp = timestamp,
+        signature = validSignature,
+        folder = folder,
+        publicId = publicId,
+        overwrite = overwrite,
+        allowedFormats = allowedFormats,
+      )
+
+    val multipart = request.body as okhttp3.MultipartBody
+    val extractedFields = linkedMapOf<String, String>()
+    for (part in multipart.parts) {
+      val disp = part.headers?.get("Content-Disposition").orEmpty()
+      val nameMatch = Regex("""name="([^"]+)"""").find(disp) ?: continue
+      val fieldName = nameMatch.groupValues[1]
+      if (fieldName == "file") continue
+      val buf = okio.Buffer()
+      part.body.writeTo(buf)
+      extractedFields[fieldName] = buf.readUtf8()
+    }
+
+    assertEquals(
+      setOf("api_key", "timestamp", "signature", "folder", "public_id", "overwrite", "allowed_formats"),
+      extractedFields.keys,
+    )
+    assertEquals(folder, extractedFields["folder"])
+    assertEquals(allowedFormats, extractedFields["allowed_formats"])
+    assertEquals("false", extractedFields["overwrite"])
+    assertEquals(publicId, extractedFields["public_id"])
+    assertEquals(timestamp, extractedFields["timestamp"])
+    assertEquals(validSignature, extractedFields["signature"])
+
+    // Recompute Cloudinary server-side signature from the actual OkHttp multipart wire values
+    val excluded = setOf("file", "cloud_name", "resource_type", "api_key", "signature")
+    val serverStringToSign =
+      extractedFields
+        .filterKeys { it !in excluded }
+        .toSortedMap()
+        .entries
+        .joinToString("&") { "${it.key}=${it.value}" }
+    assertEquals(stringToSign, serverStringToSign)
+    val serverExpectedSig =
+      java.security.MessageDigest.getInstance("SHA-1")
+        .digest((serverStringToSign + secret).toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it) }
+    assertEquals(serverExpectedSig, extractedFields["signature"])
+
+    // Verify 401 Invalid Signature error is preserved clearly without mislabeling as an unsigned preset issue
+    val errorBody =
+      """{"error":{"message":"Invalid Signature badhex. String to sign - '$stringToSign'."}}"""
+    val parsed =
+      CloudinaryMediaStorageService.parseCloudinaryResponse(
+        statusCode = 401,
+        responseBody = errorBody,
+        isAuthenticatedUpload = false,
+        expectedPreset = "signed:$folder",
+      )
+    assertTrue(parsed is VideoUploadResult.Error)
+    val errorMsg = (parsed as VideoUploadResult.Error).message
+    assertTrue(errorMsg.contains("Cloudinary upload failed (401): Invalid Signature badhex."))
+    assertTrue(errorMsg.contains("allowed_formats=$allowedFormats"))
+    assertFalse(errorMsg.contains("unsigned", ignoreCase = true))
   }
 
   @Test

@@ -2,6 +2,7 @@ package com.vynoza.app.ui.profile
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,6 +29,7 @@ import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material.icons.rounded.Videocam
@@ -52,6 +54,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -70,6 +76,7 @@ import com.vynoza.app.core.model.VideoPost
 import com.vynoza.app.core.update.AppUpdateUiState
 import com.vynoza.app.ui.components.CommentsBottomSheet
 import com.vynoza.app.ui.components.VynozaCreatorAvatar
+import com.vynoza.app.ui.components.VynozaVerifiedBadge
 import com.vynoza.app.ui.components.VynozaEmptyStateCard
 import com.vynoza.app.ui.components.VynozaErrorCard
 import com.vynoza.app.ui.components.VynozaStatPill
@@ -80,6 +87,7 @@ import com.vynoza.app.ui.theme.VynozaBorderSubtle
 import com.vynoza.app.ui.theme.VynozaLavenderSoft
 import com.vynoza.app.ui.theme.VynozaObsidian
 import com.vynoza.app.ui.theme.VynozaPurplePrimary
+import com.vynoza.app.ui.theme.VynozaRoseAccent
 import com.vynoza.app.ui.theme.VynozaSurfaceDeep
 import com.vynoza.app.ui.theme.VynozaSurfaceElevated
 import com.vynoza.app.ui.theme.VynozaVioletContainer
@@ -92,13 +100,22 @@ fun ProfileScreen(
   onSignOut: () -> Unit,
   onOpenCreatorProfile: (String) -> Unit = {},
   onOpenSettings: () -> Unit = {},
+  onOpenFollowersAccounts: () -> Unit = {},
+  onOpenFollowingAccounts: () -> Unit = {},
   appUpdateState: AppUpdateUiState = AppUpdateUiState.Idle,
   currentAppVersionName: String = BuildConfig.VERSION_NAME,
   currentAppVersionCode: Int = BuildConfig.VERSION_CODE,
   onCheckForUpdates: () -> Unit = {},
   onOpenUpdateDialog: () -> Unit = {},
+  isGuest: Boolean = false,
+  onSignInClick: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
+  if (isGuest) {
+    GuestProfileScreen(onSignInClick = onSignInClick, modifier = modifier)
+    return
+  }
+
   val context = LocalContext.current
   val profileState by viewModel.profileState.collectAsStateWithLifecycle()
   val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
@@ -295,6 +312,7 @@ fun ProfileScreen(
             },
             creatorAvatarUrl = selectedCreatorProfile?.avatarUrl,
             creatorDisplayName = selectedCreatorProfile?.displayName ?: selectedVideo.authorUsername,
+            creatorVerified = selectedCreatorProfile?.verifiedOwner == true,
             onResolvePlaybackMedia = viewModel::resolveVideoPlaybackMedia,
           )
         }
@@ -312,6 +330,8 @@ fun ProfileScreen(
               followersCount = state.data.followersCount,
               followingCount = state.data.followingCount,
               videosCount = videos.size.toLong(),
+              onFollowersClick = onOpenFollowersAccounts,
+              onFollowingClick = onOpenFollowingAccounts,
               onEditClick = { showEditDialog = true },
               onSignOutClick = onSignOut,
             )
@@ -351,6 +371,7 @@ fun ProfileScreen(
                     creatorAvatarUrl = profile?.avatarUrl,
                     creatorDisplayName = profile?.displayName ?: video.authorUsername,
                     creatorUsername = profile?.username ?: video.authorUsername,
+                    creatorVerified = profile?.verifiedOwner == true,
                     showCreatorBadge = true,
                     avatarTag = "profile_video_avatar_${video.id}",
                     onResolvePlaybackMedia = viewModel::resolveVideoPlaybackMedia,
@@ -380,6 +401,7 @@ fun ProfileScreen(
                     authorAvatarUrl = savedCreatorProfile?.avatarUrl,
                     authorDisplayName = savedCreatorProfile?.displayName ?: video.authorUsername,
                     authorUsername = savedCreatorProfile?.username?.ifBlank { video.authorUsername } ?: video.authorUsername,
+                    isAuthorVerified = savedCreatorProfile?.verifiedOwner == true,
                     isRemoving = video.id in savingVideoIds,
                     onRemoveClick = {
                       viewModel.toggleSave(video = video, currentlySaved = true)
@@ -417,36 +439,81 @@ private fun ProfileHeaderCard(
   followersCount: Long,
   followingCount: Long,
   videosCount: Long,
+  onFollowersClick: () -> Unit,
+  onFollowingClick: () -> Unit,
   onEditClick: () -> Unit,
   onSignOutClick: () -> Unit,
 ) {
   Surface(
-    shape = RoundedCornerShape(24.dp),
+    shape = RoundedCornerShape(26.dp),
     color = VynozaSurfaceElevated,
     border = BorderStroke(1.dp, VynozaBorderSubtle),
     modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
   ) {
     Column(
-      modifier = Modifier.padding(16.dp),
+      modifier = Modifier
+        .fillMaxWidth()
+        .drawBehind {
+          drawRect(
+            brush = Brush.radialGradient(
+              colors = listOf(
+                VynozaPurplePrimary.copy(alpha = 0.24f),
+                VynozaSurfaceElevated.copy(alpha = 0f),
+              ),
+              center = Offset(size.width * 0.5f, 0f),
+              radius = size.maxDimension * 0.72f,
+            )
+          )
+        }
+        .padding(18.dp),
       horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-      VynozaCreatorAvatar(
-        displayName = profile?.displayName ?: "Vynoza",
-        avatarUrl = profile?.avatarUrl,
-        size = 72.dp,
-        modifier = Modifier.testTag("profile_header_avatar"),
-      )
-      Spacer(modifier = Modifier.height(10.dp))
+      Box(
+        modifier = Modifier
+          .size(86.dp)
+          .clip(CircleShape)
+          .border(
+            width = 2.5.dp,
+            brush = Brush.linearGradient(
+              colors = listOf(VynozaPurplePrimary, VynozaRoseAccent, VynozaLavenderSoft),
+            ),
+            shape = CircleShape,
+          )
+          .padding(4.dp),
+        contentAlignment = Alignment.Center,
+      ) {
+        VynozaCreatorAvatar(
+          displayName = profile?.displayName ?: "Vynoza",
+          avatarUrl = profile?.avatarUrl,
+          size = 76.dp,
+          modifier = Modifier.testTag("profile_header_avatar"),
+        )
+      }
+      Spacer(modifier = Modifier.height(12.dp))
       Text(
         text = profile?.displayName ?: "Setting up profile...",
-        style = MaterialTheme.typography.titleLarge,
+        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
         color = MaterialTheme.colorScheme.onSurface,
       )
-      Text(
-        text = "@${profile?.username ?: "vynoza"}",
-        style = MaterialTheme.typography.bodyMedium,
-        color = VynozaLavenderSoft,
-      )
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+      ) {
+        Text(
+          text = "@${profile?.username ?: "vynoza"}",
+          style = MaterialTheme.typography.bodyMedium,
+          color = VynozaLavenderSoft,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+          modifier = Modifier.weight(1f, fill = false).testTag("profile_username"),
+        )
+        if (profile != null && profile.verifiedOwner) {
+          VynozaVerifiedBadge(
+            size = 16.dp,
+            testTag = "profile_verified_badge",
+          )
+        }
+      }
       val bioText = profile?.bio?.takeIf { it.isNotBlank() }
       if (bioText != null) {
         Spacer(modifier = Modifier.height(8.dp))
@@ -464,16 +531,30 @@ private fun ProfileHeaderCard(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceEvenly,
       ) {
-        VynozaStatPill(
-          count = followersCount,
-          label = stringResource(R.string.profile_followers),
-          modifier = Modifier.testTag("profile_followers_count"),
-        )
-        VynozaStatPill(
-          count = followingCount,
-          label = stringResource(R.string.profile_following),
-          modifier = Modifier.testTag("profile_following_count"),
-        )
+        Box(
+          modifier = Modifier
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onFollowersClick)
+            .padding(horizontal = 4.dp, vertical = 2.dp),
+        ) {
+          VynozaStatPill(
+            count = followersCount,
+            label = stringResource(R.string.profile_followers),
+            modifier = Modifier.testTag("profile_followers_count"),
+          )
+        }
+        Box(
+          modifier = Modifier
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onFollowingClick)
+            .padding(horizontal = 4.dp, vertical = 2.dp),
+        ) {
+          VynozaStatPill(
+            count = followingCount,
+            label = stringResource(R.string.profile_following),
+            modifier = Modifier.testTag("profile_following_count"),
+          )
+        }
         VynozaStatPill(
           count = videosCount,
           label = stringResource(R.string.profile_videos),
@@ -577,6 +658,7 @@ private fun ProfileSavedVideoTile(
   authorAvatarUrl: String?,
   authorDisplayName: String,
   authorUsername: String,
+  isAuthorVerified: Boolean = false,
   isRemoving: Boolean,
   onRemoveClick: () -> Unit,
   onClick: () -> Unit,
@@ -601,25 +683,31 @@ private fun ProfileSavedVideoTile(
         modifier =
           Modifier
             .align(Alignment.TopEnd)
-            .size(36.dp)
-            .clip(CircleShape)
-            .background(VynozaObsidian.copy(alpha = 0.65f))
+            .size(48.dp)
             .semantics { contentDescription = removeLabel }
             .testTag("profile_remove_saved_${video.id}"),
       ) {
-        if (isRemoving) {
-          CircularProgressIndicator(
-            modifier = Modifier.size(16.dp),
-            strokeWidth = 2.dp,
-            color = VynozaWarning,
-          )
-        } else {
-          Icon(
-            imageVector = Icons.Rounded.Bookmark,
-            contentDescription = null,
-            tint = VynozaWarning,
-            modifier = Modifier.size(18.dp),
-          )
+        Box(
+          modifier = Modifier
+            .size(32.dp)
+            .clip(CircleShape)
+            .background(VynozaObsidian.copy(alpha = 0.72f)),
+          contentAlignment = Alignment.Center,
+        ) {
+          if (isRemoving) {
+            CircularProgressIndicator(
+              modifier = Modifier.size(16.dp),
+              strokeWidth = 2.dp,
+              color = VynozaWarning,
+            )
+          } else {
+            Icon(
+              imageVector = Icons.Rounded.Bookmark,
+              contentDescription = null,
+              tint = VynozaWarning,
+              modifier = Modifier.size(18.dp),
+            )
+          }
         }
       }
 
@@ -657,7 +745,14 @@ private fun ProfileSavedVideoTile(
             color = VynozaLavenderSoft,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
           )
+          if (isAuthorVerified) {
+            VynozaVerifiedBadge(
+              size = 12.dp,
+              testTag = "profile_saved_verified_badge_${video.id}",
+            )
+          }
         }
         Text(
           text = video.caption.ifBlank { "Saved clip" },
@@ -739,3 +834,79 @@ internal fun EditProfileDialog(
     },
   )
 }
+
+@Composable
+fun GuestProfileScreen(
+  onSignInClick: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  Column(
+    modifier = modifier
+      .fillMaxSize()
+      .background(VynozaObsidian)
+      .statusBarsPadding()
+      .padding(horizontal = 24.dp, vertical = 32.dp)
+      .testTag("profile_guest_screen"),
+    horizontalAlignment = Alignment.CenterHorizontally,
+    verticalArrangement = Arrangement.Center,
+  ) {
+    Surface(
+      shape = CircleShape,
+      color = VynozaPurplePrimary.copy(alpha = 0.2f),
+      modifier = Modifier.size(96.dp),
+      border = BorderStroke(2.dp, VynozaPurplePrimary),
+    ) {
+      Box(contentAlignment = Alignment.Center) {
+        Icon(
+          imageVector = Icons.Rounded.Person,
+          contentDescription = null,
+          tint = VynozaLavenderSoft,
+          modifier = Modifier.size(48.dp),
+        )
+      }
+    }
+    Spacer(modifier = Modifier.height(16.dp))
+    Text(
+      text = "Guest Explorer",
+      style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold),
+      color = MaterialTheme.colorScheme.onBackground,
+    )
+    Text(
+      text = "@guest",
+      style = MaterialTheme.typography.bodyMedium,
+      color = VynozaLavenderSoft,
+    )
+    Spacer(modifier = Modifier.height(24.dp))
+    Surface(
+      modifier = Modifier.fillMaxWidth().widthIn(max = 480.dp),
+      shape = RoundedCornerShape(20.dp),
+      color = VynozaSurfaceElevated,
+      border = BorderStroke(1.dp, VynozaBorderSubtle),
+    ) {
+      Column(
+        modifier = Modifier.padding(20.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(16.dp),
+      ) {
+        Text(
+          text = "Sign in or create a free VYNOZA account to like videos, follow creators, upload content, and send private messages.",
+          style = MaterialTheme.typography.bodyMedium,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          textAlign = TextAlign.Center,
+        )
+        Button(
+          onClick = onSignInClick,
+          shape = RoundedCornerShape(14.dp),
+          colors = ButtonDefaults.buttonColors(
+            containerColor = VynozaPurplePrimary,
+            contentColor = Color.White,
+          ),
+          modifier = Modifier.fillMaxWidth().height(50.dp).testTag("profile_guest_signin_button"),
+        ) {
+          Text("Sign In or Create Account", style = MaterialTheme.typography.titleMedium)
+        }
+      }
+    }
+  }
+}
+

@@ -14,6 +14,7 @@ import com.google.firebase.FirebaseApp
 import com.google.firebase.firestore.FirebaseFirestore
 import com.vynoza.app.core.model.NotificationType
 import com.vynoza.app.data.preferences.VynozaPreferencesProvider
+import com.vynoza.app.data.repository.MessagingRepository
 import com.vynoza.app.data.repository.NotificationRepository
 import com.vynoza.app.data.repository.UserRepository
 import com.vynoza.app.data.repository.VideoRepository
@@ -32,6 +33,8 @@ class MainActivity : ComponentActivity() {
   private var deepLinkedUserId by mutableStateOf<String?>(null)
   private var deepLinkedSecurityAlerts by mutableStateOf(false)
   private var deepLinkedNotificationsTab by mutableStateOf(false)
+  private var deepLinkedConversationId by mutableStateOf<String?>(null)
+  private var deepLinkedChatPeerId by mutableStateOf<String?>(null)
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
@@ -85,6 +88,15 @@ class MainActivity : ComponentActivity() {
             )
           }
         val notificationRepository = remember(firestore) { NotificationRepository(firestore) }
+        val messagingRepository =
+          remember(firestore, appCtx) {
+            MessagingRepository(
+              db = firestore,
+              installationIdProvider = {
+                VynozaPreferencesProvider.get(appCtx).getOrCreateInstallationId()
+              },
+            )
+          }
         val mediaStorageService = remember { CloudinaryMediaStorageService() }
 
         VynozaAppRoot(
@@ -94,6 +106,7 @@ class MainActivity : ComponentActivity() {
           notificationRepository = notificationRepository,
           mediaStorageService = mediaStorageService,
           pushSyncSource = pushSyncRepository,
+          messagingRepository = messagingRepository,
           deepLinkedVideoId = deepLinkedVideoId,
           onDeepLinkConsumed = { deepLinkedVideoId = null },
           deepLinkedCommentId = deepLinkedCommentId,
@@ -104,6 +117,12 @@ class MainActivity : ComponentActivity() {
           onSecurityAlertsDeepLinkConsumed = { deepLinkedSecurityAlerts = false },
           deepLinkedNotificationsTab = deepLinkedNotificationsTab,
           onNotificationsDeepLinkConsumed = { deepLinkedNotificationsTab = false },
+          deepLinkedConversationId = deepLinkedConversationId,
+          deepLinkedChatPeerId = deepLinkedChatPeerId,
+          onChatDeepLinkConsumed = {
+            deepLinkedConversationId = null
+            deepLinkedChatPeerId = null
+          },
         )
       }
     }
@@ -120,6 +139,13 @@ class MainActivity : ComponentActivity() {
     if (pushPayload != null) {
       val type = NotificationType.fromWire(pushPayload.type)
       when {
+        type == NotificationType.MESSAGE && !pushPayload.conversationId.isNullOrBlank() -> {
+          deepLinkedConversationId = pushPayload.conversationId
+          deepLinkedChatPeerId = pushPayload.actorId
+        }
+        type == NotificationType.MESSAGE -> {
+          deepLinkedNotificationsTab = true
+        }
         type == NotificationType.SECURITY_ALERT -> {
           deepLinkedSecurityAlerts = true
         }
@@ -158,16 +184,57 @@ class MainActivity : ComponentActivity() {
   }
 
   companion object {
+    private val VALID_DEEP_LINK_ID = Regex("^[a-zA-Z0-9_-]{1,128}$")
+    internal const val DEFAULT_SHARE_HOST = "vynoza-push.abubakarbako968.workers.dev"
+
     internal fun extractVideoIdFromIntent(intent: Intent?): String? {
       val data = intent?.data ?: return null
-      if (data.scheme != "vynoza" || data.host != "video") return null
-      return data.pathSegments.firstOrNull()?.takeIf { it.isNotBlank() }
+      val id =
+        when {
+          data.scheme == "vynoza" && data.host == "video" -> {
+            data.pathSegments.firstOrNull()
+          }
+          data.scheme == "https" && isTrustedShareHost(data.host) -> {
+            val segments = data.pathSegments
+            if (segments.size == 2 && (segments[0] == "v" || segments[0] == "video")) {
+              segments[1]
+            } else {
+              null
+            }
+          }
+          else -> null
+        }
+      return id?.trim()?.takeIf { VALID_DEEP_LINK_ID.matches(it) }
     }
 
     internal fun extractUserIdFromIntent(intent: Intent?): String? {
       val data = intent?.data ?: return null
-      if (data.scheme != "vynoza" || data.host != "user") return null
-      return data.pathSegments.firstOrNull()?.takeIf { it.isNotBlank() }
+      val id =
+        when {
+          data.scheme == "vynoza" && data.host == "user" -> {
+            data.pathSegments.firstOrNull()
+          }
+          data.scheme == "https" && isTrustedShareHost(data.host) -> {
+            val segments = data.pathSegments
+            if (segments.size == 2 && (segments[0] == "u" || segments[0] == "user")) {
+              segments[1]
+            } else {
+              null
+            }
+          }
+          else -> null
+        }
+      return id?.trim()?.takeIf { VALID_DEEP_LINK_ID.matches(it) }
+    }
+
+    private fun isTrustedShareHost(host: String?): Boolean {
+      if (host.isNullOrBlank()) return false
+      val configuredHost =
+        runCatching {
+          android.net.Uri.parse(BuildConfig.VYNOZA_PUSH_WORKER_URL).host
+        }.getOrNull()
+      return host.equals(DEFAULT_SHARE_HOST, ignoreCase = true) ||
+        (!configuredHost.isNullOrBlank() && host.equals(configuredHost, ignoreCase = true))
     }
   }
 }

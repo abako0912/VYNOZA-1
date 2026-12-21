@@ -3,29 +3,47 @@ package com.vynoza.app.ui.components
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import com.vynoza.app.BuildConfig
 import com.vynoza.app.R
+import com.vynoza.app.core.model.PostVisibility
 import com.vynoza.app.core.model.UserPublicProfile
 import com.vynoza.app.core.model.VideoPost
+import com.vynoza.app.push.PushDispatchClient
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
 
-fun resolveShareableVideoUrl(post: VideoPost): String? {
-  if (post.visibility == com.vynoza.app.core.model.PostVisibility.ONLY_ME.wireValue) {
-    return null
-  }
-  if (post.visibility == com.vynoza.app.core.model.PostVisibility.EVERYONE.wireValue &&
-    post.deliveryType != "authenticated"
-  ) {
-    val directUrl =
-      post.playbackUrl
-        ?.trim()
-        ?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
-    if (directUrl != null) return directUrl
-  }
-  val cleanId = post.id.trim()
-  return if (cleanId.isNotEmpty()) "vynoza://video/$cleanId" else null
+private val SHARE_ID_REGEX = Regex("^[a-zA-Z0-9_-]{1,128}$")
+
+fun resolveShareWorkerOrigin(
+  rawWorkerUrl: String = BuildConfig.VYNOZA_PUSH_WORKER_URL,
+): String? {
+  val resolved =
+    PushDispatchClient.resolveConfiguredWorkerUrl(rawWorkerUrl)
+      ?.removeSuffix("/notify")
+      ?.trimEnd('/')
+      ?: return null
+  return resolved.takeIf { it.startsWith("https://") }
 }
 
-fun buildVideoShareText(post: VideoPost): String? {
-  val shareUrl = resolveShareableVideoUrl(post) ?: return null
+fun resolveShareableVideoUrl(
+  post: VideoPost,
+  workerOrigin: String? = resolveShareWorkerOrigin(),
+): String? {
+  if (post.visibility == PostVisibility.ONLY_ME.wireValue || post.moderationHidden) {
+    return null
+  }
+  val cleanId = post.id.trim()
+  if (cleanId.isEmpty() || !SHARE_ID_REGEX.matches(cleanId)) return null
+  val encodedId = URLEncoder.encode(cleanId, StandardCharsets.UTF_8.name())
+  val origin = workerOrigin?.trimEnd('/')?.takeIf { it.startsWith("https://") }
+  return if (origin != null) "$origin/v/$encodedId" else "vynoza://video/$encodedId"
+}
+
+fun buildVideoShareText(
+  post: VideoPost,
+  workerOrigin: String? = resolveShareWorkerOrigin(),
+): String? {
+  val shareUrl = resolveShareableVideoUrl(post, workerOrigin) ?: return null
   val handle = post.authorUsername.trim().ifBlank { "vynoza" }
   val cleanCaption = post.caption.trim()
   return buildString {
@@ -61,13 +79,22 @@ fun launchVideoShareSheet(context: Context, post: VideoPost): Boolean {
   }.isSuccess
 }
 
-fun resolveShareableProfileUrl(profile: UserPublicProfile): String? {
+fun resolveShareableProfileUrl(
+  profile: UserPublicProfile,
+  workerOrigin: String? = resolveShareWorkerOrigin(),
+): String? {
   val cleanId = profile.userId.trim()
-  return if (cleanId.isNotEmpty()) "vynoza://user/$cleanId" else null
+  if (cleanId.isEmpty() || !SHARE_ID_REGEX.matches(cleanId)) return null
+  val encodedId = URLEncoder.encode(cleanId, StandardCharsets.UTF_8.name())
+  val origin = workerOrigin?.trimEnd('/')?.takeIf { it.startsWith("https://") }
+  return if (origin != null) "$origin/u/$encodedId" else "vynoza://user/$encodedId"
 }
 
-fun buildProfileShareText(profile: UserPublicProfile): String? {
-  val shareUrl = resolveShareableProfileUrl(profile) ?: return null
+fun buildProfileShareText(
+  profile: UserPublicProfile,
+  workerOrigin: String? = resolveShareWorkerOrigin(),
+): String? {
+  val shareUrl = resolveShareableProfileUrl(profile, workerOrigin) ?: return null
   val handle = profile.username.trim().ifBlank { "vynoza" }
   val displayName = profile.displayName.trim().ifBlank { "@$handle" }
   return "Check out $displayName (@$handle) on VYNOZA\n$shareUrl"

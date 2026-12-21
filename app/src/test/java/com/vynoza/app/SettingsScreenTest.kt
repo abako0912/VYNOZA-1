@@ -234,8 +234,8 @@ class SettingsScreenTest {
       composeTestRule.onNodeWithTag("settings_item_app_preferences").performClick()
       composeTestRule.waitForIdle()
       composeTestRule.onNodeWithTag("settings_preferences_dialog").assertIsDisplayed()
-      composeTestRule.onNodeWithTag("settings_pref_mute_switch").performClick()
-      composeTestRule.onNodeWithTag("settings_pref_auto_update_switch").performClick()
+      composeTestRule.onNodeWithTag("settings_pref_mute_switch").performScrollTo().performClick()
+      composeTestRule.onNodeWithTag("settings_pref_auto_update_switch").performScrollTo().performClick()
       composeTestRule.waitForIdle()
       runBlocking {
         val updatedPrefs = prefs.preferencesFlow.first()

@@ -354,6 +354,7 @@ class LiveAvatarUpdateRegressionTest {
                 HomeScreen(
                   viewModel = homeVm,
                   onNavigateToCreate = {},
+                  targetVideoId = "vid_alice",
                 )
               "discover" -> DiscoverScreen(viewModel = discoverVm)
               else -> ProfileScreen(viewModel = profileVm, onSignOut = {})
@@ -558,7 +559,8 @@ class LiveAvatarUpdateRegressionTest {
 
     val initialState = (homeVm.feedState.value as UiState.Success).data
     assertFalse(initialState.creatorProfiles.containsKey("user_blocked"))
-    assertEquals(listOf("v1", "v2"), initialState.videos.map { it.id })
+    assertEquals(setOf("v1", "v2"), initialState.videos.map { it.id }.toSet())
+    assertEquals(2, initialState.videos.size)
     assertEquals(1, userRepo.prefetchCalls.size)
     assertEquals(setOf("user_bob"), userRepo.prefetchCalls.single().first)
 
@@ -571,7 +573,7 @@ class LiveAvatarUpdateRegressionTest {
       )
     composeTestRule.waitUntil(timeoutMillis = 3_000L) {
       Shadows.shadowOf(Looper.getMainLooper()).idle()
-      (homeVm.feedState.value as? UiState.Success)?.data?.videos?.firstOrNull()?.likesCount == 12L
+      (homeVm.feedState.value as? UiState.Success)?.data?.videos?.firstOrNull { it.id == "v1" }?.likesCount == 12L
     }
     assertEquals(1, userRepo.prefetchCalls.size)
 

@@ -12,12 +12,15 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.InstallMobile
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
@@ -31,10 +34,15 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -42,10 +50,13 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import com.vynoza.app.R
 import com.vynoza.app.core.update.AppReleaseInfo
 import com.vynoza.app.core.update.AppUpdateUiState
+import com.vynoza.app.core.update.UpdateReportSubmitState
 import com.vynoza.app.ui.theme.VynozaBorderSubtle
+import com.vynoza.app.ui.theme.VynozaError
 import com.vynoza.app.ui.theme.VynozaLavenderSoft
 import com.vynoza.app.ui.theme.VynozaObsidian
 import com.vynoza.app.ui.theme.VynozaPurplePrimary
@@ -67,8 +78,14 @@ fun AppUpdateDialogHost(
   onAllowUnknownSources: () -> Unit,
   onOpenInstaller: () -> Unit,
   onRetryCheck: () -> Unit,
+  reportSubmitState: UpdateReportSubmitState = UpdateReportSubmitState.Idle,
+  onSubmitReport: ((String) -> Unit)? = null,
+  onResetReportState: (() -> Unit)? = null,
 ) {
   if (!isDialogVisible) return
+
+  var showReportForm by remember(uiState) { mutableStateOf(false) }
+  var reportNote by remember(uiState) { mutableStateOf("") }
 
   val isBusy =
     uiState is AppUpdateUiState.Checking ||
@@ -78,13 +95,23 @@ fun AppUpdateDialogHost(
   AlertDialog(
     onDismissRequest = { if (!isBusy) onDismiss() },
     containerColor = VynozaSurfaceElevated,
-    modifier = Modifier.testTag("app_update_dialog"),
+    properties = DialogProperties(usePlatformDefaultWidth = false),
+    modifier =
+      Modifier
+        .padding(horizontal = 24.dp)
+        .widthIn(min = 280.dp, max = 420.dp)
+        .fillMaxWidth()
+        .testTag("app_update_dialog"),
     icon = {
       Box(
         modifier =
           Modifier
             .size(48.dp)
-            .background(VynozaVioletContainer, RoundedCornerShape(14.dp)),
+            .background(
+              if (uiState is AppUpdateUiState.Error) VynozaError.copy(alpha = 0.16f)
+              else VynozaVioletContainer,
+              RoundedCornerShape(14.dp),
+            ),
         contentAlignment = Alignment.Center,
       ) {
         Icon(
@@ -93,14 +120,16 @@ fun AppUpdateDialogHost(
               is AppUpdateUiState.ReadyToInstall -> Icons.Rounded.InstallMobile
               is AppUpdateUiState.NeedsInstallPermission -> Icons.Rounded.Security
               is AppUpdateUiState.UpToDate -> Icons.Rounded.CheckCircle
+              is AppUpdateUiState.Error -> Icons.Rounded.ErrorOutline
               else -> Icons.Rounded.SystemUpdate
             },
           contentDescription = null,
           tint =
-            if (uiState is AppUpdateUiState.ReadyToInstall || uiState is AppUpdateUiState.UpToDate) {
-              VynozaSuccess
-            } else {
-              VynozaLavenderSoft
+            when (uiState) {
+              is AppUpdateUiState.ReadyToInstall,
+              is AppUpdateUiState.UpToDate -> VynozaSuccess
+              is AppUpdateUiState.Error -> VynozaError
+              else -> VynozaLavenderSoft
             },
         )
       }
@@ -113,8 +142,9 @@ fun AppUpdateDialogHost(
             is AppUpdateUiState.UpToDate -> "VYNOZA is Up to Date"
             is AppUpdateUiState.NeedsInstallPermission ->
               stringResource(R.string.update_permission_title)
-            is AppUpdateUiState.ReadyToInstall -> "Ready to Install"
-            is AppUpdateUiState.Error -> "Update Notice"
+            is AppUpdateUiState.ReadyToInstall ->
+              stringResource(R.string.update_download_complete_title)
+            is AppUpdateUiState.Error -> stringResource(R.string.update_error_title)
             else -> stringResource(R.string.update_available_title)
           },
         style = MaterialTheme.typography.titleLarge,
@@ -123,7 +153,11 @@ fun AppUpdateDialogHost(
     },
     text = {
       Column(
-        modifier = Modifier.fillMaxWidth(),
+        modifier =
+          Modifier
+            .fillMaxWidth()
+            .heightIn(max = 380.dp)
+            .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(12.dp),
       ) {
         when (uiState) {
@@ -218,11 +252,28 @@ fun AppUpdateDialogHost(
           }
 
           is AppUpdateUiState.NeedsInstallPermission -> {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.VerifiedUser,
+                contentDescription = null,
+                tint = VynozaSuccess,
+                modifier = Modifier.size(18.dp),
+              )
+              Text(
+                text = stringResource(R.string.update_download_complete_badge),
+                style = MaterialTheme.typography.labelLarge,
+                color = VynozaSuccess,
+              )
+            }
             Text(
               text = stringResource(R.string.update_permission_body),
               style = MaterialTheme.typography.bodyMedium,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            InstallInstructionsCard(needsPermission = true)
           }
 
           is AppUpdateUiState.ReadyToInstall -> {
@@ -242,6 +293,7 @@ fun AppUpdateDialogHost(
                 color = VynozaSuccess,
               )
             }
+            InstallInstructionsCard(needsPermission = false)
             Text(
               text = stringResource(R.string.update_data_safe_note),
               style = MaterialTheme.typography.bodySmall,
@@ -250,11 +302,155 @@ fun AppUpdateDialogHost(
           }
 
           is AppUpdateUiState.Error -> {
+            Surface(
+              shape = RoundedCornerShape(999.dp),
+              color = VynozaError.copy(alpha = 0.14f),
+              border = BorderStroke(1.dp, VynozaError.copy(alpha = 0.45f)),
+            ) {
+              Text(
+                text = "${uiState.category.displayLabel} · ${uiState.stage.displayLabel}",
+                style = MaterialTheme.typography.labelSmall,
+                color = VynozaRoseAccent,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+              )
+            }
+
             Text(
               text = uiState.message,
               style = MaterialTheme.typography.bodyMedium,
-              color = MaterialTheme.colorScheme.error,
+              color = MaterialTheme.colorScheme.onSurface,
+              modifier = Modifier.testTag("update_error_message"),
             )
+
+            if (onSubmitReport != null) {
+              when (reportSubmitState) {
+                is UpdateReportSubmitState.Submitted -> {
+                  Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = VynozaSuccess.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, VynozaSuccess.copy(alpha = 0.5f)),
+                    modifier = Modifier.fillMaxWidth().testTag("update_report_submitted_banner"),
+                  ) {
+                    Row(
+                      modifier = Modifier.padding(10.dp),
+                      verticalAlignment = Alignment.CenterVertically,
+                      horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                      Icon(
+                        imageVector = Icons.Rounded.CheckCircle,
+                        contentDescription = null,
+                        tint = VynozaSuccess,
+                        modifier = Modifier.size(18.dp),
+                      )
+                      Text(
+                        text = stringResource(R.string.update_report_sent),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = VynozaSuccess,
+                      )
+                    }
+                  }
+                }
+
+                is UpdateReportSubmitState.Submitting -> {
+                  Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                  ) {
+                    CircularProgressIndicator(
+                      color = VynozaPurplePrimary,
+                      modifier = Modifier.size(16.dp),
+                      strokeWidth = 2.dp,
+                    )
+                    Text(
+                      text = stringResource(R.string.update_report_sending),
+                      style = MaterialTheme.typography.bodySmall,
+                      color = VynozaLavenderSoft,
+                    )
+                  }
+                }
+
+                else -> {
+                  if (!showReportForm) {
+                    OutlinedButton(
+                      onClick = {
+                        onResetReportState?.invoke()
+                        showReportForm = true
+                      },
+                      border = BorderStroke(1.dp, VynozaPurplePrimary.copy(alpha = 0.6f)),
+                      shape = RoundedCornerShape(12.dp),
+                      modifier =
+                        Modifier
+                          .fillMaxWidth()
+                          .height(48.dp)
+                          .testTag("update_report_problem_button"),
+                    ) {
+                      Icon(
+                        imageVector = Icons.Rounded.BugReport,
+                        contentDescription = null,
+                        tint = VynozaLavenderSoft,
+                        modifier = Modifier.size(18.dp),
+                      )
+                      Spacer(modifier = Modifier.size(6.dp))
+                      Text(
+                        text = stringResource(R.string.update_report_problem),
+                        color = VynozaLavenderSoft,
+                      )
+                    }
+                  } else {
+                    Surface(
+                      shape = RoundedCornerShape(14.dp),
+                      color = VynozaSurfaceDeep,
+                      border = BorderStroke(1.dp, VynozaBorderSubtle),
+                      modifier = Modifier.fillMaxWidth().testTag("update_report_form"),
+                    ) {
+                      Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                      ) {
+                        Text(
+                          text = stringResource(R.string.update_report_privacy_note),
+                          style = MaterialTheme.typography.labelSmall,
+                          color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        OutlinedTextField(
+                          value = reportNote,
+                          onValueChange = { if (it.length <= 300) reportNote = it },
+                          label = { Text(stringResource(R.string.update_report_note_label)) },
+                          placeholder = { Text(stringResource(R.string.update_report_note_hint)) },
+                          maxLines = 3,
+                          modifier = Modifier.fillMaxWidth().testTag("update_report_note_input"),
+                        )
+                        if (reportSubmitState is UpdateReportSubmitState.Failed) {
+                          Text(
+                            text = reportSubmitState.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = VynozaRoseAccent,
+                          )
+                        }
+                        Row(
+                          modifier = Modifier.fillMaxWidth(),
+                          horizontalArrangement = Arrangement.End,
+                        ) {
+                          TextButton(
+                            onClick = { showReportForm = false },
+                            modifier = Modifier.height(48.dp),
+                          ) {
+                            Text(stringResource(R.string.cancel))
+                          }
+                          Button(
+                            onClick = { onSubmitReport(reportNote) },
+                            colors = ButtonDefaults.buttonColors(containerColor = VynozaPurplePrimary),
+                            modifier = Modifier.height(48.dp).testTag("update_report_submit_button"),
+                          ) {
+                            Text(stringResource(R.string.update_report_send), color = Color.White)
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -347,6 +543,49 @@ fun AppUpdateDialogHost(
       }
     },
   )
+}
+
+@Composable
+private fun InstallInstructionsCard(needsPermission: Boolean) {
+  Surface(
+    shape = RoundedCornerShape(14.dp),
+    color = VynozaSurfaceDeep,
+    border = BorderStroke(1.dp, VynozaBorderSubtle),
+    modifier = Modifier.fillMaxWidth().testTag("update_install_instructions"),
+  ) {
+    Column(
+      modifier = Modifier.padding(12.dp),
+      verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+      Text(
+        text = stringResource(R.string.update_install_steps_title),
+        style = MaterialTheme.typography.labelLarge,
+        color = VynozaLavenderSoft,
+        fontWeight = FontWeight.SemiBold,
+      )
+      val steps =
+        if (needsPermission) {
+          listOf(
+            "1. Tap \"Allow & Continue\" below.",
+            "2. Turn on \"Allow from this source\" for VYNOZA.",
+            "3. Return here to launch the verified installer.",
+          )
+        } else {
+          listOf(
+            "1. Tap \"Open Installer\" below.",
+            "2. Confirm \"Update\" when Android prompts you.",
+            "3. Reopen VYNOZA once installation finishes.",
+          )
+        }
+      steps.forEach { line ->
+        Text(
+          text = line,
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+      }
+    }
+  }
 }
 
 @Composable
@@ -501,7 +740,8 @@ fun ProfileAppUpdateCard(
                 updateState.statusMessage ?: stringResource(R.string.update_up_to_date)
               is AppUpdateUiState.UpdateAvailable -> "Tap Update to download from GitHub Releases"
               is AppUpdateUiState.Downloading -> "Downloading update..."
-              is AppUpdateUiState.ReadyToInstall -> "Ready to install update"
+              is AppUpdateUiState.ReadyToInstall -> "Download complete — ready to install"
+              is AppUpdateUiState.Error -> "Update problem — tap Check to retry or report"
               else -> "Installed: v$currentVersionName (Build $currentVersionCode)"
             },
           style = MaterialTheme.typography.bodySmall,

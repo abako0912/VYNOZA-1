@@ -8,6 +8,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.vynoza.app.core.model.BlockedAccount
 import com.vynoza.app.core.model.DeviceSession
+import com.vynoza.app.core.model.MessagePrivacy
 import com.vynoza.app.core.model.NotificationType
 import com.vynoza.app.core.model.PostVisibility
 import com.vynoza.app.core.model.UserPrivateAccount
@@ -352,6 +353,12 @@ class SettingsViewModel(
     }
   }
 
+  fun setVideoDownloadEnabled(enabled: Boolean) {
+    viewModelScope.launch {
+      preferencesSource.setVideoDownloadEnabled(enabled)
+    }
+  }
+
   fun updatePushNotificationPreferences(
     pushEnabled: Boolean,
     likesEnabled: Boolean,
@@ -413,6 +420,17 @@ class SettingsViewModel(
           mentionsEnabled = mentionsEnabled,
           announcementsEnabled = announcementsEnabled,
         )
+      }
+    }
+  }
+
+  fun setMessagesPushNotificationPreference(enabled: Boolean) {
+    viewModelScope.launch {
+      val uid = uidOrNull
+      if (pushSyncSource != null && uid != null) {
+        pushSyncSource.saveMessagesNotificationPreference(uid, enabled)
+      } else {
+        preferencesSource.setMessagesNotificationPreferenceForUser(uid ?: "", enabled)
       }
     }
   }
@@ -897,6 +915,97 @@ class SettingsViewModel(
           }
           .onFailure { err ->
             _privacyActionMessage.value = err.localizedMessage ?: "Failed to update privacy setting."
+          }
+      } finally {
+        _isPrivacyBusy.value = false
+      }
+    }
+  }
+
+  fun setShowFollowersList(showFollowersList: Boolean) {
+    val uid = uidOrNull ?: return
+    val repo = userRepository ?: return
+    if (_isPrivacyBusy.value) return
+    val currentFollowing = publicProfile.value?.showFollowingList ?: true
+    _isPrivacyBusy.value = true
+    _privacyActionMessage.value = null
+
+    viewModelScope.launch {
+      try {
+        repo.updateListPrivacy(
+          userId = uid,
+          showFollowersList = showFollowersList,
+          showFollowingList = currentFollowing,
+        )
+          .onSuccess {
+            _privacyActionMessage.value =
+              if (showFollowersList) {
+                "Followers list is now visible to others."
+              } else {
+                "Followers list is now hidden from others."
+              }
+          }
+          .onFailure { err ->
+            _privacyActionMessage.value = err.localizedMessage ?: "Failed to update followers list privacy."
+          }
+      } finally {
+        _isPrivacyBusy.value = false
+      }
+    }
+  }
+
+  fun setShowFollowingList(showFollowingList: Boolean) {
+    val uid = uidOrNull ?: return
+    val repo = userRepository ?: return
+    if (_isPrivacyBusy.value) return
+    val currentFollowers = publicProfile.value?.showFollowersList ?: true
+    _isPrivacyBusy.value = true
+    _privacyActionMessage.value = null
+
+    viewModelScope.launch {
+      try {
+        repo.updateListPrivacy(
+          userId = uid,
+          showFollowersList = currentFollowers,
+          showFollowingList = showFollowingList,
+        )
+          .onSuccess {
+            _privacyActionMessage.value =
+              if (showFollowingList) {
+                "Following list is now visible to others."
+              } else {
+                "Following list is now hidden from others."
+              }
+          }
+          .onFailure { err ->
+            _privacyActionMessage.value = err.localizedMessage ?: "Failed to update following list privacy."
+          }
+      } finally {
+        _isPrivacyBusy.value = false
+      }
+    }
+  }
+
+  fun setMessagePrivacy(messagePrivacy: MessagePrivacy) {
+    val uid = uidOrNull ?: return
+    val repo = userRepository ?: return
+    if (_isPrivacyBusy.value) return
+    _isPrivacyBusy.value = true
+    _privacyActionMessage.value = null
+
+    viewModelScope.launch {
+      try {
+        repo.updateMessagePrivacy(uid, messagePrivacy)
+          .onSuccess {
+            _privacyActionMessage.value =
+              when (messagePrivacy) {
+                MessagePrivacy.EVERYONE -> "Anyone can send you message requests."
+                MessagePrivacy.FOLLOWING -> "Only people you follow can message you."
+                MessagePrivacy.NOBODY -> "New incoming private messages are disabled."
+              }
+          }
+          .onFailure { err ->
+            _privacyActionMessage.value = err.localizedMessage ?: "Failed to update message privacy."
           }
       } finally {
         _isPrivacyBusy.value = false

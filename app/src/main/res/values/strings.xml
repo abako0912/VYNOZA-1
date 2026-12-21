@@ -20,11 +20,27 @@
     <string name="auth_security_note">Protected by Firebase Email/Password Authentication &amp; Zero-Trust Cloud Firestore. Anonymous access is disabled.</string>
 
     <!-- Home -->
+    <string name="home_tab_drama">Drama</string>
+    <string name="home_tab_community">Community</string>
     <string name="home_tab_for_you">For You</string>
     <string name="home_tab_following">Following</string>
+    <string name="home_search_cd">Search creators and videos</string>
+    <string name="home_following_list_action">Following list</string>
     <string name="home_empty_title">Your VYNOZA feed is ready</string>
     <string name="home_empty_subtitle">No public short videos are published yet. Tap Post (+) to record or pick a video in Camera Studio, or discover creators once they join.</string>
+    <string name="home_empty_drama_title">No Drama videos yet</string>
+    <string name="home_empty_drama_subtitle">Public videos tagged with drama, story, series, or episode will appear here automatically.</string>
+    <string name="home_empty_community_title">No Community videos yet</string>
+    <string name="home_empty_community_subtitle">Public videos tagged with community, collab, challenge, or creators will appear here automatically.</string>
+    <string name="home_empty_following_title">No videos from followed accounts</string>
+    <string name="home_empty_following_subtitle">Follow creators to see their latest videos here, or view your Following accounts list.</string>
     <string name="home_empty_cta">Open Camera Studio</string>
+    <string name="home_download_disabled">Video downloading is turned off. Enable Video Download Permission in Settings to save videos.</string>
+    <string name="home_download_started">Saving video to Movies/VYNOZA...</string>
+    <string name="home_download_success">Saved to %1$s</string>
+    <string name="home_download_failed">Download failed: %1$s</string>
+    <string name="home_double_tap_liked">Liked video</string>
+    <string name="home_swipe_left_hint">Swipe left for profile</string>
 
     <!-- Discover -->
     <string name="discover_title">Discover</string>
@@ -64,6 +80,9 @@
     <string name="profile_empty_videos_subtitle">Videos you publish to VYNOZA will appear in your creator grid.</string>
     <string name="profile_save">Save Changes</string>
     <string name="profile_cancel">Cancel</string>
+    <string name="following_accounts_title">Following</string>
+    <string name="following_accounts_empty_title">Not following anyone yet</string>
+    <string name="following_accounts_empty_subtitle">Accounts you follow on VYNOZA will appear here.</string>
 
     <!-- Common -->
     <string name="retry">Retry</string>
@@ -150,6 +169,17 @@
     <string name="update_allow_installs">Allow &amp; Continue</string>
     <string name="update_data_safe_note">Your account, videos, followers, likes, and comments stay preserved in the cloud.</string>
     <string name="update_section_title">App Version &amp; Updates</string>
+    <string name="update_download_complete_title">Download Complete</string>
+    <string name="update_download_complete_badge">Download complete &amp; verified</string>
+    <string name="update_error_title">Update Problem</string>
+    <string name="update_install_steps_title">Installation Instructions</string>
+    <string name="update_report_problem">Report Update Problem</string>
+    <string name="update_report_privacy_note">Includes app version, Android version, device model, error category, stage, and time only. No passwords, tokens, or personal files are sent.</string>
+    <string name="update_report_note_label">Short description (optional)</string>
+    <string name="update_report_note_hint">What happened when you tried to update?</string>
+    <string name="update_report_send">Send Report</string>
+    <string name="update_report_sending">Sending update report...</string>
+    <string name="update_report_sent">Update problem reported to the VYNOZA owner.</string>
 
     <!-- Music Studio -->
     <string name="music_studio_title">Music Studio</string>
@@ -246,6 +276,10 @@
     <string name="settings_push_alerts_off">Off</string>
     <string name="settings_preferences_title">App preferences</string>
     <string name="settings_preferences_subtitle">Default feed audio mute and automatic update checks</string>
+    <string name="settings_video_download_title">Video download permission</string>
+    <string name="settings_video_download_subtitle">Allow long-pressing a video on Home to save it to your gallery</string>
+    <string name="settings_video_download_on">Allowed</string>
+    <string name="settings_video_download_off">Off</string>
     <string name="settings_system_notifications_title">Device notification settings</string>
     <string name="settings_data_storage_title">Free up space</string>
     <string name="settings_data_storage_subtitle">Inspect studio cache, saved drafts, and clear temporary files</string>
@@ -308,6 +342,109 @@
     <string name="admin_setup_submitting_cta">Creating Permanent Account...</string>
     <string name="admin_setup_security_note">Links your new email and password directly to the official VYNOZA owner UID and permanently disables initial setup credentials.</string>
 
+    <!-- Admin Dashboard -->
+    <string name="admin_dashboard_title">Admin Dashboard</string>
+    <string name="admin_dashboard_badge">Verified Owner Console</string>
+    <string name="admin_dashboard_music_library">Music Library Manager</string>
+    <string name="admin_dashboard_music_library_desc">Upload, duplicate-check, publish, edit, and delete VYNOZA library tracks</string>
+    <string name="admin_dashboard_tracks">Track Management</string>
+    <string name="admin_dashboard_tracks_desc">Browse live library tracks by status</string>
+    <string name="admin_dashboard_analytics">Analytics</string>
+    <string name="admin_dashboard_analytics_desc">Live library distribution and play counts</string>
+    <string name="admin_dashboard_users">User Management</string>
+    <string name="admin_dashboard_users_desc">Search users, inspect posts &amp; reports, restrict or restore accounts</string>
+    <string name="admin_dashboard_moderation">Content Moderation</string>
+    <string name="admin_dashboard_moderation_desc">Review reported videos and accounts, hide content, or restrict users</string>
+    <string name="admin_dashboard_logs">System Logs</string>
+    <string name="admin_dashboard_logs_desc">Audit entries are saved in admin_audit_logs</string>
+    <string name="admin_dashboard_security">Security</string>
+    <string name="admin_dashboard_security_desc">Owner session &amp; Cloudinary status</string>
+    <string name="admin_dashboard_update_diagnostics">Update Diagnostics</string>
+    <string name="admin_dashboard_update_diagnostics_desc">Real update attempts, downloads, and failure reports</string>
+    <string name="admin_dashboard_verified">Verified Accounts</string>
+    <string name="admin_dashboard_verified_desc">Grant or revoke verified badges and review audit logs</string>
+    <string name="admin_verified_subtitle">Owner-controlled badge manager &amp; audit trail</string>
+    <string name="admin_verified_total_label">Total Verified Accounts</string>
+    <string name="admin_verified_search_hint">Search by username, display name, or UID</string>
+    <string name="admin_verified_search_results_heading">Search Results</string>
+    <string name="admin_verified_search_empty">No accounts matched your search.</string>
+    <string name="admin_verified_current_heading">Currently Verified Accounts</string>
+    <string name="admin_verified_current_empty">No verified accounts found.</string>
+    <string name="admin_verified_owner_protected">Protected Owner</string>
+    <string name="admin_verified_owner_note">The VYNOZA owner account is permanently verified.</string>
+    <string name="admin_verified_grant">Verify</string>
+    <string name="admin_verified_remove">Remove</string>
+    <string name="admin_verified_revoke_dialog_title">Remove verified badge?</string>
+    <string name="admin_verified_revoke_dialog_body">Remove the verified badge from %1$s? The badge will be hidden across profiles, feed, comments, and messages.</string>
+    <string name="admin_verified_revoke_confirm">Remove Badge</string>
+    <string name="admin_verified_audit_heading">Verification Audit Log</string>
+    <string name="admin_verified_audit_empty">No verification changes have been logged yet.</string>
+    <string name="admin_verified_audit_granted">Badge granted</string>
+    <string name="admin_verified_audit_revoked">Badge removed</string>
+    <string name="admin_verified_dismiss">Dismiss</string>
+    <string name="admin_verified_clear_search">Clear search</string>
+    <string name="admin_verified_source_admin">Admin verified</string>
+    <string name="update_diagnostics_title">Update Diagnostics</string>
+    <string name="update_diagnostics_subtitle">Owner-only updater metrics &amp; error reports</string>
+    <string name="update_diagnostics_attempts">Attempts</string>
+    <string name="update_diagnostics_downloads">Downloads</string>
+    <string name="update_diagnostics_reports">Reports</string>
+    <string name="update_diagnostics_access_denied_body">Only the verified VYNOZA owner account can view or update diagnostics reports.</string>
+    <string name="update_diagnostics_empty_title">No update failure reports</string>
+    <string name="update_diagnostics_empty_body">Real failure reports sent by users will appear here automatically.</string>
+    <string name="admin_dashboard_back">Back</string>
+    <string name="cancel">Cancel</string>
+    <string name="admin_refresh">Refresh</string>
+
+    <!-- Admin User Management -->
+    <string name="admin_users_subtitle">Owner-verified directory &amp; moderation</string>
+    <string name="admin_users_total">Total Users</string>
+    <string name="admin_users_active">Active</string>
+    <string name="admin_users_restricted">Restricted</string>
+    <string name="admin_users_reported">Reported</string>
+    <string name="admin_users_auth_lookup_unavailable">Auth status lookup is temporarily unavailable; displaying verified Firestore records.</string>
+    <string name="admin_users_search_hint">Search by username, name, or email</string>
+    <string name="admin_users_empty">No matching users found.</string>
+    <string name="admin_users_empty_reports">No reported accounts found.</string>
+    <string name="admin_users_detail_title">User Details</string>
+    <string name="admin_users_view_profile">View Public Profile</string>
+    <string name="admin_users_restrict_action">Restrict Account</string>
+    <string name="admin_users_restore_action">Restore Account</string>
+    <string name="admin_users_restrict_confirm_title">Restrict this account?</string>
+    <string name="admin_users_restrict_confirm_body">This will suspend %1$s, disable sign-in, and revoke active sessions. You can restore the account later.</string>
+    <string name="admin_users_restore_confirm_title">Restore this account?</string>
+    <string name="admin_users_restore_confirm_body">This will re-enable sign-in and restore active access for %1$s.</string>
+
+    <!-- Privacy & Connections Lists -->
+    <string name="privacy_show_followers_title">Show followers list</string>
+    <string name="privacy_show_followers_subtitle">Allow others to view my followers list.</string>
+    <string name="privacy_show_following_title">Show following list</string>
+    <string name="privacy_show_following_subtitle">Allow others to view my following list.</string>
+    <string name="connections_followers_private_title">Followers list is private</string>
+    <string name="connections_following_private_title">Following list is private</string>
+    <string name="connections_list_private_body">This creator has chosen to keep this list private.</string>
+    <string name="connections_no_followers_title">No followers yet</string>
+    <string name="connections_no_following_title">Not following anyone yet</string>
+    <string name="connections_empty_body">Accounts will appear here as connections are made.</string>
+
+    <!-- Reporting & Content Moderation -->
+    <string name="report_video_action">Report video</string>
+    <string name="report_account_action">Report account</string>
+    <string name="report_video_title">Report Video</string>
+    <string name="report_account_title">Report Account</string>
+    <string name="report_target_subtitle">Reporting %1$s. Reports are reviewed by the VYNOZA moderation team.</string>
+    <string name="report_details_label">Additional details (optional)</string>
+    <string name="report_details_placeholder">Share context that helps our review</string>
+    <string name="report_submit_button">Submit Report</string>
+    <string name="report_submitted_message">Report submitted. Thank you for helping keep VYNOZA safe.</string>
+    <string name="moderation_console_title">Content Moderation</string>
+    <string name="moderation_console_subtitle">Owner-verified report inbox &amp; actions</string>
+    <string name="moderation_note_label">Moderator note (optional)</string>
+    <string name="moderation_access_denied_title">Access Restricted</string>
+    <string name="moderation_access_denied_body">Only the verified VYNOZA owner account can view or act on moderation reports.</string>
+    <string name="moderation_empty_title">No %1$s reports</string>
+    <string name="moderation_empty_body">Reports submitted by users will appear here automatically.</string>
+
     <!-- Public Profile Privacy & Blocking -->
     <string name="public_profile_more_options">Creator options</string>
     <string name="public_profile_block_user">Block user</string>
@@ -318,6 +455,7 @@
     <string name="public_profile_blocked_body">Unblock this creator to view their profile and videos again.</string>
     <string name="public_profile_private_title">This account is private</string>
     <string name="public_profile_private_body">Follow @%1$s to view their posts and followers-only updates.</string>
+    <string name="verified_owner_badge_cd">Official verified VYNOZA owner</string>
 
     <!-- Push Notifications -->
     <string name="notif_channel_likes_name">Likes</string>
@@ -357,5 +495,50 @@
     <string name="push_prefs_delivery_note">Background delivery depends on Android battery settings, Doze mode, and force-stop state.</string>
     <string name="push_banner_enable_title">Turn on push notifications</string>
     <string name="push_banner_enable_subtitle">Get real-time alerts for likes, comments, replies, and new followers even when VYNOZA is closed.</string>
+
+    <!-- Private Messaging & Requests -->
+    <string name="inbox_title">Inbox</string>
+    <string name="inbox_tab_messages">Messages</string>
+    <string name="inbox_tab_requests">Requests</string>
+    <string name="inbox_tab_activity">Activity</string>
+    <string name="inbox_messages_empty_title">No messages yet</string>
+    <string name="inbox_messages_empty_subtitle">Tap Message on a creator\'s profile to start a private conversation.</string>
+    <string name="inbox_requests_empty_title">No message requests</string>
+    <string name="inbox_requests_empty_subtitle">Messages from people you don\'t follow will appear here for your review.</string>
+    <string name="inbox_request_preview_hint">Message request • Tap to review</string>
+    <string name="inbox_online_label">Online</string>
+    <string name="chat_back_cd">Back from chat</string>
+    <string name="chat_more_cd">Conversation options</string>
+    <string name="chat_view_profile">View profile</string>
+    <string name="chat_input_placeholder">Message...</string>
+    <string name="chat_send_cd">Send message</string>
+    <string name="chat_empty_title">Start the conversation</string>
+    <string name="chat_empty_subtitle">Say hello to @%1$s. Messages sync in real time.</string>
+    <string name="chat_load_older">Load earlier messages</string>
+    <string name="chat_request_banner_title">Message Request</string>
+    <string name="chat_request_banner_body">@%1$s isn\'t in your following list. Accept to reply and move this chat to Messages.</string>
+    <string name="chat_request_accept">Accept</string>
+    <string name="chat_request_decline">Decline</string>
+    <string name="chat_request_block">Block</string>
+    <string name="chat_status_sent">Sent</string>
+    <string name="chat_status_delivered">Delivered</string>
+    <string name="chat_status_read">Read</string>
+    <string name="public_profile_message_action">Message</string>
+    <string name="privacy_messages_title">Who can message me</string>
+    <string name="privacy_messages_subtitle">Control who can send you private messages and requests.</string>
+    <string name="notif_channel_messages_name">Direct Messages</string>
+    <string name="notif_channel_messages_desc">Alerts for new private messages and message requests</string>
+    <string name="push_prefs_messages_title">Direct Messages</string>
+    <string name="push_prefs_messages_subtitle">Notify when you receive new private messages or requests</string>
+
+    <!-- Onboarding & Auth Prompt -->
+    <string name="onboarding_title">What are you into?</string>
+    <string name="onboarding_subtitle">Select your favorite topics to personalize your VYNOZA feed and recommendations.</string>
+    <string name="onboarding_skip">Skip</string>
+    <string name="onboarding_next">Next</string>
+    <string name="auth_prompt_title">Sign in required</string>
+    <string name="auth_prompt_message">Sign in or create a free VYNOZA account to like videos, follow creators, post content, and message others.</string>
+    <string name="auth_prompt_signin">Sign In / Register</string>
+    <string name="auth_prompt_cancel">Not now</string>
 </resources>
 

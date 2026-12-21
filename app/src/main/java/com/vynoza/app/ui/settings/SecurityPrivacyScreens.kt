@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -37,6 +38,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -53,10 +56,12 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import com.google.firebase.Timestamp
 import com.vynoza.app.R
 import com.vynoza.app.core.model.BlockedAccount
 import com.vynoza.app.core.model.DeviceSession
+import com.vynoza.app.core.model.MessagePrivacy
 import com.vynoza.app.core.model.VynozaNotification
 import com.vynoza.app.ui.components.VynozaCreatorAvatar
 import com.vynoza.app.ui.theme.VynozaBorderSubtle
@@ -79,17 +84,24 @@ import java.util.Locale
 @Composable
 internal fun PrivacyVisibilityDialog(
   privateAccount: Boolean,
+  showFollowersList: Boolean = true,
+  showFollowingList: Boolean = true,
+  messagePrivacy: MessagePrivacy = MessagePrivacy.EVERYONE,
   blockedCount: Int,
   isBusy: Boolean,
   statusMessage: String?,
   onTogglePrivateAccount: (Boolean) -> Unit,
+  onToggleShowFollowersList: (Boolean) -> Unit = {},
+  onToggleShowFollowingList: (Boolean) -> Unit = {},
+  onSelectMessagePrivacy: (MessagePrivacy) -> Unit = {},
   onOpenBlockedAccounts: () -> Unit,
   onDismiss: () -> Unit,
 ) {
   AlertDialog(
     onDismissRequest = onDismiss,
     containerColor = VynozaSurfaceElevated,
-    modifier = Modifier.testTag("privacy_visibility_dialog"),
+    properties = DialogProperties(usePlatformDefaultWidth = false),
+    modifier = Modifier.widthIn(min = 280.dp, max = 420.dp).testTag("privacy_visibility_dialog"),
     icon = {
       Box(
         modifier = Modifier.size(48.dp).background(VynozaVioletContainer, RoundedCornerShape(14.dp)),
@@ -107,7 +119,7 @@ internal fun PrivacyVisibilityDialog(
     },
     text = {
       Column(
-        modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+        modifier = Modifier.fillMaxWidth().heightIn(max = 460.dp).verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp),
       ) {
         Surface(
@@ -144,6 +156,139 @@ internal fun PrivacyVisibilityDialog(
               ),
               modifier = Modifier.testTag("privacy_private_account_switch"),
             )
+          }
+        }
+
+        Surface(
+          shape = RoundedCornerShape(14.dp),
+          color = VynozaSurfaceDeep,
+          border = BorderStroke(1.dp, VynozaBorderSubtle),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+              Text(
+                text = stringResource(R.string.privacy_show_followers_title),
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+              )
+              Text(
+                text = stringResource(R.string.privacy_show_followers_subtitle),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            Switch(
+              checked = showFollowersList,
+              enabled = !isBusy,
+              onCheckedChange = onToggleShowFollowersList,
+              colors = SwitchDefaults.colors(
+                checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                checkedTrackColor = VynozaPurplePrimary,
+                uncheckedBorderColor = VynozaBorderSubtle,
+              ),
+              modifier = Modifier.testTag("privacy_show_followers_switch"),
+            )
+          }
+        }
+
+        Surface(
+          shape = RoundedCornerShape(14.dp),
+          color = VynozaSurfaceDeep,
+          border = BorderStroke(1.dp, VynozaBorderSubtle),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+              Text(
+                text = stringResource(R.string.privacy_show_following_title),
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+              )
+              Text(
+                text = stringResource(R.string.privacy_show_following_subtitle),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            Switch(
+              checked = showFollowingList,
+              enabled = !isBusy,
+              onCheckedChange = onToggleShowFollowingList,
+              colors = SwitchDefaults.colors(
+                checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                checkedTrackColor = VynozaPurplePrimary,
+                uncheckedBorderColor = VynozaBorderSubtle,
+              ),
+              modifier = Modifier.testTag("privacy_show_following_switch"),
+            )
+          }
+        }
+
+        Surface(
+          shape = RoundedCornerShape(14.dp),
+          color = VynozaSurfaceDeep,
+          border = BorderStroke(1.dp, VynozaBorderSubtle),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            Text(
+              text = stringResource(R.string.privacy_messages_title),
+              style = MaterialTheme.typography.titleSmall,
+              color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+              text = stringResource(R.string.privacy_messages_subtitle),
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            MessagePrivacy.entries.forEach { option ->
+              val selected = messagePrivacy == option
+              Surface(
+                onClick = { if (!isBusy && !selected) onSelectMessagePrivacy(option) },
+                enabled = !isBusy,
+                shape = RoundedCornerShape(12.dp),
+                color = if (selected) VynozaVioletContainer else VynozaSurfaceElevated,
+                border = BorderStroke(1.dp, if (selected) VynozaPurplePrimary else VynozaBorderSubtle),
+                modifier = Modifier.fillMaxWidth().testTag("privacy_message_option_${option.wireValue}"),
+              ) {
+                Row(
+                  modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                  RadioButton(
+                    selected = selected,
+                    onClick = { if (!isBusy && !selected) onSelectMessagePrivacy(option) },
+                    enabled = !isBusy,
+                    colors = RadioButtonDefaults.colors(selectedColor = VynozaLavenderSoft),
+                  )
+                  Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                      text = option.label,
+                      style = MaterialTheme.typography.labelLarge,
+                      color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                      text = option.description,
+                      style = MaterialTheme.typography.labelSmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                  }
+                }
+              }
+            }
           }
         }
 

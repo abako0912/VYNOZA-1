@@ -24,6 +24,7 @@ val VynozaSuccess = Color(0xFF34D399)
 val VynozaWarning = Color(0xFFFBBF24)
 val VynozaError = Color(0xFFF87171)
 val VynozaErrorContainer = Color(0xFF45161B)
+val VynozaVerifiedBlue = Color(0xFF1D9BF0)
 
 // Clean Light Settings & Privacy Surfaces
 val VynozaSettingsCanvas = Color(0xFFF5F5F7)

@@ -49,9 +49,33 @@ service cloud.firestore {
              get(/databases/$(database)/documents/users_public/$(authorId)).data.get('privateAccount', false) == true;
     }
 
+    function isValidUsernameKey(username) {
+      return username is string &&
+             username.size() >= 3 &&
+             username.size() <= 30 &&
+             username.matches('^[a-z0-9_.]+$');
+    }
+
+    function canViewFollowersList(targetId) {
+      return isOwner(targetId) ||
+             (!isBlockedBetween(targetId, request.auth.uid) &&
+              (!isPrivateAccountAuthor(targetId) || isFollowerOf(targetId, request.auth.uid)) &&
+              (!exists(/databases/$(database)/documents/users_public/$(targetId)) ||
+               get(/databases/$(database)/documents/users_public/$(targetId)).data.get('showFollowersList', true) == true));
+    }
+
+    function canViewFollowingList(targetId) {
+      return isOwner(targetId) ||
+             (!isBlockedBetween(targetId, request.auth.uid) &&
+              (!isPrivateAccountAuthor(targetId) || isFollowerOf(targetId, request.auth.uid)) &&
+              (!exists(/databases/$(database)/documents/users_public/$(targetId)) ||
+               get(/databases/$(database)/documents/users_public/$(targetId)).data.get('showFollowingList', true) == true));
+    }
+
     function canUserViewVideo(videoData, viewerId) {
       return videoData.authorId == viewerId ||
-             (!isBlockedBetween(videoData.authorId, viewerId) &&
+             (videoData.get('moderationHidden', false) != true &&
+              !isBlockedBetween(videoData.authorId, viewerId) &&
               (
                 (videoData.visibility == 'public' && !isPrivateAccountAuthor(videoData.authorId)) ||
                 (videoData.visibility in ['public', 'followers'] && isFollowerOf(videoData.authorId, viewerId))
@@ -83,6 +107,11 @@ service cloud.firestore {
              (!('avatarUrl' in data) || (data.avatarUrl is string && data.avatarUrl.size() <= 500)) &&
              data.discoverable is bool &&
              (!('privateAccount' in data) || data.privateAccount is bool) &&
+             (!('showFollowersList' in data) || data.showFollowersList is bool) &&
+             (!('showFollowingList' in data) || data.showFollowingList is bool) &&
+             (!('verifiedOwner' in data) || data.verifiedOwner is bool) &&
+             (!('messagePrivacy' in data) || data.messagePrivacy in ['everyone', 'following', 'nobody']) &&
+             (!('lastActiveAt' in data) || (data.lastActiveAt is timestamp && data.lastActiveAt <= request.time)) &&
              data.followersCount is int && data.followersCount >= 0 &&
              data.followingCount is int && data.followingCount >= 0 &&
              data.videosCount is int && data.videosCount >= 0 &&
@@ -105,6 +134,12 @@ service cloud.firestore {
              (!('lastCommentId' in data) || (data.lastCommentId is string && isValidId(data.lastCommentId))) &&
              data.sharesCount is int && data.sharesCount >= 0 &&
              (!('viewsCount' in data) || (data.viewsCount is int && data.viewsCount >= 0)) &&
+             (!('moderationHidden' in data) || data.moderationHidden is bool) &&
+             (!('moderationPreviousVisibility' in data) || data.moderationPreviousVisibility in ['public', 'followers', 'private']) &&
+             (!('moderationHiddenAt' in data) || data.moderationHiddenAt is timestamp) &&
+             (!('moderationHiddenByUid' in data) || (data.moderationHiddenByUid is string && data.moderationHiddenByUid.size() <= 128)) &&
+             (!('moderationRestoredAt' in data) || data.moderationRestoredAt is timestamp) &&
+             (!('moderationRestoredByUid' in data) || (data.moderationRestoredByUid is string && data.moderationRestoredByUid.size() <= 128)) &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
@@ -235,6 +270,7 @@ service cloud.firestore {
              (!('repliesEnabled' in data) || data.repliesEnabled is bool) &&
              data.followsEnabled is bool &&
              (!('mentionsEnabled' in data) || data.mentionsEnabled is bool) &&
+             (!('messagesEnabled' in data) || data.messagesEnabled is bool) &&
              (!('announcementsEnabled' in data) || data.announcementsEnabled is bool) &&
              (!('securityAlertsEnabled' in data) || data.securityAlertsEnabled == true) &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
@@ -437,7 +473,7 @@ service cloud.firestore {
                                  prefId == 'notifications' &&
                                  isOwner(userId) &&
                                  incoming().keys().hasAll(['pushEnabled', 'likesEnabled', 'commentsEnabled', 'followsEnabled', 'updatedAt']) &&
-                                 incoming().keys().hasOnly(['pushEnabled', 'likesEnabled', 'commentsEnabled', 'repliesEnabled', 'followsEnabled', 'mentionsEnabled', 'announcementsEnabled', 'securityAlertsEnabled', 'updatedAt']) &&
+                                 incoming().keys().hasOnly(['pushEnabled', 'likesEnabled', 'commentsEnabled', 'repliesEnabled', 'followsEnabled', 'mentionsEnabled', 'messagesEnabled', 'announcementsEnabled', 'securityAlertsEnabled', 'updatedAt']) &&
                                  isValidNotificationPreferences(incoming());
       }
 
@@ -477,8 +513,8 @@ service cloud.firestore {
 
       // 1b. User Following Subcollection (coupled atomically with target's /followers/{userId})
       match /following/{targetUserId} {
-        allow list: if isOwner(userId);
-        allow get: if isValidId(targetUserId) && isOwner(userId);
+        allow list: if isValidId(userId) && isSignedIn() && canViewFollowingList(userId);
+        allow get: if isValidId(userId) && isValidId(targetUserId) && isSignedIn() && canViewFollowingList(userId);
 
         allow create: if isValidId(userId) &&
                          isValidId(targetUserId) &&
@@ -551,19 +587,13 @@ service cloud.firestore {
       match /followers/{followerUserId} {
         allow list: if isValidId(userId) &&
                        isSignedIn() &&
-                       (isOwner(userId) ||
-                        (!isBlockedBetween(userId, request.auth.uid) &&
-                         (!isPrivateAccountAuthor(userId) ||
-                          isFollowerOf(userId, request.auth.uid))));
+                       canViewFollowersList(userId);
 
         allow get: if isValidId(userId) &&
                       isValidId(followerUserId) &&
                       isSignedIn() &&
-                      (isOwner(userId) ||
-                       (!isBlockedBetween(userId, request.auth.uid) &&
-                        (request.auth.uid == followerUserId ||
-                         !isPrivateAccountAuthor(userId) ||
-                         isFollowerOf(userId, request.auth.uid))));
+                      (request.auth.uid == followerUserId ||
+                       canViewFollowersList(userId));
 
         allow create: if isValidId(userId) &&
                          isValidId(followerUserId) &&
@@ -604,16 +634,17 @@ service cloud.firestore {
 
     // 2. Public Creator Profiles (Zero PII)
     match /users_public/{userId} {
-      allow get: if isSignedIn() &&
-                    isValidId(userId) &&
-                    (isOwner(userId) || !isBlockedBetween(userId, request.auth.uid));
+      allow get: if isValidId(userId) &&
+                    (isOwner(userId) ||
+                     (!isPrivateAccountAuthor(userId) && (request.auth == null || !isBlockedBetween(userId, request.auth.uid))));
 
-      allow list: if isSignedIn() && (
-        existing().userId == request.auth.uid ||
-        (existing().discoverable == true &&
-         existing().privateAccount == false &&
-         !isBlockedBetween(existing().userId, request.auth.uid))
-      );
+      allow list: if (request.auth == null && existing().get('discoverable', true) == true && existing().get('privateAccount', false) == false) ||
+                     (isSignedIn() && (
+                       existing().userId == request.auth.uid ||
+                       (existing().discoverable == true &&
+                        existing().privateAccount == false &&
+                        !isBlockedBetween(existing().userId, request.auth.uid))
+                     ));
 
       allow create: if isValidId(userId) &&
                        isOwner(userId) &&
@@ -622,8 +653,10 @@ service cloud.firestore {
                        incoming().followingCount == 0 &&
                        incoming().videosCount == 0 &&
                        incoming().keys().hasAll(['userId', 'username', 'displayName', 'bio', 'discoverable', 'followersCount', 'followingCount', 'videosCount', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['userId', 'username', 'displayName', 'bio', 'avatarUrl', 'discoverable', 'privateAccount', 'followersCount', 'followingCount', 'videosCount', 'createdAt', 'updatedAt']) &&
-                       isValidPublicProfile(incoming());
+                       incoming().keys().hasOnly(['userId', 'username', 'displayName', 'bio', 'avatarUrl', 'discoverable', 'privateAccount', 'showFollowersList', 'showFollowingList', 'messagePrivacy', 'lastActiveAt', 'followersCount', 'followingCount', 'videosCount', 'createdAt', 'updatedAt']) &&
+                       isValidPublicProfile(incoming()) &&
+                       existsAfter(/databases/$(database)/documents/usernames/$(incoming().username)) &&
+                       getAfter(/databases/$(database)/documents/usernames/$(incoming().username)).data.userId == request.auth.uid;
 
       allow update: if isValidId(userId) &&
                        isSignedIn() &&
@@ -633,7 +666,10 @@ service cloud.firestore {
                        (
                          (isOwner(userId) &&
                           incoming().followersCount == existing().followersCount &&
-                          incoming().diff(existing()).affectedKeys().hasOnly(['username', 'displayName', 'bio', 'avatarUrl', 'discoverable', 'privateAccount', 'followingCount', 'videosCount', 'updatedAt'])) ||
+                          incoming().diff(existing()).affectedKeys().hasOnly(['username', 'displayName', 'bio', 'avatarUrl', 'discoverable', 'privateAccount', 'showFollowersList', 'showFollowingList', 'messagePrivacy', 'lastActiveAt', 'followingCount', 'videosCount', 'updatedAt']) &&
+                          (incoming().username == existing().username ||
+                           (existsAfter(/databases/$(database)/documents/usernames/$(incoming().username)) &&
+                            getAfter(/databases/$(database)/documents/usernames/$(incoming().username)).data.userId == request.auth.uid))) ||
                          (isOwner(userId) &&
                           existing().followersCount > 0 &&
                           incoming().followersCount == existing().followersCount - 1 &&
@@ -680,11 +716,11 @@ service cloud.firestore {
 
     // 3. Videos Collection (Metadata & Storage References)
     match /videos/{videoId} {
-      allow get: if isSignedIn() &&
-                    isValidId(videoId) &&
-                    canViewVideo(existing());
-
-      allow list: if isSignedIn() && canViewVideo(existing());
+      allow get, list: if isValidId(videoId) &&
+                        (
+                          (request.auth == null && existing().visibility == 'public' && existing().get('moderationHidden', false) != true && !isPrivateAccountAuthor(existing().authorId)) ||
+                          (isSignedIn() && canViewVideo(existing()))
+                        );
 
       allow create: if isSignedIn() &&
                        isValidId(videoId) &&
@@ -704,7 +740,9 @@ service cloud.firestore {
                        incoming().createdAt == existing().createdAt &&
                        (
                          (existing().authorId == request.auth.uid &&
-                          incoming().diff(existing()).affectedKeys().hasOnly(['caption', 'visibility', 'updatedAt'])) ||
+                          incoming().diff(existing()).affectedKeys().hasOnly(['caption', 'visibility', 'updatedAt']) &&
+                          (existing().get('moderationHidden', false) != true ||
+                           incoming().visibility == existing().visibility)) ||
                          (incoming().diff(existing()).affectedKeys().hasOnly(['likesCount', 'updatedAt']) &&
                           incoming().likesCount == existing().likesCount + 1 &&
                           canViewVideo(existing()) &&
@@ -873,6 +911,180 @@ service cloud.firestore {
                        isValidMusicTrack(incoming(), trackId);
 
       allow delete: if isValidId(trackId) && isLibraryOwner();
+    }
+
+    // 6. Atomic case-insensitive username reservations (lowercase key only; no list scraping)
+    match /usernames/{username} {
+      allow get: if isSignedIn() && isValidUsernameKey(username);
+      allow list: if false;
+
+      allow create: if isSignedIn() &&
+                       isValidUsernameKey(username) &&
+                       incoming().keys().hasAll(['userId', 'username', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'username', 'updatedAt']) &&
+                       incoming().userId == request.auth.uid &&
+                       incoming().username == username &&
+                       incoming().updatedAt is timestamp &&
+                       incoming().updatedAt <= request.time &&
+                       !exists(/databases/$(database)/documents/usernames/$(username)) &&
+                       existsAfter(/databases/$(database)/documents/users_public/$(request.auth.uid)) &&
+                       getAfter(/databases/$(database)/documents/users_public/$(request.auth.uid)).data.username == username;
+
+      allow update: if false;
+
+      allow delete: if isSignedIn() &&
+                       isValidUsernameKey(username) &&
+                       existing().userId == request.auth.uid;
+    }
+
+    // 7. Server-only moderation, status, and audit collections (managed exclusively via Cloudflare Worker)
+    match /user_reports/{reportId} {
+      allow read, write: if false;
+    }
+    match /admin_user_status/{userId} {
+      allow read, write: if false;
+    }
+    match /admin_audit_logs/{logId} {
+      allow read, write: if false;
+    }
+    match /verified_accounts/{userId} {
+      allow read, write: if false;
+    }
+    match /update_error_reports/{reportId} {
+      allow read, write: if false;
+    }
+    match /update_telemetry_counters/{docId} {
+      allow read, write: if false;
+    }
+    // 9. Private Conversations & Direct Messages (Strict Participant Isolation)
+    function recipientAllowsMessageFrom(recipientId, senderId, existingConvFolder) {
+      let recipientPublicPath = /databases/$(database)/documents/users_public/$(recipientId);
+      let privacy = exists(recipientPublicPath)
+        ? get(recipientPublicPath).data.get('messagePrivacy', 'everyone')
+        : 'everyone';
+      let recipientFollowsSender = exists(/databases/$(database)/documents/users/$(recipientId)/following/$(senderId));
+      return senderId != recipientId &&
+             !isBlockedBetween(recipientId, senderId) &&
+             privacy != 'nobody' &&
+             existingConvFolder != 'declined' &&
+             (privacy != 'following' || recipientFollowsSender);
+    }
+
+    function isValidDirectConversation(data, convId) {
+      return data.conversationId == convId &&
+             data.participantIds is list &&
+             data.participantIds.size() == 2 &&
+             isValidId(data.participantIds[0]) &&
+             isValidId(data.participantIds[1]) &&
+             data.participantIds[0] != data.participantIds[1] &&
+             data.initiatorId is string && data.initiatorId in data.participantIds &&
+             data.recipientId is string && data.recipientId in data.participantIds &&
+             data.folderByUser is map &&
+             data.unreadCountByUser is map &&
+             data.lastDeliveredAtMsByUser is map &&
+             data.lastReadAtMsByUser is map &&
+             data.lastMessageText is string && data.lastMessageText.size() <= 2000 &&
+             data.lastMessageSenderId is string &&
+             data.lastMessageAtMs is int && data.lastMessageAtMs >= 0 &&
+             (!('lastMessageAt' in data) || data.lastMessageAt is timestamp) &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp;
+    }
+
+    function isValidDirectMessage(data, convId, msgId) {
+      return data.messageId == msgId &&
+             data.conversationId == convId &&
+             data.senderId is string && isValidId(data.senderId) &&
+             data.recipientId is string && isValidId(data.recipientId) &&
+             data.senderId != data.recipientId &&
+             data.text is string && data.text.trim().size() >= 1 && data.text.size() <= 2000 &&
+             data.status in ['sent', 'delivered', 'read'] &&
+             data.createdAtMs is int && data.createdAtMs >= 0 &&
+             data.createdAt is timestamp &&
+             (!('deliveredAt' in data) || data.deliveredAt is timestamp) &&
+             (!('readAt' in data) || data.readAt is timestamp);
+    }
+
+    match /conversations/{conversationId} {
+      allow get: if isSignedIn() &&
+                    isValidId(conversationId) &&
+                    (resource == null || request.auth.uid in existing().participantIds);
+
+      allow list: if isSignedIn() &&
+                     request.auth.uid in existing().participantIds;
+
+      allow create: if isSignedIn() &&
+                       isValidId(conversationId) &&
+                       isValidDirectConversation(incoming(), conversationId) &&
+                       request.auth.uid == incoming().initiatorId &&
+                       request.auth.uid in incoming().participantIds &&
+                       incoming().recipientId != request.auth.uid &&
+                       !isBlockedBetween(incoming().participantIds[0], incoming().participantIds[1]);
+
+      allow update: if isSignedIn() &&
+                       isValidId(conversationId) &&
+                       isValidDirectConversation(incoming(), conversationId) &&
+                       request.auth.uid in existing().participantIds &&
+                       incoming().participantIds == existing().participantIds &&
+                       incoming().conversationId == existing().conversationId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'folderByUser',
+                         'unreadCountByUser',
+                         'lastDeliveredAtMsByUser',
+                         'lastReadAtMsByUser',
+                         'lastMessageId',
+                         'lastMessageText',
+                         'lastMessageSenderId',
+                         'lastMessageAtMs',
+                         'lastMessageAt',
+                         'updatedAt'
+                       ]) &&
+                       !isBlockedBetween(existing().participantIds[0], existing().participantIds[1]);
+
+      allow delete: if false;
+
+      match /messages/{messageId} {
+        allow get, list: if isSignedIn() &&
+                          isValidId(conversationId) &&
+                          exists(/databases/$(database)/documents/conversations/$(conversationId)) &&
+                          request.auth.uid in get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantIds;
+
+        allow create: if isSignedIn() &&
+                         isValidId(conversationId) &&
+                         isValidId(messageId) &&
+                         isValidDirectMessage(incoming(), conversationId, messageId) &&
+                         incoming().senderId == request.auth.uid &&
+                         incoming().status == 'sent' &&
+                         existsAfter(/databases/$(database)/documents/conversations/$(conversationId)) &&
+                         request.auth.uid in getAfter(/databases/$(database)/documents/conversations/$(conversationId)).data.participantIds &&
+                         incoming().recipientId in getAfter(/databases/$(database)/documents/conversations/$(conversationId)).data.participantIds &&
+                         recipientAllowsMessageFrom(
+                           incoming().recipientId,
+                           request.auth.uid,
+                           exists(/databases/$(database)/documents/conversations/$(conversationId))
+                             ? get(/databases/$(database)/documents/conversations/$(conversationId)).data.folderByUser.get(incoming().recipientId, 'messages')
+                             : 'messages'
+                         );
+
+        allow update: if isSignedIn() &&
+                         isValidId(conversationId) &&
+                         isValidId(messageId) &&
+                         exists(/databases/$(database)/documents/conversations/$(conversationId)) &&
+                         request.auth.uid in get(/databases/$(database)/documents/conversations/$(conversationId)).data.participantIds &&
+                         request.auth.uid == existing().recipientId &&
+                         incoming().messageId == existing().messageId &&
+                         incoming().conversationId == existing().conversationId &&
+                         incoming().senderId == existing().senderId &&
+                         incoming().recipientId == existing().recipientId &&
+                         incoming().text == existing().text &&
+                         incoming().createdAtMs == existing().createdAtMs &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().status in ['delivered', 'read'] &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['status', 'deliveredAt', 'readAt']);
+
+        allow delete: if false;
+      }
     }
   }
 }

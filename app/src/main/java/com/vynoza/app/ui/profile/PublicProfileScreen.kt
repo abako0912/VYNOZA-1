@@ -3,6 +3,8 @@ package com.vynoza.app.ui.profile
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,18 +14,22 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Lock
@@ -48,10 +54,15 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -62,8 +73,12 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vynoza.app.R
 import com.vynoza.app.core.model.UiState
+import com.vynoza.app.data.moderation.ModerationSource
+import com.vynoza.app.data.moderation.ReportTargetType
 import com.vynoza.app.ui.components.CommentsBottomSheet
+import com.vynoza.app.ui.components.ReportContentDialog
 import com.vynoza.app.ui.components.VynozaCreatorAvatar
+import com.vynoza.app.ui.components.VynozaVerifiedBadge
 import com.vynoza.app.ui.components.VynozaEmptyStateCard
 import com.vynoza.app.ui.components.VynozaErrorCard
 import com.vynoza.app.ui.components.VynozaStatPill
@@ -72,10 +87,13 @@ import com.vynoza.app.ui.components.VynozaVideoThumbnailTile
 import com.vynoza.app.ui.components.launchProfileShareSheet
 import com.vynoza.app.ui.components.launchVideoShareSheet
 import com.vynoza.app.ui.theme.VynozaBorderSubtle
+import com.vynoza.app.ui.theme.VynozaSuccess
+import kotlinx.coroutines.launch
 import com.vynoza.app.ui.theme.VynozaError
 import com.vynoza.app.ui.theme.VynozaLavenderSoft
 import com.vynoza.app.ui.theme.VynozaObsidian
 import com.vynoza.app.ui.theme.VynozaPurplePrimary
+import com.vynoza.app.ui.theme.VynozaRoseAccent
 import com.vynoza.app.ui.theme.VynozaSurfaceElevated
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -85,12 +103,20 @@ fun PublicProfileScreen(
   viewModel: PublicProfileViewModel,
   onBack: () -> Unit,
   onOpenCreatorProfile: (String) -> Unit = {},
+  onOpenFollowers: (String) -> Unit = {},
+  onOpenFollowing: (String) -> Unit = {},
+  onOpenChat: (conversationId: String, peerUserId: String) -> Unit = { _, _ -> },
+  moderationSource: ModerationSource? = null,
+  isGuest: Boolean = false,
+  onRequireAuth: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
+  val scope = rememberCoroutineScope()
   val profileState by viewModel.publicProfileState.collectAsStateWithLifecycle()
   val isFollowInFlight by viewModel.isFollowInFlight.collectAsStateWithLifecycle()
   val isBlockInFlight by viewModel.isBlockInFlight.collectAsStateWithLifecycle()
+  val isOpeningChat by viewModel.isOpeningChat.collectAsStateWithLifecycle()
   val likingVideoIds by viewModel.likingVideoIds.collectAsStateWithLifecycle()
   val savingVideoIds by viewModel.savingVideoIds.collectAsStateWithLifecycle()
   val actionError by viewModel.actionError.collectAsStateWithLifecycle()
@@ -98,16 +124,55 @@ fun PublicProfileScreen(
   var selectedVideoId by remember { mutableStateOf<String?>(null) }
   var showOptionsMenu by remember { mutableStateOf(false) }
   var showBlockConfirmDialog by remember { mutableStateOf(false) }
+  var showReportDialog by remember { mutableStateOf(false) }
+  var isSubmittingReport by remember { mutableStateOf(false) }
+  var reportError by remember { mutableStateOf<String?>(null) }
+  var reportSuccessMessage by remember { mutableStateOf<String?>(null) }
 
   val shareProfileUnavailableMsg = stringResource(R.string.share_profile_unavailable)
   val shareVideoUnavailableMsg = stringResource(R.string.share_unavailable)
+  val reportSubmittedMsg = stringResource(R.string.report_submitted_message)
   val successData = (profileState as? UiState.Success)?.data
   val selectedVideo = successData?.videos?.firstOrNull { it.id == selectedVideoId }
 
   BackHandler(
-    enabled = commentsState.activeVideoId == null && selectedVideo == null,
+    enabled = commentsState.activeVideoId == null && selectedVideo == null && !showReportDialog,
     onBack = onBack,
   )
+
+  if (showReportDialog && successData != null && moderationSource != null) {
+    ReportContentDialog(
+      targetType = ReportTargetType.USER,
+      targetLabel = "@${successData.profile.username}",
+      isSubmitting = isSubmittingReport,
+      errorMessage = reportError,
+      onSubmit = { reason, details ->
+        isSubmittingReport = true
+        reportError = null
+        scope.launch {
+          moderationSource.submitReport(
+            targetType = ReportTargetType.USER,
+            targetUserId = successData.profile.userId,
+            reason = reason,
+            details = details,
+          ).onSuccess {
+            isSubmittingReport = false
+            showReportDialog = false
+            reportSuccessMessage = reportSubmittedMsg
+          }.onFailure { err ->
+            isSubmittingReport = false
+            reportError = err.localizedMessage ?: "Unable to submit report."
+          }
+        }
+      },
+      onDismiss = {
+        if (!isSubmittingReport) {
+          showReportDialog = false
+          reportError = null
+        }
+      },
+    )
+  }
 
   if (showBlockConfirmDialog && successData != null) {
     AlertDialog(
@@ -154,6 +219,7 @@ fun PublicProfileScreen(
         .fillMaxSize()
         .background(VynozaObsidian)
         .statusBarsPadding()
+        .navigationBarsPadding()
         .padding(horizontal = 20.dp),
     horizontalAlignment = Alignment.CenterHorizontally,
   ) {
@@ -178,15 +244,28 @@ fun PublicProfileScreen(
         )
       }
 
-      Text(
-        text = successData?.profile?.let { "@${it.username}" }.orEmpty(),
-        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-        color = MaterialTheme.colorScheme.onBackground,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-        modifier = Modifier.weight(1f).padding(horizontal = 8.dp).testTag("public_profile_top_handle"),
-        textAlign = TextAlign.Center,
-      )
+      Row(
+        modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
+        horizontalArrangement = Arrangement.Center,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Text(
+          text = successData?.profile?.let { "@${it.username}" }.orEmpty(),
+          style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+          color = MaterialTheme.colorScheme.onBackground,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+          modifier = Modifier.weight(1f, fill = false).testTag("public_profile_top_handle"),
+          textAlign = TextAlign.Center,
+        )
+        if (successData?.profile?.verifiedOwner == true) {
+          Spacer(modifier = Modifier.width(5.dp))
+          VynozaVerifiedBadge(
+            size = 16.dp,
+            testTag = "public_profile_top_verified_badge",
+          )
+        }
+      }
 
       val currentProfile = successData?.profile
       if (currentProfile != null && successData != null) {
@@ -235,7 +314,9 @@ fun PublicProfileScreen(
                   },
                   onClick = {
                     showOptionsMenu = false
-                    if (successData.isBlocked) {
+                    if (isGuest) {
+                      onRequireAuth()
+                    } else if (successData.isBlocked) {
                       viewModel.unblockTargetUser()
                     } else {
                       showBlockConfirmDialog = true
@@ -243,6 +324,21 @@ fun PublicProfileScreen(
                   },
                   modifier = Modifier.testTag("public_profile_block_menu_item"),
                 )
+                if (moderationSource != null) {
+                  DropdownMenuItem(
+                    text = { Text(stringResource(R.string.report_account_action)) },
+                    onClick = {
+                      showOptionsMenu = false
+                      if (isGuest) {
+                        onRequireAuth()
+                      } else {
+                        reportError = null
+                        showReportDialog = true
+                      }
+                    },
+                    modifier = Modifier.testTag("public_profile_report_menu_item"),
+                  )
+                }
               }
             }
           }
@@ -292,6 +388,40 @@ fun PublicProfileScreen(
                 viewModel.loadMoreVideos()
               }
             }
+        }
+
+        if (!reportSuccessMessage.isNullOrBlank()) {
+          Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = VynozaSuccess.copy(alpha = 0.16f),
+            border = BorderStroke(1.dp, VynozaSuccess.copy(alpha = 0.5f)),
+            modifier =
+              Modifier
+                .fillMaxWidth()
+                .widthIn(max = 640.dp)
+                .padding(bottom = 10.dp)
+                .testTag("public_profile_report_success_banner"),
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+              Text(
+                text = reportSuccessMessage!!,
+                style = MaterialTheme.typography.bodySmall,
+                color = VynozaSuccess,
+                modifier = Modifier.weight(1f),
+              )
+              IconButton(onClick = { reportSuccessMessage = null }) {
+                Icon(
+                  imageVector = Icons.Rounded.Close,
+                  contentDescription = stringResource(R.string.dismiss),
+                  tint = VynozaSuccess,
+                )
+              }
+            }
+          }
         }
 
         if (actionError != null) {
@@ -363,11 +493,25 @@ fun PublicProfileScreen(
             onDismiss = { selectedVideoId = null },
             isLiked = isLiked,
             isLikeInFlight = selectedVideo.id in likingVideoIds,
-            onToggleLike = { viewModel.toggleLike(video = selectedVideo, currentlyLiked = isLiked) },
-            onOpenComments = { viewModel.openComments(selectedVideo.id) },
+            onToggleLike = {
+              if (isGuest) {
+                onRequireAuth()
+              } else {
+                viewModel.toggleLike(video = selectedVideo, currentlyLiked = isLiked)
+              }
+            },
+            onOpenComments = {
+              if (isGuest) onRequireAuth() else viewModel.openComments(selectedVideo.id)
+            },
             isSaved = isSaved,
             isSaveInFlight = selectedVideo.id in savingVideoIds,
-            onToggleSave = { viewModel.toggleSave(video = selectedVideo, currentlySaved = isSaved) },
+            onToggleSave = {
+              if (isGuest) {
+                onRequireAuth()
+              } else {
+                viewModel.toggleSave(video = selectedVideo, currentlySaved = isSaved)
+              }
+            },
             onShare = {
               if (!launchVideoShareSheet(context, selectedVideo)) {
                 viewModel.showActionError(shareVideoUnavailableMsg)
@@ -375,6 +519,7 @@ fun PublicProfileScreen(
             },
             creatorAvatarUrl = profile.avatarUrl,
             creatorDisplayName = profile.displayName,
+            creatorVerified = profile.verifiedOwner,
             onResolvePlaybackMedia = viewModel::resolveVideoPlaybackMedia,
           )
         }
@@ -409,7 +554,19 @@ fun PublicProfileScreen(
               PublicProfileHeaderCard(
                 data = data,
                 isFollowInFlight = isFollowInFlight,
-                onToggleFollow = viewModel::toggleFollow,
+                isOpeningChat = isOpeningChat,
+                onToggleFollow = {
+                  if (isGuest) onRequireAuth() else viewModel.toggleFollow()
+                },
+                onMessageClick = {
+                  if (isGuest) onRequireAuth() else viewModel.openDirectChat(onOpenChat)
+                },
+                onOpenFollowers = {
+                  if (isGuest) onRequireAuth() else onOpenFollowers(profile.userId)
+                },
+                onOpenFollowing = {
+                  if (isGuest) onRequireAuth() else onOpenFollowing(profile.userId)
+                },
                 onShareProfile = {
                   if (!launchProfileShareSheet(context, profile)) {
                     viewModel.showActionError(shareProfileUnavailableMsg)
@@ -469,6 +626,7 @@ fun PublicProfileScreen(
                     creatorAvatarUrl = profile.avatarUrl,
                     creatorDisplayName = profile.displayName,
                     creatorUsername = profile.username,
+                    creatorVerified = profile.verifiedOwner,
                     showCreatorBadge = true,
                     avatarTag = "public_profile_video_avatar_${video.id}",
                     onResolvePlaybackMedia = viewModel::resolveVideoPlaybackMedia,
@@ -517,39 +675,85 @@ fun PublicProfileScreen(
 private fun PublicProfileHeaderCard(
   data: PublicProfileUiData,
   isFollowInFlight: Boolean,
+  isOpeningChat: Boolean,
   onToggleFollow: () -> Unit,
+  onMessageClick: () -> Unit,
+  onOpenFollowers: () -> Unit,
+  onOpenFollowing: () -> Unit,
   onShareProfile: () -> Unit,
 ) {
   val profile = data.profile
   Surface(
-    shape = RoundedCornerShape(24.dp),
+    shape = RoundedCornerShape(26.dp),
     color = VynozaSurfaceElevated,
     border = BorderStroke(1.dp, VynozaBorderSubtle),
     modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
   ) {
     Column(
-      modifier = Modifier.padding(16.dp),
+      modifier = Modifier
+        .fillMaxWidth()
+        .drawBehind {
+          drawRect(
+            brush = Brush.radialGradient(
+              colors = listOf(
+                VynozaPurplePrimary.copy(alpha = 0.24f),
+                VynozaSurfaceElevated.copy(alpha = 0f),
+              ),
+              center = Offset(size.width * 0.5f, 0f),
+              radius = size.maxDimension * 0.72f,
+            )
+          )
+        }
+        .padding(18.dp),
       horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-      VynozaCreatorAvatar(
-        displayName = profile.displayName,
-        avatarUrl = profile.avatarUrl,
-        size = 76.dp,
-        modifier = Modifier.testTag("public_profile_avatar"),
-      )
-      Spacer(modifier = Modifier.height(10.dp))
+      Box(
+        modifier = Modifier
+          .size(88.dp)
+          .clip(CircleShape)
+          .border(
+            width = 2.5.dp,
+            brush = Brush.linearGradient(
+              colors = listOf(VynozaPurplePrimary, VynozaRoseAccent, VynozaLavenderSoft),
+            ),
+            shape = CircleShape,
+          )
+          .padding(4.dp),
+        contentAlignment = Alignment.Center,
+      ) {
+        VynozaCreatorAvatar(
+          displayName = profile.displayName,
+          avatarUrl = profile.avatarUrl,
+          size = 78.dp,
+          modifier = Modifier.testTag("public_profile_avatar"),
+        )
+      }
+      Spacer(modifier = Modifier.height(12.dp))
       Text(
         text = profile.displayName,
-        style = MaterialTheme.typography.titleLarge,
+        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
         color = MaterialTheme.colorScheme.onSurface,
         modifier = Modifier.testTag("public_profile_display_name"),
       )
-      Text(
-        text = "@${profile.username}",
-        style = MaterialTheme.typography.bodyMedium,
-        color = VynozaLavenderSoft,
-        modifier = Modifier.testTag("public_profile_username"),
-      )
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+      ) {
+        Text(
+          text = "@${profile.username}",
+          style = MaterialTheme.typography.bodyMedium,
+          color = VynozaLavenderSoft,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+          modifier = Modifier.weight(1f, fill = false).testTag("public_profile_username"),
+        )
+        if (profile.verifiedOwner) {
+          VynozaVerifiedBadge(
+            size = 16.dp,
+            testTag = "public_profile_verified_badge",
+          )
+        }
+      }
       val bioText = profile.bio.takeIf { it.isNotBlank() }
       if (bioText != null) {
         Spacer(modifier = Modifier.height(8.dp))
@@ -568,16 +772,32 @@ private fun PublicProfileHeaderCard(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceEvenly,
       ) {
-        VynozaStatPill(
-          count = data.followersCount,
-          label = stringResource(R.string.profile_followers),
-          modifier = Modifier.testTag("public_profile_followers_count"),
-        )
-        VynozaStatPill(
-          count = profile.followingCount,
-          label = stringResource(R.string.profile_following),
-          modifier = Modifier.testTag("public_profile_following_count"),
-        )
+        val followersClickable = data.isOwnProfile || profile.showFollowersList
+        val followingClickable = data.isOwnProfile || profile.showFollowingList
+        Box(
+          modifier = Modifier
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(enabled = followersClickable, onClick = onOpenFollowers)
+            .padding(horizontal = 4.dp, vertical = 2.dp),
+        ) {
+          VynozaStatPill(
+            count = data.followersCount,
+            label = stringResource(R.string.profile_followers),
+            modifier = Modifier.testTag("public_profile_followers_count"),
+          )
+        }
+        Box(
+          modifier = Modifier
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(enabled = followingClickable, onClick = onOpenFollowing)
+            .padding(horizontal = 4.dp, vertical = 2.dp),
+        ) {
+          VynozaStatPill(
+            count = profile.followingCount,
+            label = stringResource(R.string.profile_following),
+            modifier = Modifier.testTag("public_profile_following_count"),
+          )
+        }
         VynozaStatPill(
           count = data.publicVideosCount,
           label = stringResource(R.string.profile_videos),
@@ -587,11 +807,11 @@ private fun PublicProfileHeaderCard(
 
       Spacer(modifier = Modifier.height(16.dp))
 
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-      ) {
-        if (!data.isOwnProfile) {
+      if (!data.isOwnProfile) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
           if (data.isFollowing) {
             OutlinedButton(
               onClick = onToggleFollow,
@@ -616,30 +836,59 @@ private fun PublicProfileHeaderCard(
               Text(text = stringResource(R.string.follow))
             }
           }
-        }
 
-        OutlinedButton(
-          onClick = onShareProfile,
-          shape = RoundedCornerShape(14.dp),
-          border = BorderStroke(1.dp, VynozaBorderSubtle),
-          modifier =
-            Modifier
-              .let { if (data.isOwnProfile) it.fillMaxWidth() else it }
-              .height(48.dp)
-              .testTag("public_profile_share_action"),
-        ) {
-          Icon(
-            imageVector = Icons.Rounded.Share,
-            contentDescription = null,
-            modifier = Modifier.size(18.dp),
-            tint = VynozaLavenderSoft,
-          )
-          Spacer(modifier = Modifier.size(6.dp))
-          Text(
-            text = stringResource(R.string.share_label),
-            color = MaterialTheme.colorScheme.onSurface,
-          )
+          OutlinedButton(
+            onClick = onMessageClick,
+            enabled = !isOpeningChat,
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, VynozaPurplePrimary.copy(alpha = 0.7f)),
+            modifier = Modifier.weight(1f).height(48.dp).testTag("public_profile_message_button"),
+          ) {
+            if (isOpeningChat) {
+              CircularProgressIndicator(
+                color = VynozaLavenderSoft,
+                modifier = Modifier.size(16.dp),
+                strokeWidth = 2.dp,
+              )
+            } else {
+              Icon(
+                imageVector = Icons.AutoMirrored.Rounded.Chat,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+                tint = VynozaLavenderSoft,
+              )
+              Spacer(modifier = Modifier.size(6.dp))
+              Text(
+                text = stringResource(R.string.public_profile_message_action),
+                color = VynozaLavenderSoft,
+              )
+            }
+          }
         }
+        Spacer(modifier = Modifier.height(8.dp))
+      }
+
+      OutlinedButton(
+        onClick = onShareProfile,
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, VynozaBorderSubtle),
+        modifier =
+          Modifier
+            .fillMaxWidth()
+            .height(48.dp)
+            .testTag("public_profile_share_action"),
+      ) {
+        Icon(
+          imageVector = Icons.Rounded.Share,
+          contentDescription = null,
+          modifier = Modifier.size(18.dp),
+          tint = VynozaLavenderSoft,
+        )
+        Spacer(modifier = Modifier.size(6.dp))
+        Text(
+          text = stringResource(R.string.share_label),
+          color = MaterialTheme.colorScheme.onSurface,
+        )
       }
     }
   }

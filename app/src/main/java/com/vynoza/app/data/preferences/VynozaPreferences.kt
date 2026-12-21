@@ -40,11 +40,16 @@ data class VynozaAppPreferences(
   val repliesNotificationsEnabled: Boolean = true,
   val followsNotificationsEnabled: Boolean = true,
   val mentionsNotificationsEnabled: Boolean = true,
+  val messagesNotificationsEnabled: Boolean = true,
   val announcementsNotificationsEnabled: Boolean = true,
   val securityAlertsEnabled: Boolean = true,
   val notificationPermissionPrompted: Boolean = false,
   val savedAccounts: List<SavedAccountSummary> = emptyList(),
   val pendingPrefillEmail: String? = null,
+  val videoDownloadEnabled: Boolean = false,
+  val isGuestMode: Boolean = false,
+  val onboardingCompleted: Boolean = false,
+  val selectedInterests: List<String> = emptyList(),
 )
 
 data class PendingFcmTokenRemoval(
@@ -57,6 +62,7 @@ interface VynozaPreferencesSource {
   fun preferencesFlowForUser(userId: String): Flow<VynozaAppPreferences> = preferencesFlow
   suspend fun setStartFeedMuted(muted: Boolean)
   suspend fun setAutoCheckUpdatesOnLaunch(enabled: Boolean)
+  suspend fun setVideoDownloadEnabled(enabled: Boolean) {}
   suspend fun setNotificationPreferences(
     pushEnabled: Boolean,
     likesEnabled: Boolean,
@@ -113,6 +119,7 @@ interface VynozaPreferencesSource {
       announcementsEnabled = announcementsEnabled,
     )
   }
+  suspend fun setMessagesNotificationPreferenceForUser(userId: String, enabled: Boolean) {}
   suspend fun setNotificationPermissionPrompted(prompted: Boolean) {}
   suspend fun getOrCreateInstallationId(): String = DEFAULT_INSTALLATION_ID
   suspend fun rotateInstallationId(): String = getOrCreateInstallationId()
@@ -124,6 +131,9 @@ interface VynozaPreferencesSource {
   suspend fun enqueuePendingTokenRemoval(userId: String, installationId: String) {}
   suspend fun getPendingTokenRemovals(userId: String? = null): List<PendingFcmTokenRemoval> = emptyList()
   suspend fun removePendingTokenRemoval(userId: String, installationId: String) {}
+  suspend fun setGuestMode(isGuest: Boolean) {}
+  suspend fun setOnboardingCompleted(completed: Boolean) {}
+  suspend fun setSelectedInterests(interests: List<String>) {}
 
   companion object {
     const val DEFAULT_INSTALLATION_ID = "inst_default"
@@ -191,6 +201,7 @@ class DataStoreVynozaPreferences(
     val repliesKey = userId?.let { userPrefKey(it, "push_replies_enabled") } ?: KEY_REPLIES_NOTIF_ENABLED
     val followsKey = userId?.let { userPrefKey(it, "push_follows_enabled") } ?: KEY_FOLLOWS_NOTIF_ENABLED
     val mentionsKey = userId?.let { userPrefKey(it, "push_mentions_enabled") } ?: KEY_MENTIONS_NOTIF_ENABLED
+    val messagesKey = userId?.let { userPrefKey(it, "push_messages_enabled") } ?: KEY_MESSAGES_NOTIF_ENABLED
     val announcementsKey =
       userId?.let { userPrefKey(it, "push_announcements_enabled") } ?: KEY_ANNOUNCEMENTS_NOTIF_ENABLED
 
@@ -203,12 +214,17 @@ class DataStoreVynozaPreferences(
       repliesNotificationsEnabled = prefs[repliesKey] ?: true,
       followsNotificationsEnabled = prefs[followsKey] ?: true,
       mentionsNotificationsEnabled = prefs[mentionsKey] ?: true,
+      messagesNotificationsEnabled = prefs[messagesKey] ?: true,
       announcementsNotificationsEnabled = prefs[announcementsKey] ?: true,
       // Security alerts are mandatory and protected against disabling.
       securityAlertsEnabled = true,
       notificationPermissionPrompted = prefs[KEY_NOTIF_PERMISSION_PROMPTED] ?: false,
       savedAccounts = decodeSavedAccounts(prefs[KEY_SAVED_ACCOUNTS_JSON]),
       pendingPrefillEmail = prefs[KEY_PENDING_PREFILL_EMAIL]?.takeIf { it.isNotBlank() },
+      videoDownloadEnabled = prefs[KEY_VIDEO_DOWNLOAD_ENABLED] ?: false,
+      isGuestMode = prefs[KEY_IS_GUEST_MODE] ?: false,
+      onboardingCompleted = prefs[KEY_ONBOARDING_COMPLETED] ?: false,
+      selectedInterests = decodeInterests(prefs[KEY_SELECTED_INTERESTS_JSON]),
     )
   }
 
@@ -221,6 +237,12 @@ class DataStoreVynozaPreferences(
   override suspend fun setAutoCheckUpdatesOnLaunch(enabled: Boolean) {
     dataStore.edit { prefs ->
       prefs[KEY_AUTO_CHECK_UPDATES_ON_LAUNCH] = enabled
+    }
+  }
+
+  override suspend fun setVideoDownloadEnabled(enabled: Boolean) {
+    dataStore.edit { prefs ->
+      prefs[KEY_VIDEO_DOWNLOAD_ENABLED] = enabled
     }
   }
 
@@ -309,6 +331,17 @@ class DataStoreVynozaPreferences(
       prefs[userPrefKey(cleanUid, "push_follows_enabled")] = followsEnabled
       prefs[userPrefKey(cleanUid, "push_mentions_enabled")] = mentionsEnabled
       prefs[userPrefKey(cleanUid, "push_announcements_enabled")] = announcementsEnabled
+    }
+  }
+
+  override suspend fun setMessagesNotificationPreferenceForUser(userId: String, enabled: Boolean) {
+    val cleanUid = sanitizeUid(userId)
+    dataStore.edit { prefs ->
+      if (cleanUid.isEmpty()) {
+        prefs[KEY_MESSAGES_NOTIF_ENABLED] = enabled
+      } else {
+        prefs[userPrefKey(cleanUid, "push_messages_enabled")] = enabled
+      }
     }
   }
 
@@ -442,6 +475,43 @@ class DataStoreVynozaPreferences(
     }
   }
 
+  override suspend fun setGuestMode(isGuest: Boolean) {
+    dataStore.edit { prefs ->
+      prefs[KEY_IS_GUEST_MODE] = isGuest
+    }
+  }
+
+  override suspend fun setOnboardingCompleted(completed: Boolean) {
+    dataStore.edit { prefs ->
+      prefs[KEY_ONBOARDING_COMPLETED] = completed
+    }
+  }
+
+  override suspend fun setSelectedInterests(interests: List<String>) {
+    dataStore.edit { prefs ->
+      prefs[KEY_SELECTED_INTERESTS_JSON] = encodeInterests(interests)
+    }
+  }
+
+  private fun encodeInterests(interests: List<String>): String {
+    val array = JSONArray()
+    interests.forEach { array.put(it) }
+    return array.toString()
+  }
+
+  private fun decodeInterests(rawJson: String?): List<String> {
+    if (rawJson.isNullOrBlank()) return emptyList()
+    return runCatching {
+      val array = JSONArray(rawJson)
+      buildList {
+        for (i in 0 until array.length()) {
+          val item = array.optString(i).trim()
+          if (item.isNotBlank()) add(item)
+        }
+      }
+    }.getOrDefault(emptyList())
+  }
+
   private fun encodeSavedAccounts(accounts: List<SavedAccountSummary>): String {
     val array = JSONArray()
     accounts.forEach { account ->
@@ -529,6 +599,7 @@ class DataStoreVynozaPreferences(
     val KEY_REPLIES_NOTIF_ENABLED = booleanPreferencesKey("push_replies_enabled")
     val KEY_FOLLOWS_NOTIF_ENABLED = booleanPreferencesKey("push_follows_enabled")
     val KEY_MENTIONS_NOTIF_ENABLED = booleanPreferencesKey("push_mentions_enabled")
+    val KEY_MESSAGES_NOTIF_ENABLED = booleanPreferencesKey("push_messages_enabled")
     val KEY_ANNOUNCEMENTS_NOTIF_ENABLED = booleanPreferencesKey("push_announcements_enabled")
     val KEY_NOTIF_PERMISSION_PROMPTED = booleanPreferencesKey("notification_permission_prompted")
     val KEY_INSTALLATION_ID = stringPreferencesKey("push_installation_id")
@@ -536,6 +607,10 @@ class DataStoreVynozaPreferences(
     val KEY_PENDING_PREFILL_EMAIL = stringPreferencesKey("pending_prefill_email")
     val KEY_LAST_ACTIVE_USER_ID = stringPreferencesKey("last_active_user_id")
     val KEY_PENDING_TOKEN_REMOVALS_JSON = stringPreferencesKey("pending_fcm_token_removals_json")
+    val KEY_VIDEO_DOWNLOAD_ENABLED = booleanPreferencesKey("video_download_enabled")
+    val KEY_IS_GUEST_MODE = booleanPreferencesKey("is_guest_mode")
+    val KEY_ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
+    val KEY_SELECTED_INTERESTS_JSON = stringPreferencesKey("selected_interests_json")
   }
 }
 
@@ -564,6 +639,7 @@ class InMemoryVynozaPreferences(
           repliesNotificationsEnabled = true,
           followsNotificationsEnabled = true,
           mentionsNotificationsEnabled = true,
+          messagesNotificationsEnabled = true,
           announcementsNotificationsEnabled = true,
           securityAlertsEnabled = true,
         )
@@ -575,6 +651,7 @@ class InMemoryVynozaPreferences(
           repliesNotificationsEnabled = userPrefs.repliesNotificationsEnabled,
           followsNotificationsEnabled = userPrefs.followsNotificationsEnabled,
           mentionsNotificationsEnabled = userPrefs.mentionsNotificationsEnabled,
+          messagesNotificationsEnabled = userPrefs.messagesNotificationsEnabled,
           announcementsNotificationsEnabled = userPrefs.announcementsNotificationsEnabled,
           securityAlertsEnabled = true,
         )
@@ -588,6 +665,10 @@ class InMemoryVynozaPreferences(
 
   override suspend fun setAutoCheckUpdatesOnLaunch(enabled: Boolean) {
     state.value = state.value.copy(autoCheckUpdatesOnLaunch = enabled)
+  }
+
+  override suspend fun setVideoDownloadEnabled(enabled: Boolean) {
+    state.value = state.value.copy(videoDownloadEnabled = enabled)
   }
 
   override suspend fun setNotificationPreferences(
@@ -694,6 +775,17 @@ class InMemoryVynozaPreferences(
       )
   }
 
+  override suspend fun setMessagesNotificationPreferenceForUser(userId: String, enabled: Boolean) {
+    val cleanUid = userId.trim()
+    if (cleanUid.isBlank()) {
+      state.value = state.value.copy(messagesNotificationsEnabled = enabled)
+      return
+    }
+    val cur = perUserNotificationOverrides.value[cleanUid] ?: VynozaAppPreferences()
+    perUserNotificationOverrides.value =
+      perUserNotificationOverrides.value + (cleanUid to cur.copy(messagesNotificationsEnabled = enabled))
+  }
+
   override suspend fun setNotificationPermissionPrompted(prompted: Boolean) {
     state.value = state.value.copy(notificationPermissionPrompted = prompted)
   }
@@ -751,5 +843,17 @@ class InMemoryVynozaPreferences(
 
   override suspend fun removePendingTokenRemoval(userId: String, installationId: String) {
     pendingTokenRemovals.removeAll { it.userId == userId.trim() && it.installationId == installationId.trim() }
+  }
+
+  override suspend fun setGuestMode(isGuest: Boolean) {
+    state.value = state.value.copy(isGuestMode = isGuest)
+  }
+
+  override suspend fun setOnboardingCompleted(completed: Boolean) {
+    state.value = state.value.copy(onboardingCompleted = completed)
+  }
+
+  override suspend fun setSelectedInterests(interests: List<String>) {
+    state.value = state.value.copy(selectedInterests = interests)
   }
 }

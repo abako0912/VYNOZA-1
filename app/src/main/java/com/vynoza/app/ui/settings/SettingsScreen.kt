@@ -39,6 +39,7 @@ import androidx.compose.material.icons.outlined.Block
 import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Devices
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Gavel
 import androidx.compose.material.icons.outlined.Info
@@ -74,6 +75,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -94,6 +98,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vynoza.app.BuildConfig
 import com.vynoza.app.R
+import com.vynoza.app.core.model.MessagePrivacy
 import com.vynoza.app.core.model.UiState
 import com.vynoza.app.core.update.AppUpdateUiState
 import com.vynoza.app.push.VynozaNotificationDisplayHelper
@@ -101,15 +106,16 @@ import com.vynoza.app.ui.components.launchProfileShareSheet
 import com.vynoza.app.ui.notifications.PushNotificationPreferencesDialog
 import com.vynoza.app.ui.profile.EditProfileDialog
 import com.vynoza.app.ui.profile.ProfileViewModel
-import com.vynoza.app.ui.theme.VynozaSettingsCanvas
-import com.vynoza.app.ui.theme.VynozaSettingsChevron
-import com.vynoza.app.ui.theme.VynozaSettingsDivider
-import com.vynoza.app.ui.theme.VynozaSettingsIconTint
-import com.vynoza.app.ui.theme.VynozaSettingsLabel
-import com.vynoza.app.ui.theme.VynozaSettingsPanel
-import com.vynoza.app.ui.theme.VynozaSettingsSecondaryText
-import com.vynoza.app.ui.theme.VynozaSettingsSectionHeader
-import com.vynoza.app.ui.theme.VynozaSettingsUpdateHighlight
+import com.vynoza.app.ui.theme.VynozaBorderSubtle
+import com.vynoza.app.ui.theme.VynozaLavenderSoft
+import com.vynoza.app.ui.theme.VynozaObsidian
+import com.vynoza.app.ui.theme.VynozaPurplePrimary
+import com.vynoza.app.ui.theme.VynozaSuccess
+import com.vynoza.app.ui.theme.VynozaSurfaceElevated
+import com.vynoza.app.ui.theme.VynozaTextMuted
+import com.vynoza.app.ui.theme.VynozaTextPrimary
+import com.vynoza.app.ui.theme.VynozaTextSecondary
+import com.vynoza.app.ui.theme.VynozaVioletContainer
 
 private enum class SettingsDialogType {
   NONE,
@@ -228,8 +234,8 @@ fun SettingsScreen(
     val prevLightStatus = controller?.isAppearanceLightStatusBars
     val prevLightNav = controller?.isAppearanceLightNavigationBars
     runCatching {
-      controller?.isAppearanceLightStatusBars = true
-      controller?.isAppearanceLightNavigationBars = true
+      controller?.isAppearanceLightStatusBars = false
+      controller?.isAppearanceLightNavigationBars = false
     }
     onDispose {
       runCatching {
@@ -350,10 +356,16 @@ fun SettingsScreen(
     SettingsDialogType.PRIVACY_VISIBILITY ->
       PrivacyVisibilityDialog(
         privateAccount = currentProfile?.privateAccount ?: false,
+        showFollowersList = currentProfile?.showFollowersList ?: true,
+        showFollowingList = currentProfile?.showFollowingList ?: true,
+        messagePrivacy = MessagePrivacy.fromWire(currentProfile?.messagePrivacy),
         blockedCount = blockedUsers.size,
         isBusy = isPrivacyBusy,
         statusMessage = privacyActionMessage,
         onTogglePrivateAccount = settingsViewModel::setPrivateAccount,
+        onToggleShowFollowersList = settingsViewModel::setShowFollowersList,
+        onToggleShowFollowingList = settingsViewModel::setShowFollowingList,
+        onSelectMessagePrivacy = settingsViewModel::setMessagePrivacy,
         onOpenBlockedAccounts = { activeSubScreen = SettingsSubScreen.BLOCKED_ACCOUNTS },
         onDismiss = {
           settingsViewModel.clearPrivacyMessage()
@@ -366,6 +378,7 @@ fun SettingsScreen(
         preferences = preferences,
         onSetStartFeedMuted = settingsViewModel::setStartFeedMuted,
         onSetAutoCheckUpdates = settingsViewModel::setAutoCheckUpdatesOnLaunch,
+        onSetVideoDownloadEnabled = settingsViewModel::setVideoDownloadEnabled,
         onOpenPushPreferences = { activeDialog = SettingsDialogType.PUSH_PREFERENCES },
         onDismiss = { activeDialog = SettingsDialogType.NONE },
       )
@@ -375,6 +388,7 @@ fun SettingsScreen(
         preferences = preferences,
         onUpdatePreferences = settingsViewModel::updatePushNotificationPreferences,
         onUpdateExpandedPreferences = settingsViewModel::updateExpandedPushNotificationPreferences,
+        onUpdateMessagesPreference = settingsViewModel::setMessagesPushNotificationPreference,
         onDismiss = { activeDialog = SettingsDialogType.NONE },
       )
 
@@ -474,7 +488,19 @@ fun SettingsScreen(
     modifier =
       modifier
         .fillMaxSize()
-        .background(VynozaSettingsCanvas)
+        .background(VynozaObsidian)
+        .drawBehind {
+          drawRect(
+            brush = Brush.radialGradient(
+              colors = listOf(
+                VynozaPurplePrimary.copy(alpha = 0.16f),
+                VynozaObsidian.copy(alpha = 0f),
+              ),
+              center = Offset(size.width * 0.5f, 0f),
+              radius = size.maxDimension * 0.65f,
+            )
+          )
+        }
         .statusBarsPadding()
         .navigationBarsPadding()
         .testTag("settings_screen"),
@@ -498,13 +524,13 @@ fun SettingsScreen(
           Icon(
             imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
             contentDescription = stringResource(R.string.settings_back),
-            tint = VynozaSettingsLabel,
+            tint = VynozaTextPrimary,
           )
         }
         Text(
           text = stringResource(R.string.settings_title),
           style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-          color = VynozaSettingsLabel,
+          color = VynozaTextPrimary,
           maxLines = 1,
           overflow = TextOverflow.Ellipsis,
           modifier = Modifier.weight(1f).padding(start = 4.dp, end = 6.dp),
@@ -520,7 +546,7 @@ fun SettingsScreen(
         Text(
           text = systemActionFeedback!!,
           style = MaterialTheme.typography.bodySmall,
-          color = VynozaSettingsSecondaryText,
+          color = VynozaLavenderSoft,
           modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
         )
       }
@@ -695,6 +721,22 @@ fun SettingsScreen(
             )
             SettingsRowDivider()
             SettingsMenuRow(
+              icon = Icons.Outlined.Download,
+              title = stringResource(R.string.settings_video_download_title),
+              subtitle = stringResource(R.string.settings_video_download_subtitle),
+              trailingText =
+                if (preferences.videoDownloadEnabled) {
+                  stringResource(R.string.settings_video_download_on)
+                } else {
+                  stringResource(R.string.settings_video_download_off)
+                },
+              onClick = {
+                settingsViewModel.setVideoDownloadEnabled(!preferences.videoDownloadEnabled)
+              },
+              testTag = "settings_item_video_download",
+            )
+            SettingsRowDivider()
+            SettingsMenuRow(
               icon = Icons.Outlined.NotificationsNone,
               title = stringResource(R.string.settings_system_notifications_title),
               onClick = {
@@ -746,7 +788,7 @@ fun SettingsScreen(
               title = stringResource(R.string.settings_check_updates_title),
               subtitle = updateSubtitle,
               subtitleColor =
-                if (updateStatusHighlight) VynozaSettingsUpdateHighlight else VynozaSettingsSecondaryText,
+                if (updateStatusHighlight) VynozaSuccess else VynozaTextSecondary,
               onClick = {
                 when (appUpdateState) {
                   is AppUpdateUiState.UpdateAvailable,
@@ -828,7 +870,7 @@ fun SettingsScreen(
           Text(
             text = "${stringResource(R.string.app_name)} • v$currentAppVersionName (Build $currentAppVersionCode)",
             style = MaterialTheme.typography.labelMedium,
-            color = VynozaSettingsSectionHeader,
+            color = VynozaTextMuted,
             textAlign = TextAlign.Center,
             modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp).testTag("settings_brand_footer"),
           )
@@ -843,7 +885,7 @@ private fun SettingsSectionHeading(title: String) {
   Text(
     text = title,
     style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-    color = VynozaSettingsSectionHeader,
+    color = VynozaLavenderSoft.copy(alpha = 0.85f),
     modifier = Modifier.padding(start = 6.dp, end = 6.dp, top = 14.dp, bottom = 6.dp),
   )
 }
@@ -851,8 +893,9 @@ private fun SettingsSectionHeading(title: String) {
 @Composable
 private fun SettingsMenuGroup(content: @Composable ColumnScope.() -> Unit) {
   Surface(
-    shape = RoundedCornerShape(14.dp),
-    color = VynozaSettingsPanel,
+    shape = RoundedCornerShape(16.dp),
+    color = VynozaSurfaceElevated,
+    border = BorderStroke(1.dp, VynozaBorderSubtle),
     shadowElevation = 0.dp,
     tonalElevation = 0.dp,
     modifier = Modifier.fillMaxWidth(),
@@ -868,7 +911,7 @@ private fun SettingsMenuGroup(content: @Composable ColumnScope.() -> Unit) {
 private fun SettingsRowDivider() {
   HorizontalDivider(
     thickness = 0.75.dp,
-    color = VynozaSettingsDivider,
+    color = VynozaBorderSubtle.copy(alpha = 0.85f),
     modifier = Modifier.padding(start = 52.dp, end = 16.dp),
   )
 }
@@ -881,7 +924,7 @@ private fun SettingsMenuRow(
   testTag: String,
   enabled: Boolean = true,
   subtitle: String? = null,
-  subtitleColor: Color = VynozaSettingsSecondaryText,
+  subtitleColor: Color = VynozaTextSecondary,
   trailingText: String? = null,
 ) {
   Surface(
@@ -902,7 +945,7 @@ private fun SettingsMenuRow(
       Icon(
         imageVector = icon,
         contentDescription = null,
-        tint = if (enabled) VynozaSettingsIconTint else VynozaSettingsChevron,
+        tint = if (enabled) VynozaLavenderSoft else VynozaTextMuted,
         modifier = Modifier.size(22.dp),
       )
 
@@ -913,7 +956,7 @@ private fun SettingsMenuRow(
         Text(
           text = title,
           style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
-          color = if (enabled) VynozaSettingsLabel else VynozaSettingsSecondaryText,
+          color = if (enabled) VynozaTextPrimary else VynozaTextMuted,
           maxLines = 1,
           overflow = TextOverflow.Ellipsis,
         )
@@ -932,7 +975,7 @@ private fun SettingsMenuRow(
         Text(
           text = trailingText,
           style = MaterialTheme.typography.bodySmall,
-          color = VynozaSettingsSecondaryText,
+          color = VynozaTextSecondary,
           maxLines = 1,
           overflow = TextOverflow.Ellipsis,
           modifier = Modifier.widthIn(max = 140.dp),
@@ -942,7 +985,7 @@ private fun SettingsMenuRow(
       Icon(
         imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
         contentDescription = null,
-        tint = VynozaSettingsChevron,
+        tint = VynozaTextMuted,
         modifier = Modifier.size(20.dp),
       )
     }
@@ -971,8 +1014,8 @@ private fun AdminHeaderEntranceButton(
   ) {
     Surface(
       shape = RoundedCornerShape(999.dp),
-      color = VynozaSettingsPanel,
-      border = BorderStroke(1.dp, VynozaSettingsDivider),
+      color = VynozaVioletContainer.copy(alpha = 0.72f),
+      border = BorderStroke(1.dp, VynozaPurplePrimary.copy(alpha = 0.45f)),
       shadowElevation = 0.dp,
       tonalElevation = 0.dp,
     ) {
@@ -984,13 +1027,13 @@ private fun AdminHeaderEntranceButton(
         Icon(
           imageVector = Icons.Outlined.Shield,
           contentDescription = null,
-          tint = VynozaSettingsIconTint,
+          tint = VynozaLavenderSoft,
           modifier = Modifier.size(14.dp),
         )
         Text(
           text = stringResource(R.string.settings_admin_button),
           style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-          color = VynozaSettingsLabel,
+          color = VynozaTextPrimary,
           maxLines = 1,
         )
       }

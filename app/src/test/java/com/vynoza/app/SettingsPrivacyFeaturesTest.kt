@@ -318,7 +318,7 @@ class SettingsPrivacyFeaturesTest {
     composeTestRule.waitForIdle()
     composeTestRule.onNodeWithTag("privacy_private_account_switch").performClick()
     assertTrue(privateValue)
-    composeTestRule.onNodeWithTag("open_blocked_accounts_from_privacy_button").performClick()
+    composeTestRule.onNodeWithTag("open_blocked_accounts_from_privacy_button").performScrollTo().performClick()
     assertTrue(openedBlocked)
 
     // Render BlockedAccountsScreen separately with Robolectric rule

@@ -14,6 +14,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -44,6 +46,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -76,6 +79,7 @@ fun PushNotificationPreferencesDialog(
       announcementsEnabled: Boolean,
     ) -> Unit
   )? = null,
+  onUpdateMessagesPreference: ((Boolean) -> Unit)? = null,
 ) {
   val context = LocalContext.current
   val lifecycleOwner = LocalLifecycleOwner.current
@@ -132,7 +136,8 @@ fun PushNotificationPreferencesDialog(
   AlertDialog(
     onDismissRequest = onDismiss,
     containerColor = VynozaSurfaceElevated,
-    modifier = Modifier.testTag("push_preferences_dialog"),
+    properties = DialogProperties(usePlatformDefaultWidth = false),
+    modifier = Modifier.widthIn(min = 280.dp, max = 420.dp).testTag("push_preferences_dialog"),
     icon = {
       Surface(
         shape = RoundedCornerShape(14.dp),
@@ -157,7 +162,7 @@ fun PushNotificationPreferencesDialog(
     },
     text = {
       Column(
-        modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+        modifier = Modifier.fillMaxWidth().heightIn(max = 460.dp).verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp),
       ) {
         Surface(
@@ -263,6 +268,15 @@ fun PushNotificationPreferencesDialog(
           enabled = true,
           onCheckedChange = { enabled -> dispatchPreferencesUpdate(mentionsEnabled = enabled) },
           switchTestTag = "push_pref_mentions_switch",
+        )
+
+        PushPreferenceSwitchRow(
+          title = stringResource(R.string.push_prefs_messages_title),
+          subtitle = stringResource(R.string.push_prefs_messages_subtitle),
+          checked = preferences.messagesNotificationsEnabled,
+          enabled = true,
+          onCheckedChange = { enabled -> onUpdateMessagesPreference?.invoke(enabled) },
+          switchTestTag = "push_pref_messages_switch",
         )
 
         PushPreferenceSwitchRow(

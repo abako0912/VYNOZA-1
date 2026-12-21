@@ -29,13 +29,16 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
 enum class HomeFeedTab {
-  FOR_YOU,
+  DRAMA,
+  COMMUNITY,
   FOLLOWING,
+  FOR_YOU,
 }
 
 data class HomeFeedData(
@@ -54,12 +57,37 @@ class HomeViewModel(
   private val userRepository: VynozaUserSource,
   private val currentUserId: String,
   private val pushSyncSource: VynozaPushSyncSource? = null,
+  private val feedShuffler: ForYouFeedShuffler = ForYouFeedShuffler(),
+  private val seedGenerator: () -> Long = { defaultSessionSeed() },
+  private val isGuest: Boolean = false,
 ) : ViewModel() {
+
+  private data class FeedControlState(
+    val tab: HomeFeedTab,
+    val pinnedVideo: VideoPost?,
+    val shuffleEpoch: Int,
+    val paginatedVideos: List<VideoPost>,
+  )
 
   private val _selectedTab = MutableStateFlow(HomeFeedTab.FOR_YOU)
   val selectedTab: StateFlow<HomeFeedTab> = _selectedTab.asStateFlow()
 
   private val _refreshCounter = MutableStateFlow(0)
+  private val _shuffleEpoch = MutableStateFlow(0)
+  val shuffleEpoch: StateFlow<Int> = _shuffleEpoch.asStateFlow()
+  private val _paginatedVideos = MutableStateFlow<List<VideoPost>>(emptyList())
+  private val _isLoadingMoreForYou = MutableStateFlow(false)
+  val isLoadingMoreForYou: StateFlow<Boolean> = _isLoadingMoreForYou.asStateFlow()
+
+  private val orderLock = Any()
+  private val seenLock = Any()
+  private val sessionSeenVideoIds = LinkedHashSet<String>()
+  @Volatile private var currentShuffleSeed: Long = seedGenerator()
+  @Volatile private var currentEpoch: Int = -1
+  @Volatile private var activeForYouOrderIds: List<String> = emptyList()
+  @Volatile private var lastRefreshLeadingVideoId: String? = null
+  @Volatile private var lastKnownForYouPoolIds: Set<String> = emptySet()
+  @Volatile private var noMorePaginatedVideos: Boolean = false
 
   private val _likingVideoIds = MutableStateFlow<Set<String>>(emptySet())
   val likingVideoIds: StateFlow<Set<String>> = _likingVideoIds.asStateFlow()
@@ -93,19 +121,38 @@ class HomeViewModel(
   val commentsState: StateFlow<VideoCommentsUiState> = commentsDelegate.uiState
 
   private val followedExclusiveVideos: Flow<List<VideoPost>> =
-    combine(_selectedTab, userRepository.observeFollowing(currentUserId)) { tab, edges ->
-      tab to edges.mapTo(mutableSetOf()) { it.targetUserId }.toSet()
-    }
-      .distinctUntilChanged()
-      .flatMapLatest { (tab, followedIds) ->
-        flow {
-          if (tab == HomeFeedTab.FOLLOWING && followedIds.isNotEmpty()) {
-            emit(videoRepository.fetchFollowedUsersExclusivePosts(followedIds))
-          } else {
-            emit(emptyList())
+    if (isGuest) {
+      flowOf(emptyList())
+    } else {
+      combine(_selectedTab, userRepository.observeFollowing(currentUserId)) { tab, edges ->
+        tab to edges.mapTo(mutableSetOf()) { it.targetUserId }.toSet()
+      }
+        .distinctUntilChanged()
+        .flatMapLatest { (tab, followedIds) ->
+          flow {
+            if (tab == HomeFeedTab.FOLLOWING && followedIds.isNotEmpty()) {
+              emit(videoRepository.fetchFollowedUsersExclusivePosts(followedIds))
+            } else {
+              emit(emptyList())
+            }
           }
         }
-      }
+    }
+
+  private val likedVideoIdsFlow: Flow<Set<String>> =
+    if (isGuest) flowOf(emptySet()) else videoRepository.observeLikedVideoIds(currentUserId)
+
+  private val savedVideoIdsFlow: Flow<List<String>> =
+    if (isGuest) flowOf(emptyList()) else videoRepository.observeSavedVideoIds(currentUserId)
+
+  private val followingEdgesFlow =
+    if (isGuest) flowOf(emptyList()) else userRepository.observeFollowing(currentUserId)
+
+  private val blockedUsersFlow =
+    if (isGuest) flowOf(emptyList()) else userRepository.observeBlockedUsers(currentUserId)
+
+  private val myProfileFlow: Flow<UserPublicProfile?> =
+    if (isGuest) flowOf(null) else userRepository.observePublicProfile(currentUserId)
 
   val feedState: StateFlow<UiState<HomeFeedData>> =
     _refreshCounter
@@ -114,8 +161,8 @@ class HomeViewModel(
           combine(
             videoRepository.observePublicFeed(),
             followedExclusiveVideos,
-            videoRepository.observeLikedVideoIds(currentUserId),
-            videoRepository.observeSavedVideoIds(currentUserId),
+            likedVideoIdsFlow,
+            savedVideoIdsFlow,
             _optimisticSaveOverrides,
           ) { videos, exclusiveVideos, likedVideoIds, savedVideoIds, saveOverrides ->
             val effectiveSaved = savedVideoIds.toMutableSet()
@@ -125,9 +172,9 @@ class HomeViewModel(
             listOf(videos, exclusiveVideos, likedVideoIds, effectiveSaved.toSet())
           },
           combine(
-            userRepository.observeFollowing(currentUserId),
+            followingEdgesFlow,
             _optimisticFollowOverrides,
-            userRepository.observeBlockedUsers(currentUserId),
+            blockedUsersFlow,
           ) { followingEdges, followOverrides, blockedUsers ->
             val effectiveFollowed = followingEdges.mapTo(mutableSetOf()) { it.targetUserId }
             followOverrides.forEach { (id, followed) ->
@@ -136,23 +183,35 @@ class HomeViewModel(
             val blockedIds = blockedUsers.mapTo(mutableSetOf()) { it.blockedUserId }.toSet()
             effectiveFollowed.toSet() to blockedIds
           },
-          userRepository.observePublicProfile(currentUserId),
+          myProfileFlow,
           combine(
             userRepository.observeDiscoverCreators(),
             userRepository.observeCachedProfiles(),
           ) { creators, cachedProfiles ->
             creators to cachedProfiles
           },
-          combine(_selectedTab, _deepLinkedPinnedVideo) { tab, pinned -> tab to pinned },
-        ) { mediaBundle, (followedIds, blockedIds), myProfile, (creators, cachedProfiles), (tab, pinnedVideo) ->
+          combine(_selectedTab, _deepLinkedPinnedVideo, _shuffleEpoch, _paginatedVideos) { tab, pinned, epoch, paginated ->
+            FeedControlState(tab, pinned, epoch, paginated)
+          },
+        ) { mediaBundle, (followedIds, blockedIds), myProfile, (creators, cachedProfiles), control ->
+          val tab = control.tab
+          val pinnedVideo = control.pinnedVideo
+          val epoch = control.shuffleEpoch
           @Suppress("UNCHECKED_CAST")
-          val videos = mediaBundle[0] as List<VideoPost>
+          val observedVideos = mediaBundle[0] as List<VideoPost>
           @Suppress("UNCHECKED_CAST")
           val exclusiveVideos = mediaBundle[1] as List<VideoPost>
           @Suppress("UNCHECKED_CAST")
           val likedVideoIds = mediaBundle[2] as Set<String>
           @Suppress("UNCHECKED_CAST")
           val savedVideoIds = mediaBundle[3] as Set<String>
+
+          val videos =
+            if (control.paginatedVideos.isEmpty()) {
+              observedVideos
+            } else {
+              (observedVideos + control.paginatedVideos).distinctBy { it.id }
+            }
 
           val visiblePublic =
             (if (pinnedVideo != null && videos.none { it.id == pinnedVideo.id }) {
@@ -161,14 +220,48 @@ class HomeViewModel(
               videos
             }).filterNot { it.authorId in blockedIds }
 
+          lastKnownForYouPoolIds = visiblePublic.mapTo(mutableSetOf()) { it.id }
+
           val filtered =
             when (tab) {
-              HomeFeedTab.FOR_YOU -> visiblePublic
+              HomeFeedTab.FOR_YOU ->
+                synchronized(orderLock) {
+                  val shuffled =
+                    if (epoch != currentEpoch || activeForYouOrderIds.isEmpty()) {
+                      currentEpoch = epoch
+                      feedShuffler.shuffle(
+                        videos = visiblePublic,
+                        seed = currentShuffleSeed,
+                        sessionSeenIds = snapshotSeenIds(),
+                        previousLeadingVideoId = lastRefreshLeadingVideoId,
+                        pinnedVideo = pinnedVideo,
+                      )
+                    } else {
+                      feedShuffler.mergeStableOrder(
+                        currentPool = visiblePublic,
+                        existingOrderIds = activeForYouOrderIds,
+                        seed = currentShuffleSeed,
+                        sessionSeenIds = snapshotSeenIds(),
+                        previousLeadingVideoId = lastRefreshLeadingVideoId,
+                        pinnedVideo = pinnedVideo,
+                      )
+                    }
+                  activeForYouOrderIds = shuffled.map { it.id }
+                  shuffled
+                }
               HomeFeedTab.FOLLOWING ->
                 (visiblePublic + exclusiveVideos)
                   .distinctBy { it.id }
                   .filter { (it.authorId in followedIds || it.id == pinnedVideo?.id) && it.authorId !in blockedIds }
                   .sortedByDescending { it.createdAt?.seconds ?: 0L }
+              HomeFeedTab.DRAMA ->
+                visiblePublic.filter { post ->
+                  matchesCategoryKeywords(post.caption, DRAMA_KEYWORDS)
+                }
+              HomeFeedTab.COMMUNITY ->
+                visiblePublic.filter { post ->
+                  matchesCategoryKeywords(post.caption, COMMUNITY_KEYWORDS)
+                }
             }
           val creatorProfilesMap =
             creators
@@ -242,11 +335,91 @@ class HomeViewModel(
     _actionError.value = null
     lastRequestedAuthorIds = emptySet()
     userRepository.invalidateProfileCache()
-    viewModelScope.launch {
-      pushSyncSource?.syncSessionAndCheckValid(currentUserId)
+    videoRepository.resetPublicFeedPagination()
+    _paginatedVideos.value = emptyList()
+    noMorePaginatedVideos = false
+    rotateForYouSeed()
+    if (!isGuest) {
+      viewModelScope.launch {
+        pushSyncSource?.syncSessionAndCheckValid(currentUserId)
+      }
     }
+    _shuffleEpoch.value += 1
     _refreshCounter.value += 1
   }
+
+  fun markVideoViewed(videoId: String) {
+    val cleanId = videoId.trim()
+    if (cleanId.isEmpty()) return
+    synchronized(seenLock) {
+      sessionSeenVideoIds.remove(cleanId)
+      sessionSeenVideoIds.add(cleanId)
+      while (sessionSeenVideoIds.size > MAX_SESSION_SEEN_IDS) {
+        val oldest = sessionSeenVideoIds.iterator().next()
+        sessionSeenVideoIds.remove(oldest)
+      }
+    }
+  }
+
+  fun refreshForYouFeed() {
+    rotateForYouSeed()
+    noMorePaginatedVideos = false
+    _shuffleEpoch.value += 1
+    loadMoreForYouVideos(force = true)
+  }
+
+  fun loadMoreForYouIfNeeded(currentPage: Int, totalCount: Int) {
+    if (_selectedTab.value != HomeFeedTab.FOR_YOU) return
+    if (totalCount <= 0 || currentPage < totalCount - PAGINATION_PREFETCH_THRESHOLD) return
+    loadMoreForYouVideos(force = false)
+  }
+
+  private fun loadMoreForYouVideos(force: Boolean) {
+    if (_isLoadingMoreForYou.value) return
+    if (!force && noMorePaginatedVideos) return
+    _isLoadingMoreForYou.value = true
+    viewModelScope.launch {
+      try {
+        val excluded =
+          synchronized(orderLock) {
+            lastKnownForYouPoolIds + activeForYouOrderIds
+          }
+        val nextPage =
+          videoRepository.fetchNextPublicFeedPage(
+            excludedVideoIds = excluded,
+            pageSize = VynozaVideoSource.DEFAULT_FEED_PAGE_SIZE,
+            rotationSeed = currentShuffleSeed,
+          )
+        if (nextPage.isEmpty()) {
+          noMorePaginatedVideos = true
+        } else {
+          val merged = (_paginatedVideos.value + nextPage).distinctBy { it.id }
+          _paginatedVideos.value = merged
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.w(TAG, "Unable to paginate additional For You videos", e)
+      } finally {
+        _isLoadingMoreForYou.value = false
+      }
+    }
+  }
+
+  private fun rotateForYouSeed() {
+    synchronized(orderLock) {
+      lastRefreshLeadingVideoId = activeForYouOrderIds.firstOrNull()
+      val previous = currentShuffleSeed
+      var next = seedGenerator()
+      if (next == previous) {
+        next = previous xor SEED_FALLBACK_MASK
+      }
+      currentShuffleSeed = next
+    }
+  }
+
+  private fun snapshotSeenIds(): Set<String> =
+    synchronized(seenLock) { sessionSeenVideoIds.toSet() }
 
   fun selectTab(tab: HomeFeedTab) {
     _selectedTab.value = tab
@@ -265,6 +438,7 @@ class HomeViewModel(
     currentlyLiked: Boolean,
     actorUsername: String? = null,
   ) {
+    if (isGuest) return
     val videoId = video.id
     if (videoId.isBlank() || videoId in _likingVideoIds.value) return
     _likingVideoIds.value = _likingVideoIds.value + videoId
@@ -292,6 +466,7 @@ class HomeViewModel(
     creatorProfile: UserPublicProfile? = null,
     actorUsername: String? = null,
   ) {
+    if (isGuest) return
     val targetUserId = video.authorId
     if (targetUserId.isBlank() || targetUserId == currentUserId || targetUserId in _followingUserIds.value) {
       return
@@ -340,6 +515,7 @@ class HomeViewModel(
     video: VideoPost,
     currentlySaved: Boolean,
   ) {
+    if (isGuest) return
     val videoId = video.id
     if (videoId.isBlank() || videoId in _savingVideoIds.value) return
     val desiredSaved = !currentlySaved
@@ -364,6 +540,7 @@ class HomeViewModel(
   }
 
   fun ensureDeepLinkedVideoAvailable(videoId: String) {
+    if (isGuest) return
     val cleanId = videoId.trim()
     if (cleanId.isEmpty()) return
     val currentVideos = (feedState.value as? UiState.Success)?.data?.videos.orEmpty()
@@ -381,8 +558,10 @@ class HomeViewModel(
   suspend fun resolveVideoPlaybackMedia(video: VideoPost): ProtectedPlaybackMedia? =
     videoRepository.resolveVideoPlaybackMedia(video).getOrNull()
 
-  fun openComments(videoId: String, highlightCommentId: String? = null) =
+  fun openComments(videoId: String, highlightCommentId: String? = null) {
+    if (isGuest) return
     commentsDelegate.openComments(videoId, highlightCommentId)
+  }
 
   fun closeComments() = commentsDelegate.closeComments()
 
@@ -394,14 +573,34 @@ class HomeViewModel(
 
   fun cancelCommentReply() = commentsDelegate.cancelReply()
 
-  fun submitComment() = commentsDelegate.submitComment()
+  fun submitComment() {
+    if (isGuest) return
+    commentsDelegate.submitComment()
+  }
 
-  fun deleteComment(comment: VideoComment) = commentsDelegate.deleteComment(comment)
+  fun deleteComment(comment: VideoComment) {
+    if (isGuest) return
+    commentsDelegate.deleteComment(comment)
+  }
 
   fun clearCommentError() = commentsDelegate.clearActionError()
 
   private companion object {
     const val TAG = "HomeVM"
     const val STOP_TIMEOUT_MILLIS = 5000L
+    const val MAX_SESSION_SEEN_IDS = 120
+    const val PAGINATION_PREFETCH_THRESHOLD = 4
+    const val SEED_FALLBACK_MASK = 0x5A5A5A5A5A5A5A5AL
+    val DRAMA_KEYWORDS = listOf("drama", "story", "series", "episode", "skit", "part ", "cliffhanger")
+    val COMMUNITY_KEYWORDS = listOf("community", "collab", "challenge", "creators", "duet", "together", "squad")
+
+    fun defaultSessionSeed(): Long =
+      kotlin.random.Random.nextLong() xor System.nanoTime()
+
+    fun matchesCategoryKeywords(caption: String, keywords: List<String>): Boolean {
+      if (caption.isBlank()) return false
+      val lower = caption.lowercase()
+      return keywords.any { kw -> lower.contains(kw) }
+    }
   }
 }

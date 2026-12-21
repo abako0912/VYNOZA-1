@@ -253,6 +253,7 @@ class AppUpdateTest {
       try {
         val repo =
           GitHubAppUpdateRepository(
+            client = okhttp3.OkHttpClient(),
             latestReleaseEndpoint = "http://127.0.0.1:${server.address.port}/releases/latest",
             checkIntervalMs = 0L,
           )

@@ -56,6 +56,7 @@ class NotificationsViewModel(
             NotificationType.REPLY -> prefs.repliesNotificationsEnabled
             NotificationType.FOLLOW -> prefs.followsNotificationsEnabled
             NotificationType.MENTION -> prefs.mentionsNotificationsEnabled
+            NotificationType.MESSAGE -> prefs.messagesNotificationsEnabled
             // Security alerts remain enabled and protected against accidental disabling.
             NotificationType.SECURITY_ALERT -> true
             NotificationType.ANNOUNCEMENT -> prefs.announcementsNotificationsEnabled

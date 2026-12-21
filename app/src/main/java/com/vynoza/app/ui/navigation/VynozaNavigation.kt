@@ -1,6 +1,7 @@
 package com.vynoza.app.ui.navigation
 
 import android.Manifest
+import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -25,6 +26,8 @@ import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -76,6 +79,7 @@ import com.vynoza.app.data.preferences.SavedAccountSummary
 import com.vynoza.app.data.preferences.VynozaAppPreferences
 import com.vynoza.app.data.preferences.VynozaPreferencesProvider
 import com.vynoza.app.data.preferences.VynozaPreferencesSource
+import com.vynoza.app.data.repository.MessagingSource
 import com.vynoza.app.data.repository.NotificationRepository
 import com.vynoza.app.data.repository.UserRepository
 import com.vynoza.app.data.repository.VideoRepository
@@ -90,8 +94,18 @@ import com.vynoza.app.data.studio.StudioStoreProvider
 import com.vynoza.app.push.VynozaNotificationChannels
 import com.vynoza.app.push.VynozaNotificationDisplayHelper
 import com.vynoza.app.push.VynozaPushSyncSource
+import com.vynoza.app.data.admin.WorkerAdminUsersRepository
+import com.vynoza.app.data.admin.WorkerAdminVerifiedAccountsRepository
+import com.vynoza.app.ui.admin.AdminDashboardScreen
+import com.vynoza.app.ui.admin.AdminDashboardViewModel
+import com.vynoza.app.ui.admin.AdminUsersScreen
+import com.vynoza.app.ui.admin.AdminUsersViewModel
+import com.vynoza.app.ui.admin.AdminVerifiedAccountsScreen
+import com.vynoza.app.ui.admin.AdminVerifiedAccountsViewModel
 import com.vynoza.app.ui.auth.AuthScreen
 import com.vynoza.app.ui.auth.AuthViewModel
+import com.vynoza.app.ui.auth.InterestSelectionScreen
+import com.vynoza.app.ui.auth.VynozaAuthPromptDialog
 import com.vynoza.app.ui.create.CreateViewModel
 import com.vynoza.app.ui.discover.DiscoverScreen
 import com.vynoza.app.ui.discover.DiscoverViewModel
@@ -101,8 +115,16 @@ import com.vynoza.app.ui.music.AdminLoginScreen
 import com.vynoza.app.ui.music.AdminLoginViewModel
 import com.vynoza.app.ui.music.AdminMusicManagerScreen
 import com.vynoza.app.ui.music.AdminMusicManagerViewModel
+import com.vynoza.app.ui.notifications.GuestInboxScreen
+import com.vynoza.app.ui.notifications.InboxMessagesViewModel
+import com.vynoza.app.ui.notifications.InboxTab
 import com.vynoza.app.ui.notifications.NotificationsScreen
 import com.vynoza.app.ui.notifications.NotificationsViewModel
+import com.vynoza.app.ui.notifications.PrivateChatScreen
+import com.vynoza.app.ui.notifications.PrivateChatViewModel
+import com.vynoza.app.ui.profile.FollowingAccountsScreen
+import com.vynoza.app.ui.profile.FollowingAccountsViewModel
+import com.vynoza.app.ui.profile.GuestProfileScreen
 import com.vynoza.app.ui.profile.ProfileScreen
 import com.vynoza.app.ui.profile.ProfileViewModel
 import com.vynoza.app.ui.profile.PublicProfileScreen
@@ -121,11 +143,19 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 private const val PUBLIC_PROFILE_ROUTE = "public_profile/{userId}"
+private const val PROFILE_CONNECTIONS_ROUTE = "profile_connections/{userId}/{tab}"
+private const val FOLLOWING_ACCOUNTS_ROUTE = "following_accounts"
 private const val SETTINGS_ROUTE = "settings"
 private const val ADMIN_LOGIN_ROUTE = "admin_login"
+private const val ADMIN_DASHBOARD_ROUTE = "admin_dashboard"
 private const val ADMIN_MUSIC_ROUTE = "admin_music"
+private const val ADMIN_USERS_ROUTE = "admin_users"
+private const val ADMIN_VERIFIED_ROUTE = "admin_verified"
+private const val ADMIN_MODERATION_ROUTE = "admin_moderation"
+private const val ADMIN_UPDATE_DIAGNOSTICS_ROUTE = "admin_update_diagnostics"
 private const val CAMERA_STUDIO_ROUTE = "camera_studio"
 private const val VIDEO_EDITOR_ROUTE = "video_editor"
+private const val PRIVATE_CHAT_ROUTE = "chat/{conversationId}?peerId={peerId}"
 
 enum class VynozaDestination(
   val route: String,
@@ -155,6 +185,7 @@ fun VynozaAppRoot(
   notificationRepository: NotificationRepository,
   mediaStorageService: MediaStorageService,
   pushSyncSource: VynozaPushSyncSource? = null,
+  messagingRepository: MessagingSource? = null,
   deepLinkedVideoId: String? = null,
   onDeepLinkConsumed: () -> Unit = {},
   deepLinkedCommentId: String? = null,
@@ -165,6 +196,9 @@ fun VynozaAppRoot(
   onSecurityAlertsDeepLinkConsumed: () -> Unit = {},
   deepLinkedNotificationsTab: Boolean = false,
   onNotificationsDeepLinkConsumed: () -> Unit = {},
+  deepLinkedConversationId: String? = null,
+  deepLinkedChatPeerId: String? = null,
+  onChatDeepLinkConsumed: () -> Unit = {},
 ) {
   val currentUser by
     authService.authStateFlow().collectAsStateWithLifecycle(initialValue = authService.currentUser)
@@ -181,9 +215,17 @@ fun VynozaAppRoot(
     }
   }
 
-  if (user == null) {
-    val authPrefsSource = remember(appContext) { VynozaPreferencesProvider.get(appContext) }
-    val authPrefs by authPrefsSource.preferencesFlow.collectAsStateWithLifecycle(VynozaAppPreferences())
+  val authPrefsSource = remember(appContext) { VynozaPreferencesProvider.get(appContext) }
+  val authPrefs by authPrefsSource.preferencesFlow.collectAsStateWithLifecycle(VynozaAppPreferences())
+  val scope = rememberCoroutineScope()
+
+  LaunchedEffect(user != null) {
+    if (user != null && authPrefs.isGuestMode) {
+      authPrefsSource.setGuestMode(false)
+    }
+  }
+
+  if (user == null && !authPrefs.isGuestMode) {
     val authVm: AuthViewModel =
       viewModel(
         key = "auth_vm",
@@ -199,39 +241,67 @@ fun VynozaAppRoot(
     AuthScreen(
       viewModel = authVm,
       savedAccounts = authPrefs.savedAccounts,
-      onAuthSuccess = { /* authStateFlow updates reactively */ },
+      onAuthSuccess = {
+        scope.launch {
+          authPrefsSource.setGuestMode(false)
+        }
+      },
+      onContinueAsGuest = {
+        scope.launch {
+          authPrefsSource.setGuestMode(true)
+        }
+      },
+    )
+  } else if (!authPrefs.onboardingCompleted) {
+    InterestSelectionScreen(
+      onComplete = { interests ->
+        scope.launch {
+          authPrefsSource.setSelectedInterests(interests)
+          authPrefsSource.setOnboardingCompleted(true)
+        }
+      }
     )
   } else {
+    val currentUserId = user?.uid ?: "guest_user"
+    val isGuest = user == null
     Box(modifier = Modifier.fillMaxSize()) {
-      key(user.uid) {
-        LaunchedEffect(user.uid) {
-          val resolvedDisplayName =
-            user.displayName?.takeIf { it.isNotBlank() } ?: authService.consumePendingDisplayName()
-          userRepository.ensureUserInitialized(
-            userId = user.uid,
-            email = user.email,
-            displayName = resolvedDisplayName,
-            avatarUrl = user.photoUrl?.toString(),
-          )
+      key(currentUserId) {
+        if (user != null) {
+          LaunchedEffect(user.uid) {
+            val resolvedDisplayName =
+              user.displayName?.takeIf { it.isNotBlank() } ?: authService.consumePendingDisplayName()
+            userRepository.ensureUserInitialized(
+              userId = user.uid,
+              email = user.email,
+              displayName = resolvedDisplayName,
+              avatarUrl = user.photoUrl?.toString(),
+            )
+          }
         }
 
         val sharedCreateVm: CreateViewModel =
           viewModel(
-            key = "create_${user.uid}",
+            key = "create_$currentUserId",
             factory = viewModelFactory {
               initializer {
                 CreateViewModel(
                   mediaStorageService = mediaStorageService,
                   videoRepository = videoRepository,
                   userRepository = userRepository,
-                  currentUserId = user.uid,
+                  currentUserId = currentUserId,
                 )
               }
             },
           )
 
         VynozaMainShell(
-          currentUserId = user.uid,
+          currentUserId = currentUserId,
+          isGuest = isGuest,
+          onSignInAsGuest = {
+            scope.launch {
+              authPrefsSource.setGuestMode(false)
+            }
+          },
           authService = authService,
           userSource = userRepository,
           videoSource = videoRepository,
@@ -239,6 +309,7 @@ fun VynozaAppRoot(
           sharedCreateVm = sharedCreateVm,
           mediaStorageService = mediaStorageService,
           pushSyncSource = pushSyncSource,
+          messagingRepository = messagingRepository,
           deepLinkedVideoId = deepLinkedVideoId,
           onDeepLinkConsumed = onDeepLinkConsumed,
           deepLinkedCommentId = deepLinkedCommentId,
@@ -249,10 +320,13 @@ fun VynozaAppRoot(
           onSecurityAlertsDeepLinkConsumed = onSecurityAlertsDeepLinkConsumed,
           deepLinkedNotificationsTab = deepLinkedNotificationsTab,
           onNotificationsDeepLinkConsumed = onNotificationsDeepLinkConsumed,
+          deepLinkedConversationId = deepLinkedConversationId,
+          deepLinkedChatPeerId = deepLinkedChatPeerId,
+          onChatDeepLinkConsumed = onChatDeepLinkConsumed,
           onOpenAdminLoginOverride = { isAdminLoginVisible = true },
-          openAdminMusicOnLaunch = (pendingOpenAdminDashboardUid == user.uid),
+          openAdminMusicOnLaunch = (!isGuest && pendingOpenAdminDashboardUid == currentUserId),
           onAdminMusicLaunchConsumed = {
-            if (pendingOpenAdminDashboardUid == user.uid) {
+            if (pendingOpenAdminDashboardUid == currentUserId) {
               pendingOpenAdminDashboardUid = null
             }
           },
@@ -311,6 +385,8 @@ fun VynozaAppRoot(
 @Composable
 internal fun VynozaMainShell(
   currentUserId: String,
+  isGuest: Boolean = false,
+  onSignInAsGuest: () -> Unit = {},
   authService: VynozaAuthService,
   userSource: VynozaUserSource,
   videoSource: VynozaVideoSource,
@@ -326,6 +402,10 @@ internal fun VynozaMainShell(
   onSecurityAlertsDeepLinkConsumed: () -> Unit = {},
   deepLinkedNotificationsTab: Boolean = false,
   onNotificationsDeepLinkConsumed: () -> Unit = {},
+  deepLinkedConversationId: String? = null,
+  deepLinkedChatPeerId: String? = null,
+  onChatDeepLinkConsumed: () -> Unit = {},
+  messagingRepository: MessagingSource? = null,
   checkAppUpdatesOnStart: Boolean = true,
   preferencesSource: VynozaPreferencesSource? = null,
   studioStore: CreateStudioLocalStore? = null,
@@ -351,7 +431,21 @@ internal fun VynozaMainShell(
   var localTargetVideoId by remember { mutableStateOf<String?>(null) }
   var localTargetCommentId by remember { mutableStateOf<String?>(null) }
   var openSecurityAlertsInSettings by remember { mutableStateOf(false) }
+  var requestedInboxTab by remember { mutableStateOf<InboxTab?>(null) }
   val shellScope = rememberCoroutineScope()
+
+  var showGuestAuthPrompt by remember { mutableStateOf(false) }
+  val requireGuestAuth: () -> Unit = { showGuestAuthPrompt = true }
+
+  if (showGuestAuthPrompt) {
+    VynozaAuthPromptDialog(
+      onDismiss = { showGuestAuthPrompt = false },
+      onSignInClick = {
+        showGuestAuthPrompt = false
+        onSignInAsGuest()
+      },
+    )
+  }
 
   fun navigateTo(route: String) {
     navController.navigate(route) {
@@ -362,6 +456,10 @@ internal fun VynozaMainShell(
   }
 
   fun openCameraStudio() {
+    if (isGuest) {
+      showGuestAuthPrompt = true
+      return
+    }
     if (!sharedCreateVm.uiState.value.isPublishing) {
       sharedCreateVm.clearSelection()
     }
@@ -384,7 +482,7 @@ internal fun VynozaMainShell(
   fun openCreatorProfile(targetUserId: String) {
     val cleanId = targetUserId.trim()
     if (cleanId.isEmpty()) return
-    if (cleanId == currentUserId) {
+    if (!isGuest && cleanId == currentUserId) {
       navigateTo(VynozaDestination.PROFILE.route)
       return
     }
@@ -399,6 +497,20 @@ internal fun VynozaMainShell(
     localTargetVideoId = cleanVideoId
     localTargetCommentId = commentId?.takeIf { it.isNotBlank() }
     navigateTo(VynozaDestination.HOME.route)
+  }
+
+  fun openDirectChat(conversationId: String, peerUserId: String) {
+    if (isGuest) {
+      showGuestAuthPrompt = true
+      return
+    }
+    val cleanConvId = conversationId.trim()
+    if (cleanConvId.isEmpty()) return
+    val encodedConvId = Uri.encode(cleanConvId)
+    val encodedPeerId = Uri.encode(peerUserId.trim())
+    navController.navigate("chat/$encodedConvId?peerId=$encodedPeerId") {
+      launchSingleTop = true
+    }
   }
 
   LaunchedEffect(deepLinkedVideoId, deepLinkedCommentId) {
@@ -418,11 +530,15 @@ internal fun VynozaMainShell(
     }
   }
 
-  LaunchedEffect(deepLinkedSecurityAlerts) {
+  LaunchedEffect(deepLinkedSecurityAlerts, isGuest) {
     if (deepLinkedSecurityAlerts) {
-      openSecurityAlertsInSettings = true
-      navController.navigate(SETTINGS_ROUTE) {
-        launchSingleTop = true
+      if (isGuest) {
+        requireGuestAuth()
+      } else {
+        openSecurityAlertsInSettings = true
+        navController.navigate(SETTINGS_ROUTE) {
+          launchSingleTop = true
+        }
       }
       onSecurityAlertsDeepLinkConsumed()
     }
@@ -430,15 +546,26 @@ internal fun VynozaMainShell(
 
   LaunchedEffect(deepLinkedNotificationsTab) {
     if (deepLinkedNotificationsTab) {
+      requestedInboxTab = InboxTab.ACTIVITY
       navigateTo(VynozaDestination.NOTIFICATIONS.route)
       onNotificationsDeepLinkConsumed()
     }
   }
 
-  LaunchedEffect(openAdminMusicOnLaunch) {
+  LaunchedEffect(deepLinkedConversationId, deepLinkedChatPeerId) {
+    val convId = deepLinkedConversationId?.takeIf { it.isNotBlank() }
+    if (convId != null) {
+      openDirectChat(convId, deepLinkedChatPeerId.orEmpty())
+      onChatDeepLinkConsumed()
+    }
+  }
+
+  LaunchedEffect(openAdminMusicOnLaunch, isGuest) {
     if (openAdminMusicOnLaunch) {
-      navController.navigate(ADMIN_MUSIC_ROUTE) {
-        launchSingleTop = true
+      if (!isGuest) {
+        navController.navigate(ADMIN_DASHBOARD_ROUTE) {
+          launchSingleTop = true
+        }
       }
       onAdminMusicLaunchConsumed()
     }
@@ -470,6 +597,17 @@ internal fun VynozaMainShell(
           vynozaMusicSource = vynozaMusicRepository,
         )
     }
+  val adminUsersRepository = remember(appContext) { WorkerAdminUsersRepository(context = appContext) }
+  val adminVerifiedAccountsRepository =
+    remember(appContext) { WorkerAdminVerifiedAccountsRepository(context = appContext) }
+  val updateDiagnosticsRepository =
+    remember(appContext) {
+      com.vynoza.app.data.update.WorkerUpdateDiagnosticsRepository(context = appContext)
+    }
+  val moderationRepository =
+    remember(appContext) {
+      com.vynoza.app.data.moderation.WorkerModerationRepository(context = appContext)
+    }
   val userPreferencesFlow =
     remember(resolvedPreferencesSource, currentUserId) {
       resolvedPreferencesSource.preferencesFlowForUser(currentUserId)
@@ -485,10 +623,12 @@ internal fun VynozaMainShell(
     currentInstallationId = runCatching { resolvedPreferencesSource.getOrCreateInstallationId() }.getOrNull()
   }
 
-  LaunchedEffect(currentUserId, resolvedPreferencesSource) {
+  LaunchedEffect(currentUserId, isGuest, resolvedPreferencesSource) {
+    if (isGuest) return@LaunchedEffect
     val previousUserId = runCatching { resolvedPreferencesSource.getLastActiveUserId() }.getOrNull()
     if (!previousUserId.isNullOrBlank() && previousUserId != currentUserId) {
       AccountCacheCleaner.clearTransientMediaCaches(appContext)
+      userSource.setServerVerifiedOwnerUid(null)
       userSource.invalidateProfileCache()
     }
     runCatching { resolvedPreferencesSource.setLastActiveUserId(currentUserId) }
@@ -499,6 +639,7 @@ internal fun VynozaMainShell(
   }
 
   fun performCleanSignOut() {
+    userSource.setServerVerifiedOwnerUid(null)
     userSource.invalidateProfileCache()
     if (pushSyncSource == null) {
       AccountCacheCleaner.clearTransientMediaCaches(appContext)
@@ -515,17 +656,47 @@ internal fun VynozaMainShell(
     }
   }
 
-  LaunchedEffect(currentUserId, pushSyncSource) {
-    val sessionValid = pushSyncSource?.syncSessionAndCheckValid(currentUserId) ?: true
-    if (!sessionValid) {
-      performCleanSignOut()
+  var ownerBadgeCheckedForUid by remember(currentUserId) { mutableStateOf<String?>(null) }
+
+  suspend fun refreshServerOwnerBadge() {
+    adminMusicRepository.checkAdminStatus().onSuccess { status ->
+      val isVerifiedOwner =
+        status.ownerConfigured &&
+          status.isOwner &&
+          (status.uid.isBlank() || status.uid == currentUserId)
+      ownerBadgeCheckedForUid = currentUserId
+      userSource.setServerVerifiedOwnerUid(if (isVerifiedOwner) currentUserId else null)
     }
   }
 
-  val currentProfileForSession by
-    userSource.observePublicProfile(currentUserId).collectAsStateWithLifecycle(initialValue = null)
+  LaunchedEffect(currentUserId, isGuest, pushSyncSource, adminMusicRepository) {
+    if (isGuest) return@LaunchedEffect
+    val sessionValid = pushSyncSource?.syncSessionAndCheckValid(currentUserId) ?: true
+    if (!sessionValid) {
+      performCleanSignOut()
+      return@LaunchedEffect
+    }
+    refreshServerOwnerBadge()
+  }
 
-  LaunchedEffect(currentUserId, currentProfileForSession, authService.currentUserEmail) {
+  LaunchedEffect(currentRoute, currentUserId, isGuest) {
+    if (!isGuest &&
+      currentRoute == VynozaDestination.PROFILE.route &&
+      ownerBadgeCheckedForUid != currentUserId
+    ) {
+      refreshServerOwnerBadge()
+    }
+  }
+
+  val currentProfileForSessionFlow =
+    remember(userSource, currentUserId, isGuest) {
+      if (isGuest) kotlinx.coroutines.flow.flowOf(null) else userSource.observePublicProfile(currentUserId)
+    }
+  val currentProfileForSession by
+    currentProfileForSessionFlow.collectAsStateWithLifecycle(initialValue = null)
+
+  LaunchedEffect(currentUserId, isGuest, currentProfileForSession, authService.currentUserEmail) {
+    if (isGuest) return@LaunchedEffect
     val email = authService.currentUserEmail?.trim()?.takeIf { it.isNotEmpty() } ?: return@LaunchedEffect
     val profile = currentProfileForSession
     resolvedPreferencesSource.upsertSavedAccount(
@@ -548,7 +719,8 @@ internal fun VynozaMainShell(
       }
     }
 
-  LaunchedEffect(currentUserId, checkAppUpdatesOnStart, loadedPreferences) {
+  LaunchedEffect(currentUserId, isGuest, checkAppUpdatesOnStart, loadedPreferences) {
+    if (isGuest) return@LaunchedEffect
     val prefs = loadedPreferences ?: return@LaunchedEffect
     if (checkAppUpdatesOnStart &&
       Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -561,7 +733,7 @@ internal fun VynozaMainShell(
   }
 
   val activeInstallationId = currentInstallationId
-  if (!activeInstallationId.isNullOrBlank()) {
+  if (!isGuest && !activeInstallationId.isNullOrBlank()) {
     val currentSessionRevoked by
       userSource
         .observeCurrentSessionRevoked(currentUserId, activeInstallationId)
@@ -636,16 +808,58 @@ internal fun VynozaMainShell(
     }
   }
 
+  fun updateMessagesPushPreference(enabled: Boolean) {
+    shellScope.launch {
+      if (pushSyncSource != null) {
+        pushSyncSource.saveMessagesNotificationPreference(
+          userId = currentUserId,
+          messagesEnabled = enabled,
+        )
+      } else {
+        resolvedPreferencesSource.setMessagesNotificationPreferenceForUser(
+          userId = currentUserId,
+          enabled = enabled,
+        )
+      }
+    }
+  }
+
+  val inboxMessagesVm: InboxMessagesViewModel? =
+    if (isGuest) {
+      null
+    } else {
+      messagingRepository?.let { msgRepo ->
+        viewModel(
+          key = "inbox_messages_$currentUserId",
+          factory = viewModelFactory {
+            initializer {
+              InboxMessagesViewModel(
+                messagingRepository = msgRepo,
+                userRepository = userSource,
+                currentUserId = currentUserId,
+              )
+            }
+          },
+        )
+      }
+    }
+  val inboxDmUnreadCount by
+    (inboxMessagesVm?.totalUnreadCount ?: kotlinx.coroutines.flow.flowOf(0))
+      .collectAsStateWithLifecycle(initialValue = 0)
+
   val appUpdateVm: AppUpdateViewModel =
     appUpdateViewModel
       ?: viewModel(
         key = "app_update_$currentUserId",
         factory = viewModelFactory {
-          initializer { AppUpdateViewModel() }
+          initializer {
+            AppUpdateViewModel(diagnosticsSource = updateDiagnosticsRepository)
+          }
         },
       )
   val appUpdateState by appUpdateVm.uiState.collectAsStateWithLifecycle()
   val isUpdateDialogVisible by appUpdateVm.isDialogVisible.collectAsStateWithLifecycle()
+  val updateReportSubmitState by appUpdateVm.reportSubmitState.collectAsStateWithLifecycle()
 
   LaunchedEffect(checkAppUpdatesOnStart, loadedPreferences) {
     val prefs = loadedPreferences ?: return@LaunchedEffect
@@ -654,12 +868,21 @@ internal fun VynozaMainShell(
     }
   }
 
+  LaunchedEffect(currentUserId, isGuest) {
+    if (!isGuest) {
+      userSource.touchPresence(currentUserId)
+    }
+  }
+
   val lifecycleOwner = LocalLifecycleOwner.current
-  DisposableEffect(lifecycleOwner, appContext) {
+  DisposableEffect(lifecycleOwner, appContext, currentUserId, isGuest) {
     val observer =
       LifecycleEventObserver { _, event ->
         if (event == Lifecycle.Event.ON_RESUME) {
           appUpdateVm.onAppResumed(appContext)
+          if (!isGuest) {
+            shellScope.launch { userSource.touchPresence(currentUserId) }
+          }
         }
       }
     lifecycleOwner.lifecycle.addObserver(observer)
@@ -677,6 +900,9 @@ internal fun VynozaMainShell(
     onAllowUnknownSources = { appUpdateVm.requestInstallPermission(appContext) },
     onOpenInstaller = { appUpdateVm.launchInstaller(appContext) },
     onRetryCheck = { appUpdateVm.checkForUpdates(appContext, force = true) },
+    reportSubmitState = updateReportSubmitState,
+    onSubmitReport = appUpdateVm::submitUpdateFailureReport,
+    onResetReportState = appUpdateVm::resetReportState,
   )
 
   BoxWithConstraints(
@@ -686,9 +912,19 @@ internal fun VynozaMainShell(
     val isFullScreenRoute =
       currentRoute == CAMERA_STUDIO_ROUTE ||
         currentRoute == VIDEO_EDITOR_ROUTE ||
+        currentRoute == PUBLIC_PROFILE_ROUTE ||
+        currentRoute == PROFILE_CONNECTIONS_ROUTE ||
+        currentRoute == FOLLOWING_ACCOUNTS_ROUTE ||
         currentRoute == SETTINGS_ROUTE ||
         currentRoute == ADMIN_LOGIN_ROUTE ||
-        currentRoute == ADMIN_MUSIC_ROUTE
+        currentRoute == ADMIN_DASHBOARD_ROUTE ||
+        currentRoute == ADMIN_MUSIC_ROUTE ||
+        currentRoute == ADMIN_USERS_ROUTE ||
+        currentRoute == ADMIN_VERIFIED_ROUTE ||
+        currentRoute == ADMIN_MODERATION_ROUTE ||
+        currentRoute == ADMIN_UPDATE_DIAGNOSTICS_ROUTE ||
+        currentRoute == PRIVATE_CHAT_ROUTE ||
+        (currentRoute?.startsWith("chat/") == true)
 
     Scaffold(
       containerColor = VynozaObsidian,
@@ -717,10 +953,24 @@ internal fun VynozaMainShell(
                   }
                 },
                 icon = {
-                  Icon(
-                    imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
-                    contentDescription = stringResource(dest.labelRes),
-                  )
+                  val showBadge = dest == VynozaDestination.NOTIFICATIONS && inboxDmUnreadCount > 0
+                  BadgedBox(
+                    badge = {
+                      if (showBadge) {
+                        Badge(
+                          containerColor = com.vynoza.app.ui.theme.VynozaPurplePrimary,
+                          modifier = Modifier.testTag("nav_notifications_badge"),
+                        ) {
+                          Text(if (inboxDmUnreadCount > 99) "99+" else inboxDmUnreadCount.toString())
+                        }
+                      }
+                    }
+                  ) {
+                    Icon(
+                      imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
+                      contentDescription = stringResource(dest.labelRes),
+                    )
+                  }
                 },
                 label = {
                   Text(
@@ -765,10 +1015,24 @@ internal fun VynozaMainShell(
                   }
                 },
                 icon = {
-                  Icon(
-                    imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
-                    contentDescription = stringResource(dest.labelRes),
-                  )
+                  val showBadge = dest == VynozaDestination.NOTIFICATIONS && inboxDmUnreadCount > 0
+                  BadgedBox(
+                    badge = {
+                      if (showBadge) {
+                        Badge(
+                          containerColor = com.vynoza.app.ui.theme.VynozaPurplePrimary,
+                          modifier = Modifier.testTag("nav_notifications_badge"),
+                        ) {
+                          Text(if (inboxDmUnreadCount > 99) "99+" else inboxDmUnreadCount.toString())
+                        }
+                      }
+                    }
+                  ) {
+                    Icon(
+                      imageVector = if (selected) dest.selectedIcon else dest.unselectedIcon,
+                      contentDescription = stringResource(dest.labelRes),
+                    )
+                  }
                 },
                 label = { Text(stringResource(dest.labelRes)) },
                 colors = NavigationRailItemDefaults.colors(
@@ -792,10 +1056,16 @@ internal fun VynozaMainShell(
             composable(VynozaDestination.HOME.route) {
               val homeVm: HomeViewModel =
                 viewModel(
-                  key = "home_$currentUserId",
+                  key = "home_${currentUserId}_$isGuest",
                   factory = viewModelFactory {
                     initializer {
-                      HomeViewModel(videoSource, userSource, currentUserId, pushSyncSource)
+                      HomeViewModel(
+                        videoRepository = videoSource,
+                        userRepository = userSource,
+                        currentUserId = currentUserId,
+                        pushSyncSource = pushSyncSource,
+                        isGuest = isGuest,
+                      )
                     }
                   },
                 )
@@ -803,32 +1073,61 @@ internal fun VynozaMainShell(
                 viewModel = homeVm,
                 isScreenVisible = currentRoute == VynozaDestination.HOME.route,
                 startFeedMuted = appPreferences.startFeedMuted,
+                videoDownloadEnabled = appPreferences.videoDownloadEnabled,
                 targetVideoId = localTargetVideoId,
                 onTargetVideoConsumed = { localTargetVideoId = null },
                 targetCommentId = localTargetCommentId,
                 onTargetCommentConsumed = { localTargetCommentId = null },
                 onNavigateToCreate = ::openCameraStudio,
                 onOpenCreatorProfile = ::openCreatorProfile,
+                onOpenSearch = { navigateTo(VynozaDestination.DISCOVER.route) },
+                onOpenFollowingAccounts = {
+                  if (isGuest) {
+                    requireGuestAuth()
+                  } else {
+                    navController.navigate(FOLLOWING_ACCOUNTS_ROUTE) {
+                      launchSingleTop = true
+                    }
+                  }
+                },
+                moderationSource = moderationRepository,
+                isGuest = isGuest,
+                onRequireAuth = requireGuestAuth,
               )
             }
 
             composable(VynozaDestination.DISCOVER.route) {
               val discoverVm: DiscoverViewModel =
                 viewModel(
-                  key = "discover_$currentUserId",
+                  key = "discover_${currentUserId}_$isGuest",
                   factory = viewModelFactory {
                     initializer {
-                      DiscoverViewModel(userSource, videoSource, currentUserId, pushSyncSource)
+                      DiscoverViewModel(
+                        userRepository = userSource,
+                        videoRepository = videoSource,
+                        currentUserId = currentUserId,
+                        pushSyncSource = pushSyncSource,
+                        isGuest = isGuest,
+                      )
                     }
                   },
                 )
               DiscoverScreen(
                 viewModel = discoverVm,
                 onOpenCreatorProfile = ::openCreatorProfile,
+                isGuest = isGuest,
+                onRequireAuth = requireGuestAuth,
               )
             }
 
             composable(CAMERA_STUDIO_ROUTE) {
+              if (isGuest) {
+                LaunchedEffect(Unit) {
+                  requireGuestAuth()
+                  navController.popBackStack()
+                }
+                return@composable
+              }
               val onCloseCamera: () -> Unit = { navController.popBackStack() }
               val onCaptureDone: (CameraCaptureOutput) -> Unit = { output ->
                 openVideoEditorWithDraft(
@@ -856,6 +1155,13 @@ internal fun VynozaMainShell(
             }
 
             composable(VIDEO_EDITOR_ROUTE) {
+              if (isGuest) {
+                LaunchedEffect(Unit) {
+                  requireGuestAuth()
+                  navController.popBackStack()
+                }
+                return@composable
+              }
               val draft = pendingEditorDraft
               if (draft == null) {
                 LaunchedEffect(Unit) {
@@ -886,67 +1192,122 @@ internal fun VynozaMainShell(
             }
 
             composable(VynozaDestination.NOTIFICATIONS.route) {
-              val notifVm: NotificationsViewModel =
-                viewModel(
-                  key = "notifications_$currentUserId",
-                  factory = viewModelFactory {
-                    initializer {
-                      NotificationsViewModel(
-                        notificationRepository = notificationSource,
-                        currentUserId = currentUserId,
-                        preferencesFlow = userPreferencesFlow,
-                      )
+              if (isGuest) {
+                GuestInboxScreen(onSignInClick = onSignInAsGuest)
+              } else {
+                val notifVm: NotificationsViewModel =
+                  viewModel(
+                    key = "notifications_$currentUserId",
+                    factory = viewModelFactory {
+                      initializer {
+                        NotificationsViewModel(
+                          notificationRepository = notificationSource,
+                          currentUserId = currentUserId,
+                          preferencesFlow = userPreferencesFlow,
+                        )
+                      }
+                    },
+                  )
+                NotificationsScreen(
+                  viewModel = notifVm,
+                  onOpenCreatorProfile = ::openCreatorProfile,
+                  onOpenVideo = ::openVideoFromNotification,
+                  appPreferences = appPreferences,
+                  onUpdatePushPreferences = ::updatePushPreferences,
+                  onUpdateExpandedPushPreferences = ::updateExpandedPushPreferences,
+                  onUpdateMessagesPushPreference = ::updateMessagesPushPreference,
+                  onOpenSecurityAlerts = {
+                    openSecurityAlertsInSettings = true
+                    navController.navigate(SETTINGS_ROUTE) {
+                      launchSingleTop = true
                     }
                   },
+                  onNotificationPermissionPrompted = {
+                    shellScope.launch {
+                      resolvedPreferencesSource.setNotificationPermissionPrompted(true)
+                    }
+                  },
+                  showPermissionBannerIfDisabled = checkAppUpdatesOnStart,
+                  messagingViewModel = inboxMessagesVm,
+                  initialInboxTab = requestedInboxTab,
+                  onInitialTabConsumed = { requestedInboxTab = null },
+                  onOpenChat = ::openDirectChat,
                 )
-              NotificationsScreen(
-                viewModel = notifVm,
-                onOpenCreatorProfile = ::openCreatorProfile,
-                onOpenVideo = ::openVideoFromNotification,
-                appPreferences = appPreferences,
-                onUpdatePushPreferences = ::updatePushPreferences,
-                onUpdateExpandedPushPreferences = ::updateExpandedPushPreferences,
-                onOpenSecurityAlerts = {
-                  openSecurityAlertsInSettings = true
-                  navController.navigate(SETTINGS_ROUTE) {
-                    launchSingleTop = true
-                  }
-                },
-                onNotificationPermissionPrompted = {
-                  shellScope.launch {
-                    resolvedPreferencesSource.setNotificationPermissionPrompted(true)
-                  }
-                },
-                showPermissionBannerIfDisabled = checkAppUpdatesOnStart,
-              )
+              }
             }
 
             composable(VynozaDestination.PROFILE.route) {
-              val profileVm: ProfileViewModel =
+              if (isGuest) {
+                GuestProfileScreen(onSignInClick = onSignInAsGuest)
+              } else {
+                val profileVm: ProfileViewModel =
+                  viewModel(
+                    key = "profile_$currentUserId",
+                    factory = viewModelFactory {
+                      initializer { ProfileViewModel(userSource, videoSource, currentUserId) }
+                    },
+                  )
+                ProfileScreen(
+                  viewModel = profileVm,
+                  onSignOut = ::performCleanSignOut,
+                  onOpenCreatorProfile = ::openCreatorProfile,
+                  onOpenSettings = {
+                    navController.navigate(SETTINGS_ROUTE) {
+                      launchSingleTop = true
+                    }
+                  },
+                  onOpenFollowersAccounts = {
+                    navController.navigate("profile_connections/$currentUserId/followers") {
+                      launchSingleTop = true
+                    }
+                  },
+                  onOpenFollowingAccounts = {
+                    navController.navigate("profile_connections/$currentUserId/following") {
+                      launchSingleTop = true
+                    }
+                  },
+                  appUpdateState = appUpdateState,
+                  currentAppVersionName = appUpdateVm.currentVersionName,
+                  currentAppVersionCode = appUpdateVm.currentVersionCode,
+                  onCheckForUpdates = { appUpdateVm.checkForUpdates(appContext, force = true) },
+                  onOpenUpdateDialog = appUpdateVm::openUpdateDialog,
+                  isGuest = false,
+                  onSignInClick = onSignInAsGuest,
+                )
+              }
+            }
+
+            composable(FOLLOWING_ACCOUNTS_ROUTE) {
+              if (isGuest) {
+                LaunchedEffect(Unit) {
+                  requireGuestAuth()
+                  navController.popBackStack(FOLLOWING_ACCOUNTS_ROUTE, inclusive = true)
+                }
+                return@composable
+              }
+              @Suppress("OPT_IN_USAGE")
+              val followingVm: FollowingAccountsViewModel =
                 viewModel(
-                  key = "profile_$currentUserId",
+                  key = "following_accounts_$currentUserId",
                   factory = viewModelFactory {
-                    initializer { ProfileViewModel(userSource, videoSource, currentUserId) }
+                    initializer { FollowingAccountsViewModel(userSource, currentUserId) }
                   },
                 )
-              ProfileScreen(
-                viewModel = profileVm,
-                onSignOut = ::performCleanSignOut,
+              FollowingAccountsScreen(
+                viewModel = followingVm,
+                onBack = { navController.popBackStack(FOLLOWING_ACCOUNTS_ROUTE, inclusive = true) },
                 onOpenCreatorProfile = ::openCreatorProfile,
-                onOpenSettings = {
-                  navController.navigate(SETTINGS_ROUTE) {
-                    launchSingleTop = true
-                  }
-                },
-                appUpdateState = appUpdateState,
-                currentAppVersionName = appUpdateVm.currentVersionName,
-                currentAppVersionCode = appUpdateVm.currentVersionCode,
-                onCheckForUpdates = { appUpdateVm.checkForUpdates(appContext, force = true) },
-                onOpenUpdateDialog = appUpdateVm::openUpdateDialog,
               )
             }
 
             composable(SETTINGS_ROUTE) {
+              if (isGuest) {
+                LaunchedEffect(Unit) {
+                  requireGuestAuth()
+                  navController.popBackStack(SETTINGS_ROUTE, inclusive = true)
+                }
+                return@composable
+              }
               val profileVm: ProfileViewModel =
                 viewModel(
                   key = "profile_$currentUserId",
@@ -1041,12 +1402,100 @@ internal fun VynozaMainShell(
                 viewModel = adminLoginVm,
                 onBack = { navController.popBackStack(ADMIN_LOGIN_ROUTE, inclusive = true) },
                 onAuthorized = {
-                  navController.navigate(ADMIN_MUSIC_ROUTE) {
+                  navController.navigate(ADMIN_DASHBOARD_ROUTE) {
                     popUpTo(ADMIN_LOGIN_ROUTE) { inclusive = true }
                     launchSingleTop = true
                   }
                 },
               )
+            }
+
+            composable(ADMIN_DASHBOARD_ROUTE) {
+              val adminDashboardVm: AdminDashboardViewModel =
+                viewModel(
+                  key = "admin_dashboard_$currentUserId",
+                  factory = viewModelFactory {
+                    initializer { AdminDashboardViewModel(adminRepository = adminMusicRepository) }
+                  },
+                )
+              AdminDashboardScreen(
+                viewModel = adminDashboardVm,
+                onBack = { navController.popBackStack(ADMIN_DASHBOARD_ROUTE, inclusive = true) },
+                onOpenMusicManager = {
+                  navController.navigate(ADMIN_MUSIC_ROUTE) {
+                    launchSingleTop = true
+                  }
+                },
+                onOpenUserManagement = {
+                  navController.navigate(ADMIN_USERS_ROUTE) {
+                    launchSingleTop = true
+                  }
+                },
+                onOpenVerifiedAccounts = {
+                  navController.navigate(ADMIN_VERIFIED_ROUTE) {
+                    launchSingleTop = true
+                  }
+                },
+                onOpenModeration = {
+                  navController.navigate(ADMIN_MODERATION_ROUTE) {
+                    launchSingleTop = true
+                  }
+                },
+                onOpenUpdateDiagnostics = {
+                  navController.navigate(ADMIN_UPDATE_DIAGNOSTICS_ROUTE) {
+                    launchSingleTop = true
+                  }
+                },
+              )
+            }
+
+            composable(ADMIN_USERS_ROUTE) {
+              val adminUsersVm: AdminUsersViewModel =
+                viewModel(
+                  key = "admin_users_$currentUserId",
+                  factory = viewModelFactory {
+                    initializer {
+                      AdminUsersViewModel(
+                        repository = adminUsersRepository,
+                        currentAdminUid = currentUserId,
+                      )
+                    }
+                  },
+                )
+              AdminUsersScreen(
+                viewModel = adminUsersVm,
+                onBack = { navController.popBackStack(ADMIN_USERS_ROUTE, inclusive = true) },
+                onOpenPublicProfile = ::openCreatorProfile,
+              )
+            }
+
+            composable(ADMIN_VERIFIED_ROUTE) {
+              LaunchedEffect(isGuest) {
+                if (isGuest) {
+                  navController.popBackStack(ADMIN_VERIFIED_ROUTE, inclusive = true)
+                }
+              }
+              if (!isGuest) {
+                val adminVerifiedVm: AdminVerifiedAccountsViewModel =
+                  viewModel(
+                    key = "admin_verified_$currentUserId",
+                    factory = viewModelFactory {
+                      initializer {
+                        AdminVerifiedAccountsViewModel(
+                          repository = adminVerifiedAccountsRepository,
+                          onVerificationChanged = { userId, isVerified ->
+                            userSource.updateVerifiedBadgeInCache(userId, isVerified)
+                          },
+                        )
+                      }
+                    },
+                  )
+                AdminVerifiedAccountsScreen(
+                  viewModel = adminVerifiedVm,
+                  onBack = { navController.popBackStack(ADMIN_VERIFIED_ROUTE, inclusive = true) },
+                  onOpenPublicProfile = ::openCreatorProfile,
+                )
+              }
             }
 
             composable(ADMIN_MUSIC_ROUTE) {
@@ -1068,6 +1517,82 @@ internal fun VynozaMainShell(
               )
             }
 
+            composable(ADMIN_MODERATION_ROUTE) {
+              val adminModerationVm: com.vynoza.app.ui.admin.AdminModerationViewModel =
+                viewModel(
+                  key = "admin_moderation_$currentUserId",
+                  factory = viewModelFactory {
+                    initializer {
+                      com.vynoza.app.ui.admin.AdminModerationViewModel(
+                        moderationSource = moderationRepository,
+                      )
+                    }
+                  },
+                )
+              com.vynoza.app.ui.admin.AdminModerationScreen(
+                viewModel = adminModerationVm,
+                onBack = { navController.popBackStack(ADMIN_MODERATION_ROUTE, inclusive = true) },
+                onOpenPublicProfile = ::openCreatorProfile,
+              )
+            }
+
+            composable(ADMIN_UPDATE_DIAGNOSTICS_ROUTE) {
+              val diagnosticsVm: com.vynoza.app.ui.admin.AdminUpdateDiagnosticsViewModel =
+                viewModel(
+                  key = "admin_update_diagnostics_$currentUserId",
+                  factory = viewModelFactory {
+                    initializer {
+                      com.vynoza.app.ui.admin.AdminUpdateDiagnosticsViewModel(
+                        diagnosticsSource = updateDiagnosticsRepository,
+                      )
+                    }
+                  },
+                )
+              com.vynoza.app.ui.admin.AdminUpdateDiagnosticsScreen(
+                viewModel = diagnosticsVm,
+                onBack = {
+                  navController.popBackStack(ADMIN_UPDATE_DIAGNOSTICS_ROUTE, inclusive = true)
+                },
+              )
+            }
+
+            composable(
+              route = PROFILE_CONNECTIONS_ROUTE,
+              arguments =
+                listOf(
+                  navArgument("userId") { type = NavType.StringType },
+                  navArgument("tab") { type = NavType.StringType },
+                ),
+            ) { entry ->
+              val targetUserId = entry.arguments?.getString("userId").orEmpty()
+              val initialTab =
+                com.vynoza.app.ui.profile.ProfileConnectionTab.fromWire(
+                  entry.arguments?.getString("tab"),
+                )
+              val connectionsVm: com.vynoza.app.ui.profile.ProfileConnectionsViewModel =
+                viewModel(
+                  key = "profile_connections_${currentUserId}_${targetUserId}_${initialTab.wireValue}",
+                  factory = viewModelFactory {
+                    initializer {
+                      com.vynoza.app.ui.profile.ProfileConnectionsViewModel(
+                        userRepository = userSource,
+                        targetUserId = targetUserId,
+                        currentUserId = currentUserId,
+                        initialTab = initialTab,
+                        isGuest = isGuest,
+                      )
+                    }
+                  },
+                )
+              com.vynoza.app.ui.profile.ProfileConnectionsScreen(
+                viewModel = connectionsVm,
+                onBack = { navController.popBackStack() },
+                onOpenCreatorProfile = ::openCreatorProfile,
+                isGuest = isGuest,
+                onRequireAuth = requireGuestAuth,
+              )
+            }
+
             composable(
               route = PUBLIC_PROFILE_ROUTE,
               arguments = listOf(navArgument("userId") { type = NavType.StringType }),
@@ -1075,7 +1600,7 @@ internal fun VynozaMainShell(
               val targetUserId = entry.arguments?.getString("userId").orEmpty()
               val publicVm: PublicProfileViewModel =
                 viewModel(
-                  key = "public_profile_${currentUserId}_$targetUserId",
+                  key = "public_profile_${currentUserId}_${targetUserId}_$isGuest",
                   factory = viewModelFactory {
                     initializer {
                       PublicProfileViewModel(
@@ -1083,6 +1608,8 @@ internal fun VynozaMainShell(
                         videoRepository = videoSource,
                         targetUserId = targetUserId,
                         currentUserId = currentUserId,
+                        messagingRepository = if (isGuest) null else messagingRepository,
+                        isGuest = isGuest,
                       )
                     }
                   },
@@ -1091,7 +1618,72 @@ internal fun VynozaMainShell(
                 viewModel = publicVm,
                 onBack = { navController.popBackStack() },
                 onOpenCreatorProfile = ::openCreatorProfile,
+                onOpenFollowers = { uid ->
+                  if (isGuest) {
+                    requireGuestAuth()
+                  } else {
+                    navController.navigate("profile_connections/$uid/followers") {
+                      launchSingleTop = true
+                    }
+                  }
+                },
+                onOpenFollowing = { uid ->
+                  if (isGuest) {
+                    requireGuestAuth()
+                  } else {
+                    navController.navigate("profile_connections/$uid/following") {
+                      launchSingleTop = true
+                    }
+                  }
+                },
+                onOpenChat = ::openDirectChat,
+                moderationSource = moderationRepository,
+                isGuest = isGuest,
+                onRequireAuth = requireGuestAuth,
               )
+            }
+
+            composable(
+              route = PRIVATE_CHAT_ROUTE,
+              arguments =
+                listOf(
+                  navArgument("conversationId") { type = NavType.StringType },
+                  navArgument("peerId") {
+                    type = NavType.StringType
+                    defaultValue = ""
+                  },
+                ),
+            ) { entry ->
+              val convId = entry.arguments?.getString("conversationId").orEmpty()
+              val peerId = entry.arguments?.getString("peerId").orEmpty()
+              val msgRepo = messagingRepository
+              if (isGuest || msgRepo == null || convId.isBlank()) {
+                LaunchedEffect(Unit) {
+                  if (isGuest) requireGuestAuth()
+                  navController.popBackStack()
+                }
+              } else {
+                val chatVm: PrivateChatViewModel =
+                  viewModel(
+                    key = "private_chat_${currentUserId}_${convId}_$peerId",
+                    factory = viewModelFactory {
+                      initializer {
+                        PrivateChatViewModel(
+                          messagingRepository = msgRepo,
+                          userRepository = userSource,
+                          currentUserId = currentUserId,
+                          conversationId = convId,
+                          initialPeerUserId = peerId,
+                        )
+                      }
+                    },
+                  )
+                PrivateChatScreen(
+                  viewModel = chatVm,
+                  onBack = { navController.popBackStack() },
+                  onOpenCreatorProfile = ::openCreatorProfile,
+                )
+              }
             }
           }
         }

@@ -512,6 +512,7 @@ fun CommentsBottomSheet(
                   }
                 CommentItemRow(
                   comment = displayComment,
+                  isAuthorVerified = liveAuthorProfile?.verifiedOwner == true,
                   isOwnedByCurrentUser = displayComment.authorId == currentUserId,
                   isHighlighted = displayComment.id == state.highlightedCommentId,
                   isDeleting = displayComment.id in state.deletingCommentIds,
@@ -633,6 +634,7 @@ fun CommentsBottomSheet(
 @Composable
 private fun CommentItemRow(
   comment: VideoComment,
+  isAuthorVerified: Boolean = false,
   isOwnedByCurrentUser: Boolean,
   isHighlighted: Boolean,
   isDeleting: Boolean,
@@ -677,7 +679,7 @@ private fun CommentItemRow(
     ) {
       Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
       ) {
         Text(
           text = "@${comment.authorUsername}",
@@ -690,6 +692,12 @@ private fun CommentItemRow(
               .padding(vertical = 4.dp, horizontal = 2.dp)
               .testTag("comment_author_${comment.id}"),
         )
+        if (isAuthorVerified) {
+          VynozaVerifiedBadge(
+            size = 13.dp,
+            testTag = "comment_verified_badge_${comment.id}",
+          )
+        }
         Text(
           text = "• $timeText",
           style = MaterialTheme.typography.labelSmall,

@@ -127,6 +127,18 @@ interface VynozaVideoSource {
       )
     )
   }
+
+  suspend fun fetchNextPublicFeedPage(
+    excludedVideoIds: Set<String>,
+    pageSize: Int = DEFAULT_FEED_PAGE_SIZE,
+    rotationSeed: Long = 0L,
+  ): List<VideoPost> = emptyList()
+
+  fun resetPublicFeedPagination() {}
+
+  companion object {
+    const val DEFAULT_FEED_PAGE_SIZE = 20
+  }
 }
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -156,13 +168,47 @@ class VideoRepository(
   )
 
   private val playbackMediaCache = java.util.concurrent.ConcurrentHashMap<String, com.vynoza.app.data.service.ProtectedPlaybackMedia>()
+  @Volatile private var cachedEligibleAuthors: List<String> = emptyList()
+  @Volatile private var cachedBlockedAuthors: Set<String> = emptySet()
+  private val authorPageCursors = java.util.concurrent.ConcurrentHashMap<String, DocumentSnapshot>()
+  private val exhaustedAuthors = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
   private fun requireUserId(): String =
     currentUserIdProvider()
       ?: throw IllegalStateException("User must be signed in before accessing videos.")
 
   override fun observePublicFeed(): Flow<List<VideoPost>> = flow {
-    val uid = requireUserId()
+    val uid = currentUserIdProvider()
+    if (uid == null) {
+      emitAll(
+        db.collection("videos")
+          .whereEqualTo("visibility", "public")
+          .limit((INITIAL_PER_AUTHOR_VIDEOS_LIMIT * 3).coerceAtMost(INITIAL_FEED_CAP.toLong()))
+          .snapshots()
+          .map { snapshot ->
+            snapshot
+              .toObjects(
+                VideoPost::class.java,
+                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+              )
+              .filter { !it.moderationHidden && it.visibility == PostVisibility.EVERYONE.wireValue }
+              .distinctBy { it.id }
+              .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
+              .take(INITIAL_FEED_CAP)
+          }
+          .catch { error ->
+            val firestoreError =
+              generateSequence(error) { it.cause }
+                .filterIsInstance<FirebaseFirestoreException>()
+                .firstOrNull()
+            if (firestoreError == null && error is CancellationException) {
+              currentCoroutineContext().ensureActive()
+            }
+            emit(emptyList())
+          }
+      )
+      return@flow
+    }
     val syncTriggerFlow: Flow<SessionSyncStatus?> =
       sessionSyncStatusFlow
         ?.filter { status -> status.userId == uid && !status.isSyncing && status.isSynced }
@@ -232,40 +278,61 @@ class VideoRepository(
 
     emitAll(
       combine(discoverableCreatorsFlow, followingIdsFlow, blockedIdsFlow) { discoverableIds, followedIds, blockedIds ->
-        val eligibleAuthors = LinkedHashSet<String>()
-        eligibleAuthors.add(uid)
+        val allEligible = LinkedHashSet<String>()
+        allEligible.add(uid)
         followedIds
           .filter { it.isNotBlank() && it !in blockedIds }
-          .take(10)
-          .forEach { eligibleAuthors.add(it) }
+          .forEach { allEligible.add(it) }
+        discoverableIds
+          .filter { it.isNotBlank() && it !in blockedIds }
+          .forEach { allEligible.add(it) }
+
+        cachedBlockedAuthors = blockedIds
+        cachedEligibleAuthors = allEligible.toList()
+
+        val initialWindow = LinkedHashSet<String>()
+        initialWindow.add(uid)
+        followedIds
+          .filter { it.isNotBlank() && it !in blockedIds }
+          .take(INITIAL_FOLLOWED_AUTHORS_LIMIT)
+          .forEach { initialWindow.add(it) }
         discoverableIds
           .filter { it.isNotBlank() && it !in blockedIds }
           .forEach { authorId ->
-            if (eligibleAuthors.size < 25) {
-              eligibleAuthors.add(authorId)
+            if (initialWindow.size < INITIAL_AUTHORS_WINDOW_LIMIT) {
+              initialWindow.add(authorId)
             }
           }
-        eligibleAuthors.toList()
+        initialWindow.toList()
       }.flatMapLatest { authorIds ->
         if (authorIds.isEmpty()) {
           flowOf(emptyList())
         } else {
           val perAuthorFlows =
             authorIds.map { authorId ->
+              val limitCount =
+                if (authorId == uid) INITIAL_SELF_VIDEOS_LIMIT else INITIAL_PER_AUTHOR_VIDEOS_LIMIT
               val authorQuery =
                 if (authorId == uid) {
                   db.collection("videos")
                     .whereEqualTo("authorId", authorId)
-                    .limit(20)
+                    .limit(limitCount)
                 } else {
                   db.collection("videos")
                     .whereEqualTo("authorId", authorId)
                     .whereEqualTo("visibility", "public")
-                    .limit(10)
+                    .limit(limitCount)
                 }
               authorQuery
                 .snapshots()
                 .map { snapshot ->
+                  val lastDoc = snapshot.documents.lastOrNull()
+                  if (lastDoc != null) {
+                    authorPageCursors.putIfAbsent(authorId, lastDoc)
+                  }
+                  if (snapshot.documents.size.toLong() < limitCount) {
+                    exhaustedAuthors.add(authorId)
+                  }
                   snapshot
                     .toObjects(
                       VideoPost::class.java,
@@ -298,12 +365,95 @@ class VideoRepository(
               .flatMap { it.asSequence() }
               .distinctBy { it.id }
               .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
-              .take(30)
+              .take(INITIAL_FEED_CAP)
               .toList()
           }
         }
       }
     )
+  }
+
+  override suspend fun fetchNextPublicFeedPage(
+    excludedVideoIds: Set<String>,
+    pageSize: Int,
+    rotationSeed: Long,
+  ): List<VideoPost> {
+    val uid = auth.currentUser?.uid ?: return emptyList()
+    val safePageSize = pageSize.coerceIn(1, INITIAL_FEED_CAP)
+    val blocked = cachedBlockedAuthors
+
+    val poolAuthors =
+      if (cachedEligibleAuthors.isNotEmpty()) {
+        cachedEligibleAuthors
+      } else {
+        val discoverIds =
+          withTimeoutOrNull(WORKER_DISCOVERY_TIMEOUT_MILLIS) {
+            fetchWorkerDiscoverCreatorIds(uid)
+          }.orEmpty()
+        (listOf(uid) + discoverIds).distinct().also { cachedEligibleAuthors = it }
+      }
+
+    val eligible =
+      poolAuthors
+        .filter { it.isNotBlank() && it !in blocked && it !in exhaustedAuthors }
+        .toMutableList()
+    if (eligible.isEmpty()) return emptyList()
+
+    val rng = kotlin.random.Random(rotationSeed)
+    eligible.shuffle(rng)
+    val selectedAuthors = eligible.take(PAGINATION_AUTHORS_PER_CALL)
+
+    val fetched = coroutineScope {
+      selectedAuthors.map { authorId ->
+        async {
+          runCatching {
+            val baseQuery =
+              if (authorId == uid) {
+                db.collection("videos")
+                  .whereEqualTo("authorId", authorId)
+              } else {
+                db.collection("videos")
+                  .whereEqualTo("authorId", authorId)
+                  .whereEqualTo("visibility", "public")
+              }
+            val cursor = authorPageCursors[authorId]
+            val pagedQuery =
+              if (cursor != null) {
+                baseQuery.startAfter(cursor).limit(PAGINATION_PER_AUTHOR_LIMIT)
+              } else {
+                baseQuery.limit(PAGINATION_PER_AUTHOR_LIMIT)
+              }
+            val snap = pagedQuery.get().await()
+            val lastDoc = snap.documents.lastOrNull()
+            if (lastDoc != null) {
+              authorPageCursors[authorId] = lastDoc
+            }
+            if (snap.documents.size.toLong() < PAGINATION_PER_AUTHOR_LIMIT) {
+              exhaustedAuthors.add(authorId)
+            }
+            snap
+              .toObjects(
+                VideoPost::class.java,
+                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+              )
+              .let { posts ->
+                if (authorId == uid) posts.filter { it.visibility == PostVisibility.EVERYONE.wireValue } else posts
+              }
+              .filter { it.id.isNotBlank() && it.id !in excludedVideoIds }
+          }.getOrDefault(emptyList())
+        }
+      }.awaitAll().flatten()
+    }
+
+    return fetched
+      .distinctBy { it.id }
+      .shuffled(rng)
+      .take(safePageSize)
+  }
+
+  override fun resetPublicFeedPagination() {
+    authorPageCursors.clear()
+    exhaustedAuthors.clear()
   }
 
   override fun observeUserVideos(userId: String): Flow<List<VideoPost>> = flow {
@@ -345,13 +495,14 @@ class VideoRepository(
     includeFollowers: Boolean,
     limit: Long,
   ): Flow<List<VideoPost>> = flow {
-    val uid = requireUserId()
+    val uid = currentUserIdProvider()
     require(userId.isNotBlank()) { "User ID must not be blank." }
     val safeLimit = limit.coerceIn(1L, 120L)
     val path = "videos"
     val baseQuery = db.collection("videos").whereEqualTo("authorId", userId)
+    val effectiveIncludeFollowers = uid != null && includeFollowers
     val filteredQuery =
-      if (includeFollowers) {
+      if (effectiveIncludeFollowers) {
         baseQuery.whereIn("visibility", listOf("public", "followers"))
       } else {
         baseQuery.whereEqualTo("visibility", "public")
@@ -366,6 +517,13 @@ class VideoRepository(
               VideoPost::class.java,
               DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
             )
+            .let { posts ->
+              if (uid == null) {
+                posts.filter { !it.moderationHidden && it.visibility == PostVisibility.EVERYONE.wireValue }
+              } else {
+                posts
+              }
+            }
             .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
         }
         .catch { error ->
@@ -375,10 +533,14 @@ class VideoRepository(
               .firstOrNull()
           if (firestoreError == null && error is CancellationException) throw error
           val exceptionToLog = firestoreError ?: (error as? Exception)
-          if (exceptionToLog != null && auth.currentUser?.uid == uid) {
+          if (exceptionToLog != null && uid != null && auth.currentUser?.uid == uid) {
             handleFirestoreError(exceptionToLog, OperationType.LIST, path)
           }
-          throw error
+          if (uid == null && firestoreError?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+            emit(emptyList())
+          } else {
+            throw error
+          }
         }
     )
   }
@@ -1469,6 +1631,13 @@ class VideoRepository(
 
   internal companion object {
     const val WORKER_DISCOVERY_TIMEOUT_MILLIS = 8000L
+    const val INITIAL_FOLLOWED_AUTHORS_LIMIT = 10
+    const val INITIAL_AUTHORS_WINDOW_LIMIT = 25
+    const val INITIAL_SELF_VIDEOS_LIMIT = 10L
+    const val INITIAL_PER_AUTHOR_VIDEOS_LIMIT = 6L
+    const val INITIAL_FEED_CAP = 30
+    const val PAGINATION_AUTHORS_PER_CALL = 10
+    const val PAGINATION_PER_AUTHOR_LIMIT = 5L
     const val MAX_COMMENT_LENGTH = 500
     val VALID_ID_REGEX = Regex("^[a-zA-Z0-9_\\-]+$")
     val USERNAME_REGEX = Regex("^[a-z0-9_.]+$")

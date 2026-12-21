@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -52,6 +53,7 @@ class DiscoverViewModel(
   private val videoRepository: VynozaVideoSource,
   private val currentUserId: String,
   private val pushSyncSource: VynozaPushSyncSource? = null,
+  private val isGuest: Boolean = false,
 ) : ViewModel() {
 
   private val _refreshCounter = MutableStateFlow(0)
@@ -91,6 +93,21 @@ class DiscoverViewModel(
     )
   val commentsState: StateFlow<VideoCommentsUiState> = commentsDelegate.uiState
 
+  private val followingEdgesFlow =
+    if (isGuest) flowOf(emptyList()) else userRepository.observeFollowing(currentUserId)
+
+  private val blockedUsersFlow =
+    if (isGuest) flowOf(emptyList()) else userRepository.observeBlockedUsers(currentUserId)
+
+  private val myProfileFlow =
+    if (isGuest) flowOf(null) else userRepository.observePublicProfile(currentUserId)
+
+  private val likedVideoIdsFlow =
+    if (isGuest) flowOf(emptySet()) else videoRepository.observeLikedVideoIds(currentUserId)
+
+  private val savedVideoIdsFlow =
+    if (isGuest) flowOf(emptyList<String>()) else videoRepository.observeSavedVideoIds(currentUserId)
+
   val discoverState: StateFlow<UiState<DiscoverData>> =
     _refreshCounter
       .flatMapLatest {
@@ -103,9 +120,9 @@ class DiscoverViewModel(
           },
           videoRepository.observePublicFeed(),
           combine(
-            userRepository.observeFollowing(currentUserId),
+            followingEdgesFlow,
             _optimisticFollowOverrides,
-            userRepository.observeBlockedUsers(currentUserId),
+            blockedUsersFlow,
           ) { followingEdges, followOverrides, blockedUsers ->
             val effectiveFollowed = followingEdges.mapTo(mutableSetOf()) { it.targetUserId }
             followOverrides.forEach { (id, followed) ->
@@ -113,10 +130,10 @@ class DiscoverViewModel(
             }
             effectiveFollowed.toSet() to blockedUsers.mapTo(mutableSetOf()) { it.blockedUserId }.toSet()
           },
-          userRepository.observePublicProfile(currentUserId),
+          myProfileFlow,
           combine(
-            videoRepository.observeLikedVideoIds(currentUserId),
-            videoRepository.observeSavedVideoIds(currentUserId),
+            likedVideoIdsFlow,
+            savedVideoIdsFlow,
             _searchQuery,
             _filter,
           ) { likedIds, savedIds, q, f ->
@@ -231,8 +248,10 @@ class DiscoverViewModel(
     _actionError.value = null
     lastRequestedAuthorIds = emptySet()
     userRepository.invalidateProfileCache()
-    viewModelScope.launch {
-      pushSyncSource?.syncSessionAndCheckValid(currentUserId)
+    if (!isGuest) {
+      viewModelScope.launch {
+        pushSyncSource?.syncSessionAndCheckValid(currentUserId)
+      }
     }
     _refreshCounter.value += 1
   }
@@ -250,6 +269,7 @@ class DiscoverViewModel(
   }
 
   fun toggleFollow(target: UserPublicProfile, currentlyFollowing: Boolean, currentUsername: String) {
+    if (isGuest) return
     val targetUserId = target.userId
     if (targetUserId.isBlank() || targetUserId == currentUserId || targetUserId in _followingUserIds.value) {
       return
@@ -282,6 +302,7 @@ class DiscoverViewModel(
     currentlyLiked: Boolean,
     currentUsername: String? = null,
   ) {
+    if (isGuest) return
     val videoId = video.id
     if (videoId.isBlank() || videoId in _likingVideoIds.value) return
     _likingVideoIds.value = _likingVideoIds.value + videoId
@@ -307,6 +328,7 @@ class DiscoverViewModel(
     video: VideoPost,
     currentlySaved: Boolean,
   ) {
+    if (isGuest) return
     val videoId = video.id
     if (videoId.isBlank() || videoId in _savingVideoIds.value) return
     _savingVideoIds.value = _savingVideoIds.value + videoId
@@ -330,7 +352,10 @@ class DiscoverViewModel(
   suspend fun resolveVideoPlaybackMedia(video: VideoPost): ProtectedPlaybackMedia? =
     videoRepository.resolveVideoPlaybackMedia(video).getOrNull()
 
-  fun openComments(videoId: String) = commentsDelegate.openComments(videoId)
+  fun openComments(videoId: String) {
+    if (isGuest) return
+    commentsDelegate.openComments(videoId)
+  }
 
   fun closeComments() = commentsDelegate.closeComments()
 
@@ -342,9 +367,15 @@ class DiscoverViewModel(
 
   fun cancelCommentReply() = commentsDelegate.cancelReply()
 
-  fun submitComment() = commentsDelegate.submitComment()
+  fun submitComment() {
+    if (isGuest) return
+    commentsDelegate.submitComment()
+  }
 
-  fun deleteComment(comment: VideoComment) = commentsDelegate.deleteComment(comment)
+  fun deleteComment(comment: VideoComment) {
+    if (isGuest) return
+    commentsDelegate.deleteComment(comment)
+  }
 
   fun clearCommentError() = commentsDelegate.clearActionError()
 

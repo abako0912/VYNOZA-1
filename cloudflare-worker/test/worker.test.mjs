@@ -3589,14 +3589,26 @@ test("Cloudinary upload signing sorts params, normalizes secrets, passes mocked 
   });
   assert.equal(blankConfig.configured, false);
 
-  // 2. Canonical parameter sorting & exclusion (file, api_key, resource_type, cloud_name, signature excluded)
+  // 2. Official Cloudinary documentation SHA-1 test vector
+  const officialVectorSig = await buildCloudinaryUploadSignature(
+    {
+      timestamp: 1315060510,
+      public_id: "sample_image",
+      eager: "w_400,h_300,c_pad|w_260,h_200,c_crop",
+    },
+    "abcd"
+  );
+  assert.equal(officialVectorSig, "bfd09f95f331f558cbd1320e67aa8d488770583e");
+
+  // 3. Canonical parameter sorting & exclusion with exact VYNOZA ALLOWED_MUSIC_FORMATS
+  const productionAllowedFormats = "aac,flac,m4a,mp3,ogg,opus,wav";
   const sortedSig = await buildCloudinaryUploadSignature(
     {
       timestamp: "1760000000",
       public_id: "vyz_test_01",
       overwrite: "false",
       folder: "vynoza/music",
-      allowed_formats: "mp3,m4a,aac,wav,ogg,flac",
+      allowed_formats: productionAllowedFormats,
       api_key: cleanApiKey,
       file: "ignored_binary_data",
       resource_type: "video",
@@ -3608,7 +3620,7 @@ test("Cloudinary upload signing sorts params, normalizes secrets, passes mocked 
     ` "${cleanApiSecret}\n" `
   );
   const expectedCanonical =
-    `allowed_formats=mp3,m4a,aac,wav,ogg,flac&folder=vynoza/music&overwrite=false` +
+    `allowed_formats=${productionAllowedFormats}&folder=vynoza/music&overwrite=false` +
     `&public_id=vyz_test_01&timestamp=1760000000${cleanApiSecret}`;
   const expectedCanonicalSha1 = Buffer.from(
     await crypto.subtle.digest("SHA-1", new TextEncoder().encode(expectedCanonical))
@@ -3650,12 +3662,13 @@ test("Cloudinary upload signing sorts params, normalizes secrets, passes mocked 
     };
   }
 
-  // Reproduce the previous bug: an unnormalized trailing newline in CLOUDINARY_API_SECRET causes 401 Invalid Signature
+  // Reproduce the exact production 401 Invalid Signature error (exact 5 signing params)
+  // Cause A: unnormalized trailing newline in CLOUDINARY_API_SECRET
   const unnormalizedSecretSig = Buffer.from(
     await crypto.subtle.digest(
       "SHA-1",
       new TextEncoder().encode(
-        `allowed_formats=mp3,m4a,aac,wav,ogg,flac&folder=vynoza/music&overwrite=false` +
+        `allowed_formats=${productionAllowedFormats}&folder=vynoza/music&overwrite=false` +
           `&public_id=vyz_test_01&timestamp=1760000000${cleanApiSecret}\n`
       )
     )
@@ -3668,14 +3681,36 @@ test("Cloudinary upload signing sorts params, normalizes secrets, passes mocked 
       folder: "vynoza/music",
       public_id: "vyz_test_01",
       overwrite: "false",
-      allowed_formats: "mp3,m4a,aac,wav,ogg,flac",
+      allowed_formats: productionAllowedFormats,
     },
     cleanApiSecret
   );
   assert.equal(rejectedUpload.status, 401);
-  assert.match(rejectedUpload.body.error.message, /Invalid Signature/);
+  assert.equal(
+    rejectedUpload.body.error.message,
+    `Invalid Signature ${unnormalizedSecretSig}. String to sign - 'allowed_formats=${productionAllowedFormats}&folder=vynoza/music&overwrite=false&public_id=vyz_test_01&timestamp=1760000000'.`
+  );
 
-  // 3. Full Worker -> Mocked Cloudinary flow with dirty secret formatting in Cloudflare env
+  // Cause B: valid api_key for cloud idkq3e9l paired with a mismatched/stale api_secret
+  const mismatchedSecretUpload = await verifyMockCloudinaryRequest(
+    {
+      api_key: cleanApiKey,
+      timestamp: "1760000000",
+      signature: sortedSig,
+      folder: "vynoza/music",
+      public_id: "vyz_test_01",
+      overwrite: "false",
+      allowed_formats: productionAllowedFormats,
+    },
+    "stale_or_different_secret_for_same_cloud"
+  );
+  assert.equal(mismatchedSecretUpload.status, 401);
+  assert.match(
+    mismatchedSecretUpload.body.error.message,
+    /Invalid Signature .*allowed_formats=aac,flac,m4a,mp3,ogg,opus,wav&folder=vynoza\/music&overwrite=false&public_id=vyz_test_01&timestamp=1760000000/
+  );
+
+  // 4. Full Worker -> Mocked Cloudinary flow with dirty secret formatting in Cloudflare env
   const nowMs = 1_760_000_000_000;
   const nowSec = Math.floor(nowMs / 1000);
   const ownerUid = "owner_cloud_sign_uid";
@@ -3896,6 +3931,2357 @@ test("Cloudinary upload signing sorts params, normalizes secrets, passes mocked 
   assert.match(mismatchedDeleteBody.error, /401.*Invalid Signature/);
   assert.equal(JSON.stringify(mismatchedDeleteBody).includes(cleanApiSecret), false);
 });
+
+test("Admin User Management enforces owner verification, minimizes PII, supports search/filter/detail, and safely restricts/restores accounts", async () => {
+  const nowMs = 1_760_000_500_000;
+  const nowSec = Math.floor(nowMs / 1000);
+  const ownerUid = "owner_users_mgmt_uid";
+  const aliceUid = "user_alice_01";
+  const bobUid = "user_bob_02";
+  const carolUid = "user_carol_03";
+  const kid = "test-kid-admin-users";
+
+  const rsaKeyPair = await crypto.subtle.generateKey(
+    {
+      name: "RSASSA-PKCS1-v1_5",
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: "SHA-256",
+    },
+    true,
+    ["sign", "verify"]
+  );
+  const publicJwk = await crypto.subtle.exportKey("jwk", rsaKeyPair.publicKey);
+  const saKeyPair = await crypto.subtle.generateKey(
+    {
+      name: "RSASSA-PKCS1-v1_5",
+      modulusLength: 2048,
+      publicExponent: new Uint8Array([1, 0, 1]),
+      hash: "SHA-256",
+    },
+    true,
+    ["sign", "verify"]
+  );
+  const saPkcs8 = await crypto.subtle.exportKey("pkcs8", saKeyPair.privateKey);
+  const saB64 = Buffer.from(saPkcs8).toString("base64");
+  const saPem = `-----BEGIN PRIVATE KEY-----\n${(saB64.match(/.{1,64}/g) || []).join("\n")}\n-----END PRIVATE KEY-----`;
+
+  async function makeJwt(uid, email) {
+    const header = uint8ToB64Url(new TextEncoder().encode(JSON.stringify({ alg: "RS256", typ: "JWT", kid })));
+    const payload = uint8ToB64Url(
+      new TextEncoder().encode(
+        JSON.stringify({
+          iss: `https://securetoken.google.com/${PROJECT_ID}`,
+          aud: PROJECT_ID,
+          sub: uid,
+          user_id: uid,
+          email,
+          iat: nowSec - 5,
+          auth_time: nowSec - 5,
+          exp: nowSec + 3600,
+        })
+      )
+    );
+    const sig = await crypto.subtle.sign(
+      "RSASSA-PKCS1-v1_5",
+      rsaKeyPair.privateKey,
+      new TextEncoder().encode(`${header}.${payload}`)
+    );
+    return `${header}.${payload}.${uint8ToB64Url(new Uint8Array(sig))}`;
+  }
+
+  const ownerJwt = await makeJwt(ownerUid, "owner@vynoza.app");
+  const nonOwnerJwt = await makeJwt(aliceUid, "alice@vynoza.app");
+
+  const docBase = `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents`;
+  const publicDocs = new Map([
+    [
+      ownerUid,
+      {
+        name: `${docBase}/users_public/${ownerUid}`,
+        fields: {
+          userId: { stringValue: ownerUid },
+          username: { stringValue: "vynoza_owner" },
+          displayName: { stringValue: "VYNOZA Owner" },
+          followersCount: { integerValue: "50" },
+          followingCount: { integerValue: "2" },
+          videosCount: { integerValue: "4" },
+          discoverable: { booleanValue: true },
+          privateAccount: { booleanValue: false },
+          createdAt: { timestampValue: "2025-01-01T00:00:00.000Z" },
+        },
+      },
+    ],
+    [
+      aliceUid,
+      {
+        name: `${docBase}/users_public/${aliceUid}`,
+        fields: {
+          userId: { stringValue: aliceUid },
+          username: { stringValue: "alice_creator" },
+          displayName: { stringValue: "Alice Creator" },
+          bio: { stringValue: "Making short films" },
+          followersCount: { integerValue: "120" },
+          followingCount: { integerValue: "15" },
+          videosCount: { integerValue: "3" },
+          discoverable: { booleanValue: true },
+          privateAccount: { booleanValue: false },
+          createdAt: { timestampValue: "2025-05-10T00:00:00.000Z" },
+        },
+      },
+    ],
+    [
+      bobUid,
+      {
+        name: `${docBase}/users_public/${bobUid}`,
+        fields: {
+          userId: { stringValue: bobUid },
+          username: { stringValue: "bob_beats" },
+          displayName: { stringValue: "Bob Beats" },
+          followersCount: { integerValue: "40" },
+          followingCount: { integerValue: "20" },
+          videosCount: { integerValue: "1" },
+          discoverable: { booleanValue: true },
+          privateAccount: { booleanValue: false },
+          createdAt: { timestampValue: "2025-06-15T00:00:00.000Z" },
+        },
+      },
+    ],
+    [
+      carolUid,
+      {
+        name: `${docBase}/users_public/${carolUid}`,
+        fields: {
+          userId: { stringValue: carolUid },
+          username: { stringValue: "carol_drama" },
+          displayName: { stringValue: "Carol Drama" },
+          followersCount: { integerValue: "88" },
+          followingCount: { integerValue: "9" },
+          videosCount: { integerValue: "2" },
+          discoverable: { booleanValue: false },
+          privateAccount: { booleanValue: true },
+          createdAt: { timestampValue: "2025-07-01T00:00:00.000Z" },
+        },
+      },
+    ],
+  ]);
+
+  const privateDocs = new Map([
+    [
+      aliceUid,
+      {
+        name: `${docBase}/users/${aliceUid}`,
+        fields: {
+          userId: { stringValue: aliceUid },
+          email: { stringValue: "alice@vynoza.app" },
+          dateOfBirth: { stringValue: "1998-04-12" },
+          phoneNumber: { stringValue: "+15551234567" },
+          passwordHash: { stringValue: "secret_hash_should_never_leak" },
+          accountTier: { stringValue: "creator" },
+        },
+      },
+    ],
+    [
+      bobUid,
+      {
+        name: `${docBase}/users/${bobUid}`,
+        fields: {
+          userId: { stringValue: bobUid },
+          email: { stringValue: "bob@vynoza.app" },
+          dateOfBirth: { stringValue: "1995-08-22" },
+          accountTier: { stringValue: "standard" },
+        },
+      },
+    ],
+    [
+      carolUid,
+      {
+        name: `${docBase}/users/${carolUid}`,
+        fields: {
+          userId: { stringValue: carolUid },
+          email: { stringValue: "carol@vynoza.app" },
+          accountTier: { stringValue: "standard" },
+        },
+      },
+    ],
+  ]);
+
+  const statusDocs = new Map([
+    [
+      carolUid,
+      {
+        name: `${docBase}/admin_user_status/${carolUid}`,
+        fields: {
+          userId: { stringValue: carolUid },
+          status: { stringValue: "restricted" },
+          restricted: { booleanValue: true },
+          reason: { stringValue: "Spam activity" },
+          restrictedAt: { timestampValue: "2025-08-01T00:00:00.000Z" },
+          restrictedByUid: { stringValue: ownerUid },
+        },
+      },
+    ],
+  ]);
+
+  const reportDocs = [
+    {
+      name: `${docBase}/user_reports/rep_bob_01`,
+      fields: {
+        targetUserId: { stringValue: bobUid },
+        reporterUserId: { stringValue: aliceUid },
+        reason: { stringValue: "Inappropriate caption" },
+        status: { stringValue: "open" },
+        createdAt: { timestampValue: "2025-08-02T00:00:00.000Z" },
+      },
+    },
+  ];
+
+  const videoDocs = [
+    {
+      name: `${docBase}/videos/vid_bob_pub_1`,
+      fields: {
+        authorId: { stringValue: bobUid },
+        caption: { stringValue: "Studio beat drop" },
+        visibility: { stringValue: "public" },
+        status: { stringValue: "ready" },
+        likesCount: { integerValue: "14" },
+        commentsCount: { integerValue: "3" },
+        sharesCount: { integerValue: "1" },
+        playbackUrl: { stringValue: "https://cdn.example/vid_bob_pub_1.mp4" },
+        createdAt: { timestampValue: "2025-07-20T00:00:00.000Z" },
+      },
+    },
+  ];
+
+  const sessionsByUid = new Map([
+    [
+      ownerUid,
+      new Map([
+        [
+          "inst_owner_users",
+          {
+            name: `${docBase}/users/${ownerUid}/sessions/inst_owner_users`,
+            fields: {
+              userId: { stringValue: ownerUid },
+              revoked: { booleanValue: false },
+              expiresAt: { timestampValue: new Date(nowMs + 86_400_000).toISOString() },
+              authTimeSec: { integerValue: String(nowSec - 10) },
+            },
+          },
+        ],
+      ]),
+    ],
+    [
+      aliceUid,
+      new Map([
+        [
+          "inst_alice_users",
+          {
+            name: `${docBase}/users/${aliceUid}/sessions/inst_alice_users`,
+            fields: {
+              userId: { stringValue: aliceUid },
+              revoked: { booleanValue: false },
+              expiresAt: { timestampValue: new Date(nowMs + 86_400_000).toISOString() },
+              authTimeSec: { integerValue: String(nowSec - 10) },
+            },
+          },
+        ],
+      ]),
+    ],
+    [
+      bobUid,
+      new Map([
+        [
+          "inst_bob_phone",
+          {
+            name: `${docBase}/users/${bobUid}/sessions/inst_bob_phone`,
+            fields: {
+              userId: { stringValue: bobUid },
+              revoked: { booleanValue: false },
+              expiresAt: { timestampValue: new Date(nowMs + 86_400_000).toISOString() },
+              authTimeSec: { integerValue: String(nowSec - 10) },
+            },
+          },
+        ],
+      ]),
+    ],
+  ]);
+
+  const authDisabledByUid = new Map([[carolUid, true]]);
+  const identityUpdateCalls = [];
+  let failAuthLookup = false;
+
+  const mockFetch = async (url, init = {}) => {
+    const target = String(url);
+    const method = (init.method || "GET").toUpperCase();
+
+    if (target.startsWith("https://www.googleapis.com/service_accounts/v1/jwk/")) {
+      return new Response(JSON.stringify({ keys: [{ ...publicJwk, kid, use: "sig", alg: "RS256" }] }), {
+        status: 200,
+        headers: { "cache-control": "public, max-age=3600" },
+      });
+    }
+    if (target === "https://oauth2.googleapis.com/token") {
+      return new Response(JSON.stringify({ access_token: "oauth_admin_users_test", expires_in: 3600 }), { status: 200 });
+    }
+    if (target.includes("/accounts:lookup")) {
+      if (failAuthLookup) {
+        return new Response(JSON.stringify({ error: { message: "PERMISSION_DENIED" } }), { status: 403 });
+      }
+      const reqBody = JSON.parse(String(init.body || "{}"));
+      const localIds = Array.isArray(reqBody.localId) ? reqBody.localId : [];
+      const users = localIds
+        .filter((uid) => publicDocs.has(uid))
+        .map((uid) => ({
+          localId: uid,
+          email: privateDocs.get(uid)?.fields?.email?.stringValue || `${uid}@vynoza.app`,
+          emailVerified: true,
+          disabled: Boolean(authDisabledByUid.get(uid)),
+          createdAt: String(Date.parse(publicDocs.get(uid)?.fields?.createdAt?.timestampValue || "2025-01-01T00:00:00.000Z")),
+          lastLoginAt: String(nowMs - 60_000),
+        }));
+      return new Response(JSON.stringify({ users }), { status: 200 });
+    }
+    if (target.includes("/accounts:update")) {
+      const reqBody = JSON.parse(String(init.body || "{}"));
+      identityUpdateCalls.push(reqBody);
+      authDisabledByUid.set(reqBody.localId, Boolean(reqBody.disableUser));
+      return new Response(JSON.stringify({ localId: reqBody.localId, disabled: Boolean(reqBody.disableUser) }), {
+        status: 200,
+      });
+    }
+    if (target.includes("/documents:runQuery")) {
+      const reqBody = JSON.parse(String(init.body || "{}"));
+      const colId = reqBody?.structuredQuery?.from?.[0]?.collectionId;
+      if (colId === "videos") {
+        return new Response(JSON.stringify(videoDocs.map((document) => ({ document }))), { status: 200 });
+      }
+      if (colId === "user_reports") {
+        const targetUid = reqBody?.structuredQuery?.where?.fieldFilter?.value?.stringValue;
+        const matched = reportDocs.filter((d) => d.fields.targetUserId.stringValue === targetUid);
+        return new Response(JSON.stringify(matched.map((document) => ({ document }))), { status: 200 });
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    }
+
+    const sessionDocMatch = target.match(/\/documents\/users\/([^/]+)\/sessions\/([^/?]+)/);
+    if (sessionDocMatch) {
+      const [, uid, sid] = sessionDocMatch;
+      const map = sessionsByUid.get(uid) || new Map();
+      if (method === "PATCH") {
+        const patchBody = JSON.parse(String(init.body || "{}"));
+        const existing = map.get(sid) || { name: `${docBase}/users/${uid}/sessions/${sid}`, fields: {} };
+        const updated = { ...existing, fields: { ...existing.fields, ...patchBody.fields } };
+        map.set(sid, updated);
+        sessionsByUid.set(uid, map);
+        return new Response(JSON.stringify(updated), { status: 200 });
+      }
+      const doc = map.get(sid);
+      return doc
+        ? new Response(JSON.stringify(doc), { status: 200 })
+        : new Response(JSON.stringify({ error: { status: "NOT_FOUND" } }), { status: 404 });
+    }
+
+    const sessionListMatch = target.match(/\/documents\/users\/([^/]+)\/sessions(\?|$)/);
+    if (sessionListMatch) {
+      const uid = sessionListMatch[1];
+      const map = sessionsByUid.get(uid) || new Map();
+      return new Response(JSON.stringify({ documents: Array.from(map.values()) }), { status: 200 });
+    }
+
+    const statusDocMatch = target.match(/\/documents\/admin_user_status\/([^/?]+)/);
+    if (statusDocMatch) {
+      const uid = statusDocMatch[1];
+      if (method === "PATCH") {
+        const patchBody = JSON.parse(String(init.body || "{}"));
+        const existing = statusDocs.get(uid) || { name: `${docBase}/admin_user_status/${uid}`, fields: {} };
+        const updated = { ...existing, fields: { ...existing.fields, ...patchBody.fields } };
+        statusDocs.set(uid, updated);
+        return new Response(JSON.stringify(updated), { status: 200 });
+      }
+      const doc = statusDocs.get(uid);
+      return doc
+        ? new Response(JSON.stringify(doc), { status: 200 })
+        : new Response(JSON.stringify({ error: { status: "NOT_FOUND" } }), { status: 404 });
+    }
+
+    if (target.includes("/documents/users_public?")) {
+      return new Response(JSON.stringify({ documents: Array.from(publicDocs.values()) }), { status: 200 });
+    }
+    const pubDocMatch = target.match(/\/documents\/users_public\/([^/?]+)/);
+    if (pubDocMatch) {
+      const doc = publicDocs.get(pubDocMatch[1]);
+      return doc
+        ? new Response(JSON.stringify(doc), { status: 200 })
+        : new Response(JSON.stringify({ error: { status: "NOT_FOUND" } }), { status: 404 });
+    }
+    if (target.includes("/documents/users?")) {
+      return new Response(JSON.stringify({ documents: Array.from(privateDocs.values()) }), { status: 200 });
+    }
+    const privDocMatch = target.match(/\/documents\/users\/([^/?]+)/);
+    if (privDocMatch) {
+      const doc = privateDocs.get(privDocMatch[1]);
+      return doc
+        ? new Response(JSON.stringify(doc), { status: 200 })
+        : new Response(JSON.stringify({ error: { status: "NOT_FOUND" } }), { status: 404 });
+    }
+    if (target.includes("/documents/admin_user_status?")) {
+      return new Response(JSON.stringify({ documents: Array.from(statusDocs.values()) }), { status: 200 });
+    }
+    if (target.includes("/documents/user_reports?")) {
+      return new Response(JSON.stringify({ documents: reportDocs }), { status: 200 });
+    }
+
+    return new Response(JSON.stringify({ error: { status: "NOT_FOUND" } }), { status: 404 });
+  };
+
+  const env = {
+    FIREBASE_PROJECT_ID: PROJECT_ID,
+    FIRESTORE_DATABASE_ID: DATABASE_ID,
+    FIREBASE_SERVICE_ACCOUNT_EMAIL: "vynoza-push-worker@gen-lang-client-0304923032.iam.gserviceaccount.com",
+    FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY: saPem,
+    LIBRARY_OWNER_UID: ownerUid,
+  };
+
+  const callRoute = (path, jwt, instId, body, customEnv = env) =>
+    handleRequest(
+      new Request(`https://vynoza-push.workers.dev${path}`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${jwt}`,
+          "x-vynoza-installation-id": instId,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(body),
+      }),
+      customEnv,
+      { fetchImpl: mockFetch, nowMs: () => nowMs }
+    );
+
+  // 1. Non-owner is blocked with HTTP 403 on all 4 endpoints
+  for (const [path, payload] of [
+    ["/admin/users/list", {}],
+    ["/admin/users/detail", { userId: bobUid }],
+    ["/admin/users/restrict", { userId: bobUid, reason: "test" }],
+    ["/admin/users/restore", { userId: carolUid }],
+  ]) {
+    const res = await callRoute(path, nonOwnerJwt, "inst_alice_users", payload);
+    assert.equal(res.status, 403, `Expected 403 for non-owner on ${path}`);
+  }
+
+  // 2. Unconfigured LIBRARY_OWNER_UID fails closed with HTTP 503
+  const unconfiguredRes = await callRoute("/admin/users/list", ownerJwt, "inst_owner_users", {}, {
+    ...env,
+    LIBRARY_OWNER_UID: "",
+  });
+  assert.equal(unconfiguredRes.status, 503);
+
+  // 3. Owner lists users with accurate metrics and zero leaked sensitive PII
+  const listRes = await callRoute("/admin/users/list", ownerJwt, "inst_owner_users", { limit: 10, offset: 0 });
+  assert.equal(listRes.status, 200);
+  const listBody = await listRes.json();
+  assert.equal(listBody.totalUsers, 4);
+  assert.equal(listBody.activeUsers, 3);
+  assert.equal(listBody.restrictedUsers, 1);
+  assert.equal(listBody.reportedUsers, 1);
+  assert.equal(listBody.hasReportsData, true);
+  assert.equal(listBody.authLookupAvailable, true);
+  const rawListJson = JSON.stringify(listBody);
+  assert.equal(rawListJson.includes("1998-04-12"), false);
+  assert.equal(rawListJson.includes("+15551234567"), false);
+  assert.equal(rawListJson.includes("secret_hash_should_never_leak"), false);
+
+  // 4. Search by email & filter by reported/restricted
+  const searchRes = await callRoute("/admin/users/list", ownerJwt, "inst_owner_users", { query: "alice@vynoza" });
+  const searchBody = await searchRes.json();
+  assert.equal(searchBody.filteredTotal, 1);
+  assert.equal(searchBody.users[0].uid, aliceUid);
+
+  const reportedRes = await callRoute("/admin/users/list", ownerJwt, "inst_owner_users", { filter: "reported" });
+  const reportedBody = await reportedRes.json();
+  assert.equal(reportedBody.filteredTotal, 1);
+  assert.equal(reportedBody.users[0].uid, bobUid);
+  assert.equal(reportedBody.users[0].reportsCount, 1);
+
+  // 5. Detail endpoint returns public posts & reports, 400 on invalid ID, 404 on unknown user
+  const detailRes = await callRoute("/admin/users/detail", ownerJwt, "inst_owner_users", { userId: bobUid });
+  assert.equal(detailRes.status, 200);
+  const detailBody = await detailRes.json();
+  assert.equal(detailBody.user.uid, bobUid);
+  assert.equal(detailBody.posts.length, 1);
+  assert.equal(detailBody.posts[0].videoId, "vid_bob_pub_1");
+  assert.equal(detailBody.reports.length, 1);
+
+  assert.equal((await callRoute("/admin/users/detail", ownerJwt, "inst_owner_users", { userId: "bad/id" })).status, 400);
+  assert.equal((await callRoute("/admin/users/detail", ownerJwt, "inst_owner_users", { userId: "missing_uid_99" })).status, 404);
+
+  // 6. Restricting self returns 400; restricting Bob disables Auth, updates status, and revokes Bob's session
+  const selfRestrictRes = await callRoute("/admin/users/restrict", ownerJwt, "inst_owner_users", { userId: ownerUid });
+  assert.equal(selfRestrictRes.status, 400);
+  assert.equal((await selfRestrictRes.json()).code, "cannot_modify_self");
+
+  const restrictRes = await callRoute("/admin/users/restrict", ownerJwt, "inst_owner_users", {
+    userId: bobUid,
+    reason: "Harassment review",
+  });
+  assert.equal(restrictRes.status, 200);
+  const restrictBody = await restrictRes.json();
+  assert.equal(restrictBody.accountStatus, "restricted");
+  assert.equal(restrictBody.authDisabled, true);
+  assert.equal(authDisabledByUid.get(bobUid), true);
+  assert.equal(statusDocs.get(bobUid)?.fields?.status?.stringValue, "restricted");
+  assert.equal(sessionsByUid.get(bobUid)?.get("inst_bob_phone")?.fields?.revoked?.booleanValue, true);
+
+  // 7. Restoring Bob re-enables Firebase Auth and marks status active
+  const restoreRes = await callRoute("/admin/users/restore", ownerJwt, "inst_owner_users", { userId: bobUid });
+  assert.equal(restoreRes.status, 200);
+  const restoreBody = await restoreRes.json();
+  assert.equal(restoreBody.accountStatus, "active");
+  assert.equal(restoreBody.authDisabled, false);
+  assert.equal(authDisabledByUid.get(bobUid), false);
+  assert.equal(statusDocs.get(bobUid)?.fields?.status?.stringValue, "active");
+  assert.equal(identityUpdateCalls.length, 2);
+
+  // 8. Graceful fallback when Identity Toolkit lookup returns 403
+  failAuthLookup = true;
+  const fallbackRes = await callRoute("/admin/users/list", ownerJwt, "inst_owner_users", {});
+  assert.equal(fallbackRes.status, 200);
+  const fallbackBody = await fallbackRes.json();
+  assert.equal(fallbackBody.authLookupAvailable, false);
+  assert.equal(fallbackBody.totalUsers, 4);
+});
+
+test("Share landing pages escape HTML, block private/hidden video leakage, and validate IDs", async () => {
+  resetWorkerCachesForTest();
+  const { saPem } = await generateRsaTestFixtures();
+  const nowMs = 1_760_100_000_000;
+  const docBase = `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents`;
+
+  const videoDocs = new Map([
+    [
+      "vid_public_xss",
+      {
+        name: `${docBase}/videos/vid_public_xss`,
+        fields: {
+          authorId: { stringValue: "creator_1" },
+          authorUsername: { stringValue: "maryam<script>alert(1)</script>" },
+          caption: { stringValue: "Watch this <b>clip</b> & <script>evil()</script>" },
+          visibility: { stringValue: "public" },
+          moderationHidden: { booleanValue: false },
+        },
+      },
+    ],
+    [
+      "vid_hidden_secret",
+      {
+        name: `${docBase}/videos/vid_hidden_secret`,
+        fields: {
+          authorId: { stringValue: "creator_1" },
+          authorUsername: { stringValue: "secret_author_name" },
+          caption: { stringValue: "SECRET_HIDDEN_CAPTION_123" },
+          visibility: { stringValue: "public" },
+          moderationHidden: { booleanValue: true },
+        },
+      },
+    ],
+    [
+      "vid_private_secret",
+      {
+        name: `${docBase}/videos/vid_private_secret`,
+        fields: {
+          authorId: { stringValue: "creator_1" },
+          authorUsername: { stringValue: "private_author_name" },
+          caption: { stringValue: "SECRET_PRIVATE_CAPTION_456" },
+          visibility: { stringValue: "private" },
+          moderationHidden: { booleanValue: false },
+        },
+      },
+    ],
+  ]);
+
+  const publicDocs = new Map([
+    [
+      "creator_1",
+      {
+        name: `${docBase}/users_public/creator_1`,
+        fields: {
+          userId: { stringValue: "creator_1" },
+          username: { stringValue: "maryam" },
+          displayName: { stringValue: "Maryam <img src=x onerror=alert(1)>" },
+          bio: { stringValue: "Creator bio & <script>steal()</script>" },
+          privateAccount: { booleanValue: false },
+        },
+      },
+    ],
+    [
+      "creator_private",
+      {
+        name: `${docBase}/users_public/creator_private`,
+        fields: {
+          userId: { stringValue: "creator_private" },
+          username: { stringValue: "hidden_user" },
+          displayName: { stringValue: "PRIVATE_REAL_NAME_789" },
+          bio: { stringValue: "PRIVATE_BIO_SECRET_789" },
+          privateAccount: { booleanValue: true },
+        },
+      },
+    ],
+  ]);
+
+  const mockFetch = async (url) => {
+    const target = String(url);
+    if (target === "https://oauth2.googleapis.com/token") {
+      return new Response(JSON.stringify({ access_token: "oauth_share_test", expires_in: 3600 }), { status: 200 });
+    }
+    const vidMatch = target.match(/\/documents\/videos\/([^/?]+)/);
+    if (vidMatch) {
+      const doc = videoDocs.get(decodeURIComponent(vidMatch[1]));
+      return doc
+        ? new Response(JSON.stringify(doc), { status: 200 })
+        : new Response(JSON.stringify({ error: { status: "NOT_FOUND" } }), { status: 404 });
+    }
+    const pubMatch = target.match(/\/documents\/users_public\/([^/?]+)/);
+    if (pubMatch) {
+      const doc = publicDocs.get(decodeURIComponent(pubMatch[1]));
+      return doc
+        ? new Response(JSON.stringify(doc), { status: 200 })
+        : new Response(JSON.stringify({ error: { status: "NOT_FOUND" } }), { status: 404 });
+    }
+    return new Response(JSON.stringify({ error: { status: "NOT_FOUND" } }), { status: 404 });
+  };
+
+  const env = {
+    FIREBASE_PROJECT_ID: PROJECT_ID,
+    FIRESTORE_DATABASE_ID: DATABASE_ID,
+    FIREBASE_SERVICE_ACCOUNT_EMAIL: "vynoza-push-worker@gen-lang-client-0304923032.iam.gserviceaccount.com",
+    FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY: saPem,
+  };
+
+  const getPage = (path) =>
+    handleRequest(new Request(`https://vynoza-push.workers.dev${path}`, { method: "GET" }), env, {
+      fetchImpl: mockFetch,
+      nowMs: () => nowMs,
+    });
+
+  // Public video escapes XSS and includes Open in VYNOZA intent link
+  const pubVidRes = await getPage("/v/vid_public_xss");
+  assert.equal(pubVidRes.status, 200);
+  const pubVidHtml = await pubVidRes.text();
+  assert.equal(pubVidHtml.includes("Open in VYNOZA"), true);
+  assert.equal(pubVidHtml.includes("intent://video/vid_public_xss"), true);
+  assert.equal(pubVidHtml.includes("<script>"), false);
+  assert.equal(pubVidHtml.includes("&lt;script&gt;evil()&lt;/script&gt;"), true);
+  assert.equal(pubVidRes.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(pubVidRes.headers.get("referrer-policy"), "no-referrer");
+
+  // Public profile escapes XSS
+  const pubProfRes = await getPage("/u/creator_1");
+  assert.equal(pubProfRes.status, 200);
+  const pubProfHtml = await pubProfRes.text();
+  assert.equal(pubProfHtml.includes("intent://user/creator_1"), true);
+  assert.equal(pubProfHtml.includes("<script>"), false);
+  assert.equal(pubProfHtml.includes("<img src=x"), false);
+  assert.equal(pubProfHtml.includes("&lt;img src=x"), true);
+
+  // Private & moderation-hidden videos do not leak caption or author
+  const hiddenRes = await getPage("/v/vid_hidden_secret");
+  assert.equal(hiddenRes.status, 200);
+  const hiddenHtml = await hiddenRes.text();
+  assert.equal(hiddenHtml.includes("SECRET_HIDDEN_CAPTION_123"), false);
+  assert.equal(hiddenHtml.includes("secret_author_name"), false);
+
+  const privateRes = await getPage("/v/vid_private_secret");
+  assert.equal(privateRes.status, 200);
+  const privateHtml = await privateRes.text();
+  assert.equal(privateHtml.includes("SECRET_PRIVATE_CAPTION_456"), false);
+  assert.equal(privateHtml.includes("private_author_name"), false);
+
+  // Private profile does not leak displayName or bio
+  const privProfRes = await getPage("/u/creator_private");
+  assert.equal(privProfRes.status, 200);
+  const privProfHtml = await privProfRes.text();
+  assert.equal(privProfHtml.includes("PRIVATE_REAL_NAME_789"), false);
+  assert.equal(privProfHtml.includes("PRIVATE_BIO_SECRET_789"), false);
+
+  // Invalid ID returns 400; missing doc returns 404
+  assert.equal((await getPage("/v/bad$id!")).status, 400);
+  assert.equal((await getPage("/v/missing_vid_404")).status, 404);
+  assert.equal((await getPage("/u/missing_user_404")).status, 404);
+});
+
+test("Report submission and Admin Moderation Console enforce auth, rate limits, reversible video hide/restore, user actions, and audit logging", async () => {
+  resetWorkerCachesForTest();
+  const { firebasePrivateKey, firebasePublicJwk, saPem } = await generateRsaTestFixtures();
+  const nowMs = 1_760_200_000_000;
+  const nowSec = Math.floor(nowMs / 1000);
+  const docBase = `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents`;
+
+  const ownerUid = "owner_mod_1";
+  const reporterUid = "reporter_mod_1";
+  const targetUid = "creator_mod_1";
+
+  const ownerJwt = await signFirebaseJwt(firebasePrivateKey, ownerUid, nowSec);
+  const reporterJwt = await signFirebaseJwt(firebasePrivateKey, reporterUid, nowSec);
+
+  const sessionsByUid = new Map([
+    [
+      ownerUid,
+      new Map([
+        [
+          "inst_owner_mod",
+          {
+            name: `${docBase}/users/${ownerUid}/sessions/inst_owner_mod`,
+            fields: {
+              userId: { stringValue: ownerUid },
+              revoked: { booleanValue: false },
+              expiresAt: { timestampValue: new Date(nowMs + 86_400_000).toISOString() },
+              authTimeSec: { integerValue: String(nowSec - 10) },
+            },
+          },
+        ],
+      ]),
+    ],
+    [
+      reporterUid,
+      new Map([
+        [
+          "inst_rep_mod",
+          {
+            name: `${docBase}/users/${reporterUid}/sessions/inst_rep_mod`,
+            fields: {
+              userId: { stringValue: reporterUid },
+              revoked: { booleanValue: false },
+              expiresAt: { timestampValue: new Date(nowMs + 86_400_000).toISOString() },
+              authTimeSec: { integerValue: String(nowSec - 10) },
+            },
+          },
+        ],
+      ]),
+    ],
+    [
+      targetUid,
+      new Map([
+        [
+          "inst_target_mod",
+          {
+            name: `${docBase}/users/${targetUid}/sessions/inst_target_mod`,
+            fields: {
+              userId: { stringValue: targetUid },
+              revoked: { booleanValue: false },
+              expiresAt: { timestampValue: new Date(nowMs + 86_400_000).toISOString() },
+              authTimeSec: { integerValue: String(nowSec - 10) },
+            },
+          },
+        ],
+      ]),
+    ],
+  ]);
+
+  const publicDocs = new Map([
+    [
+      targetUid,
+      {
+        name: `${docBase}/users_public/${targetUid}`,
+        fields: {
+          userId: { stringValue: targetUid },
+          username: { stringValue: "target_creator" },
+          displayName: { stringValue: "Target Creator" },
+        },
+      },
+    ],
+    [
+      reporterUid,
+      {
+        name: `${docBase}/users_public/${reporterUid}`,
+        fields: {
+          userId: { stringValue: reporterUid },
+          username: { stringValue: "reporter_user" },
+          displayName: { stringValue: "Reporter User" },
+        },
+      },
+    ],
+  ]);
+
+  const videoDocs = new Map([
+    [
+      "vid_target_1",
+      {
+        name: `${docBase}/videos/vid_target_1`,
+        fields: {
+          authorId: { stringValue: targetUid },
+          authorUsername: { stringValue: "target_creator" },
+          caption: { stringValue: "Reported public video" },
+          visibility: { stringValue: "followers" },
+          moderationHidden: { booleanValue: false },
+        },
+      },
+    ],
+  ]);
+
+  const reportDocs = new Map();
+  const auditLogs = new Map();
+  const statusDocs = new Map();
+  const authDisabledByUid = new Map();
+
+  const mockFetch = async (url, init = {}) => {
+    const target = String(url);
+    const method = (init.method || "GET").toUpperCase();
+
+    if (target.startsWith("https://www.googleapis.com/service_accounts/v1/jwk/")) {
+      return new Response(JSON.stringify({ keys: [{ ...firebasePublicJwk, kid: "test_kid_1", use: "sig", alg: "RS256" }] }), {
+        status: 200,
+        headers: { "cache-control": "public, max-age=3600" },
+      });
+    }
+    if (target === "https://oauth2.googleapis.com/token") {
+      return new Response(JSON.stringify({ access_token: "oauth_mod_test", expires_in: 3600 }), { status: 200 });
+    }
+    if (target.includes("/accounts:lookup")) {
+      const reqBody = JSON.parse(String(init.body || "{}"));
+      const localIds = Array.isArray(reqBody.localId) ? reqBody.localId : [];
+      const users = localIds.map((uid) => ({
+        localId: uid,
+        email: `${uid}@vynoza.app`,
+        disabled: Boolean(authDisabledByUid.get(uid)),
+      }));
+      return new Response(JSON.stringify({ users }), { status: 200 });
+    }
+    if (target.includes("/accounts:update")) {
+      const reqBody = JSON.parse(String(init.body || "{}"));
+      authDisabledByUid.set(reqBody.localId, Boolean(reqBody.disableUser));
+      return new Response(JSON.stringify({ localId: reqBody.localId, disabled: Boolean(reqBody.disableUser) }), { status: 200 });
+    }
+    if (target.includes("/documents:runQuery")) {
+      const reqBody = JSON.parse(String(init.body || "{}"));
+      const colId = reqBody?.structuredQuery?.from?.[0]?.collectionId;
+      if (colId === "user_reports") {
+        const filterField = reqBody?.structuredQuery?.where?.fieldFilter?.field?.fieldPath;
+        const filterValue = reqBody?.structuredQuery?.where?.fieldFilter?.value?.stringValue;
+        const matched = Array.from(reportDocs.values()).filter((d) =>
+          !filterField ? true : d.fields?.[filterField]?.stringValue === filterValue
+        );
+        return new Response(JSON.stringify(matched.map((document) => ({ document }))), { status: 200 });
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    }
+
+    const sessionDocMatch = target.match(/\/documents\/users\/([^/]+)\/sessions\/([^/?]+)/);
+    if (sessionDocMatch) {
+      const [, uid, sid] = sessionDocMatch;
+      const map = sessionsByUid.get(uid) || new Map();
+      if (method === "PATCH") {
+        const patchBody = JSON.parse(String(init.body || "{}"));
+        const existing = map.get(sid) || { name: `${docBase}/users/${uid}/sessions/${sid}`, fields: {} };
+        const updated = { ...existing, fields: { ...existing.fields, ...patchBody.fields } };
+        map.set(sid, updated);
+        sessionsByUid.set(uid, map);
+        return new Response(JSON.stringify(updated), { status: 200 });
+      }
+      const doc = map.get(sid);
+      return doc
+        ? new Response(JSON.stringify(doc), { status: 200 })
+        : new Response(JSON.stringify({ error: { status: "NOT_FOUND" } }), { status: 404 });
+    }
+    const sessionListMatch = target.match(/\/documents\/users\/([^/]+)\/sessions(\?|$)/);
+    if (sessionListMatch) {
+      const map = sessionsByUid.get(sessionListMatch[1]) || new Map();
+      return new Response(JSON.stringify({ documents: Array.from(map.values()) }), { status: 200 });
+    }
+
+    const repMatch = target.match(/\/documents\/user_reports\/([^/?]+)/);
+    if (repMatch) {
+      const rid = decodeURIComponent(repMatch[1]);
+      if (method === "PATCH") {
+        const patchBody = JSON.parse(String(init.body || "{}"));
+        if (target.includes("currentDocument.exists=false") && reportDocs.has(rid)) {
+          return new Response(JSON.stringify({ error: { status: "ALREADY_EXISTS" } }), { status: 409 });
+        }
+        const existing = reportDocs.get(rid) || { name: `${docBase}/user_reports/${rid}`, fields: {} };
+        const updated = { ...existing, fields: { ...existing.fields, ...patchBody.fields } };
+        reportDocs.set(rid, updated);
+        return new Response(JSON.stringify(updated), { status: 200 });
+      }
+      const doc = reportDocs.get(rid);
+      return doc
+        ? new Response(JSON.stringify(doc), { status: 200 })
+        : new Response(JSON.stringify({ error: { status: "NOT_FOUND" } }), { status: 404 });
+    }
+    if (target.includes("/documents/user_reports?")) {
+      return new Response(JSON.stringify({ documents: Array.from(reportDocs.values()) }), { status: 200 });
+    }
+
+    const auditMatch = target.match(/\/documents\/admin_audit_logs\/([^/?]+)/);
+    if (auditMatch) {
+      const aid = decodeURIComponent(auditMatch[1]);
+      if (method === "PATCH") {
+        const patchBody = JSON.parse(String(init.body || "{}"));
+        const updated = { name: `${docBase}/admin_audit_logs/${aid}`, fields: patchBody.fields };
+        auditLogs.set(aid, updated);
+        return new Response(JSON.stringify(updated), { status: 200 });
+      }
+    }
+
+    const statusMatch = target.match(/\/documents\/admin_user_status\/([^/?]+)/);
+    if (statusMatch) {
+      const uid = decodeURIComponent(statusMatch[1]);
+      if (method === "PATCH") {
+        const patchBody = JSON.parse(String(init.body || "{}"));
+        const existing = statusDocs.get(uid) || { name: `${docBase}/admin_user_status/${uid}`, fields: {} };
+        const updated = { ...existing, fields: { ...existing.fields, ...patchBody.fields } };
+        statusDocs.set(uid, updated);
+        return new Response(JSON.stringify(updated), { status: 200 });
+      }
+    }
+    if (target.includes("/documents/admin_user_status?")) {
+      return new Response(JSON.stringify({ documents: Array.from(statusDocs.values()) }), { status: 200 });
+    }
+
+    const vidMatch = target.match(/\/documents\/videos\/([^/?]+)/);
+    if (vidMatch) {
+      const vid = decodeURIComponent(vidMatch[1]);
+      if (method === "PATCH") {
+        const patchBody = JSON.parse(String(init.body || "{}"));
+        const existing = videoDocs.get(vid);
+        if (!existing) return new Response(JSON.stringify({ error: { status: "NOT_FOUND" } }), { status: 404 });
+        const updated = { ...existing, fields: { ...existing.fields, ...patchBody.fields } };
+        videoDocs.set(vid, updated);
+        return new Response(JSON.stringify(updated), { status: 200 });
+      }
+      const doc = videoDocs.get(vid);
+      return doc
+        ? new Response(JSON.stringify(doc), { status: 200 })
+        : new Response(JSON.stringify({ error: { status: "NOT_FOUND" } }), { status: 404 });
+    }
+    if (target.includes("/documents/videos?")) {
+      return new Response(JSON.stringify({ documents: Array.from(videoDocs.values()) }), { status: 200 });
+    }
+
+    const pubMatch = target.match(/\/documents\/users_public\/([^/?]+)/);
+    if (pubMatch) {
+      const doc = publicDocs.get(decodeURIComponent(pubMatch[1]));
+      return doc
+        ? new Response(JSON.stringify(doc), { status: 200 })
+        : new Response(JSON.stringify({ error: { status: "NOT_FOUND" } }), { status: 404 });
+    }
+    if (target.includes("/documents/users_public?")) {
+      return new Response(JSON.stringify({ documents: Array.from(publicDocs.values()) }), { status: 200 });
+    }
+
+    return new Response(JSON.stringify({ error: { status: "NOT_FOUND" } }), { status: 404 });
+  };
+
+  const env = {
+    FIREBASE_PROJECT_ID: PROJECT_ID,
+    FIRESTORE_DATABASE_ID: DATABASE_ID,
+    FIREBASE_SERVICE_ACCOUNT_EMAIL: "vynoza-push-worker@gen-lang-client-0304923032.iam.gserviceaccount.com",
+    FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY: saPem,
+    LIBRARY_OWNER_UID: ownerUid,
+  };
+
+  const callRoute = (path, jwt, instId, body, customEnv = env) =>
+    handleRequest(
+      new Request(`https://vynoza-push.workers.dev${path}`, {
+        method: "POST",
+        headers: {
+          ...(jwt ? { authorization: `Bearer ${jwt}` } : {}),
+          ...(instId ? { "x-vynoza-installation-id": instId } : {}),
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(body),
+      }),
+      customEnv,
+      { fetchImpl: mockFetch, nowMs: () => nowMs }
+    );
+
+  // 1. Missing auth -> 401
+  assert.equal((await callRoute("/reports/submit", null, null, { targetType: "user", targetUserId: targetUid, reason: "Spam" })).status, 401);
+
+  // 2. Self-report -> 400
+  assert.equal((await callRoute("/reports/submit", reporterJwt, "inst_rep_mod", { targetType: "user", targetUserId: reporterUid, reason: "Spam" })).status, 400);
+
+  // 3. Invalid reason -> 400
+  assert.equal((await callRoute("/reports/submit", reporterJwt, "inst_rep_mod", { targetType: "user", targetUserId: targetUid, reason: "Not a valid reason" })).status, 400);
+
+  // 4. Target missing -> 404
+  assert.equal((await callRoute("/reports/submit", reporterJwt, "inst_rep_mod", { targetType: "video", targetVideoId: "missing_vid_99", reason: "Spam" })).status, 404);
+
+  // 5. Valid video report -> 201 with server-generated rep_ ID
+  const submitRes = await callRoute("/reports/submit", reporterJwt, "inst_rep_mod", {
+    targetType: "video",
+    targetVideoId: "vid_target_1",
+    reason: "Spam",
+    details: "Repeated spam links",
+  });
+  assert.equal(submitRes.status, 201);
+  const submitBody = await submitRes.json();
+  assert.equal(submitBody.reportId.startsWith("rep_"), true);
+  const videoReportId = submitBody.reportId;
+
+  // 6. Duplicate active report -> 409
+  const dupRes = await callRoute("/reports/submit", reporterJwt, "inst_rep_mod", {
+    targetType: "video",
+    targetVideoId: "vid_target_1",
+    reason: "Spam",
+  });
+  assert.equal(dupRes.status, 409);
+
+  // 7. Rate limit (>10 within 1 hour) -> 429
+  for (let i = 0; i < 9; i += 1) {
+    reportDocs.set(`rep_seed_${i}`, {
+      name: `${docBase}/user_reports/rep_seed_${i}`,
+      fields: {
+        reportId: { stringValue: `rep_seed_${i}` },
+        targetType: { stringValue: "user" },
+        targetUserId: { stringValue: `other_user_${i}` },
+        reporterUserId: { stringValue: reporterUid },
+        reason: { stringValue: "Spam" },
+        status: { stringValue: "dismissed" },
+        createdAt: { timestampValue: new Date(nowMs - 60_000).toISOString() },
+      },
+    });
+  }
+  const rlRes = await callRoute("/reports/submit", reporterJwt, "inst_rep_mod", {
+    targetType: "user",
+    targetUserId: targetUid,
+    reason: "Harassment or bullying",
+  });
+  assert.equal(rlRes.status, 429);
+
+  // 8. Admin Moderation non-owner -> 403; missing LIBRARY_OWNER_UID -> 503
+  assert.equal((await callRoute("/admin/moderation/list", reporterJwt, "inst_rep_mod", {})).status, 403);
+  assert.equal((await callRoute("/admin/moderation/action", reporterJwt, "inst_rep_mod", { reportId: videoReportId, action: "dismiss" })).status, 403);
+  assert.equal((await callRoute("/admin/moderation/list", ownerJwt, "inst_owner_mod", {}, { ...env, LIBRARY_OWNER_UID: "" })).status, 503);
+
+  // 9. Owner lists moderation reports with accurate counts
+  const listNewRes = await callRoute("/admin/moderation/list", ownerJwt, "inst_owner_mod", { status: "new" });
+  assert.equal(listNewRes.status, 200);
+  const listNewBody = await listNewRes.json();
+  assert.equal(listNewBody.counts.new, 1);
+  assert.equal(listNewBody.counts.dismissed, 9);
+  assert.equal(listNewBody.reports.length, 1);
+  assert.equal(listNewBody.reports[0].reportId, videoReportId);
+
+  // 10. Hide video preserves previous visibility ("followers") and writes audit log
+  const hideRes = await callRoute("/admin/moderation/action", ownerJwt, "inst_owner_mod", {
+    reportId: videoReportId,
+    action: "hide_video",
+    note: "Hidden pending review",
+  });
+  assert.equal(hideRes.status, 200);
+  const hideBody = await hideRes.json();
+  assert.equal(hideBody.videoModerationHidden, true);
+  assert.equal(hideBody.status, "actioned");
+  assert.equal(videoDocs.get("vid_target_1").fields.visibility.stringValue, "private");
+  assert.equal(videoDocs.get("vid_target_1").fields.moderationHidden.booleanValue, true);
+  assert.equal(videoDocs.get("vid_target_1").fields.moderationPreviousVisibility.stringValue, "followers");
+
+  // 11. Restore video restores original "followers" visibility
+  const restoreVidRes = await callRoute("/admin/moderation/action", ownerJwt, "inst_owner_mod", {
+    reportId: videoReportId,
+    action: "restore_video",
+    note: "False positive cleared",
+  });
+  assert.equal(restoreVidRes.status, 200);
+  assert.equal((await restoreVidRes.json()).videoModerationHidden, false);
+  assert.equal(videoDocs.get("vid_target_1").fields.visibility.stringValue, "followers");
+  assert.equal(videoDocs.get("vid_target_1").fields.moderationHidden.booleanValue, false);
+
+  // 12. Restrict & restore user via moderation console + mark_reviewed + dismiss + audit logs
+  const restrictRes = await callRoute("/admin/moderation/action", ownerJwt, "inst_owner_mod", {
+    reportId: videoReportId,
+    action: "restrict_user",
+    note: "Repeat violation",
+  });
+  assert.equal(restrictRes.status, 200);
+  assert.equal(authDisabledByUid.get(targetUid), true);
+  assert.equal(statusDocs.get(targetUid).fields.status.stringValue, "restricted");
+
+  const restoreUserRes = await callRoute("/admin/moderation/action", ownerJwt, "inst_owner_mod", {
+    reportId: videoReportId,
+    action: "restore_user",
+  });
+  assert.equal(restoreUserRes.status, 200);
+  assert.equal(authDisabledByUid.get(targetUid), false);
+
+  const reviewRes = await callRoute("/admin/moderation/action", ownerJwt, "inst_owner_mod", {
+    reportId: videoReportId,
+    action: "mark_reviewed",
+  });
+  assert.equal(reviewRes.status, 200);
+  assert.equal((await reviewRes.json()).status, "reviewed");
+
+  const dismissRes = await callRoute("/admin/moderation/action", ownerJwt, "inst_owner_mod", {
+    reportId: videoReportId,
+    action: "dismiss",
+  });
+  assert.equal(dismissRes.status, 200);
+  assert.equal((await dismissRes.json()).status, "dismissed");
+
+  assert.equal(auditLogs.size, 6);
+});
+
+test("Official owner verified badge uses LIBRARY_OWNER_UID exclusively, ignores @vynoza impersonators, syncs users_public, and fails closed", async () => {
+  resetWorkerCachesForTest();
+  const { firebasePrivateKey, firebasePublicJwk, saPem } = await generateRsaTestFixtures();
+  const nowMs = 1_760_300_000_000;
+  const nowSec = Math.floor(nowMs / 1000);
+  const docBase = `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents`;
+
+  const realOwnerUid = "real_owner_uid_99";
+  const imposterUid = "imposter_vynoza_uid";
+  const viewerUid = "viewer_badge_1";
+
+  const ownerJwt = await signFirebaseJwt(firebasePrivateKey, realOwnerUid, nowSec);
+  const imposterJwt = await signFirebaseJwt(firebasePrivateKey, imposterUid, nowSec);
+  const viewerJwt = await signFirebaseJwt(firebasePrivateKey, viewerUid, nowSec);
+
+  const sessionsByUid = new Map([
+    [
+      realOwnerUid,
+      new Map([
+        [
+          "inst_owner_b",
+          {
+            name: `${docBase}/users/${realOwnerUid}/sessions/inst_owner_b`,
+            fields: {
+              userId: { stringValue: realOwnerUid },
+              revoked: { booleanValue: false },
+              expiresAt: { timestampValue: new Date(nowMs + 86_400_000).toISOString() },
+              authTimeSec: { integerValue: String(nowSec - 10) },
+            },
+          },
+        ],
+      ]),
+    ],
+    [
+      imposterUid,
+      new Map([
+        [
+          "inst_imp_b",
+          {
+            name: `${docBase}/users/${imposterUid}/sessions/inst_imp_b`,
+            fields: {
+              userId: { stringValue: imposterUid },
+              revoked: { booleanValue: false },
+              expiresAt: { timestampValue: new Date(nowMs + 86_400_000).toISOString() },
+              authTimeSec: { integerValue: String(nowSec - 10) },
+            },
+          },
+        ],
+      ]),
+    ],
+    [
+      viewerUid,
+      new Map([
+        [
+          "inst_view_b",
+          {
+            name: `${docBase}/users/${viewerUid}/sessions/inst_view_b`,
+            fields: {
+              userId: { stringValue: viewerUid },
+              revoked: { booleanValue: false },
+              expiresAt: { timestampValue: new Date(nowMs + 86_400_000).toISOString() },
+              authTimeSec: { integerValue: String(nowSec - 10) },
+            },
+          },
+        ],
+      ]),
+    ],
+  ]);
+
+  const publicDocs = new Map([
+    [
+      realOwnerUid,
+      {
+        name: `${docBase}/users_public/${realOwnerUid}`,
+        fields: {
+          userId: { stringValue: realOwnerUid },
+          username: { stringValue: "founder" },
+          displayName: { stringValue: "Platform Founder" },
+          discoverable: { booleanValue: true },
+          privateAccount: { booleanValue: false },
+          verifiedOwner: { booleanValue: false },
+        },
+      },
+    ],
+    [
+      imposterUid,
+      {
+        name: `${docBase}/users_public/${imposterUid}`,
+        fields: {
+          userId: { stringValue: imposterUid },
+          username: { stringValue: "vynoza" },
+          displayName: { stringValue: "VYNOZA Official Fake" },
+          discoverable: { booleanValue: true },
+          privateAccount: { booleanValue: false },
+          verifiedOwner: { booleanValue: true },
+        },
+      },
+    ],
+  ]);
+
+  const videoDocs = new Map([
+    [
+      "vid_owner_1",
+      {
+        name: `${docBase}/videos/vid_owner_1`,
+        fields: {
+          authorId: { stringValue: realOwnerUid },
+          authorUsername: { stringValue: "founder" },
+          caption: { stringValue: "Official launch update" },
+          visibility: { stringValue: "public" },
+          moderationHidden: { booleanValue: false },
+        },
+      },
+    ],
+    [
+      "vid_imposter_1",
+      {
+        name: `${docBase}/videos/vid_imposter_1`,
+        fields: {
+          authorId: { stringValue: imposterUid },
+          authorUsername: { stringValue: "vynoza" },
+          caption: { stringValue: "Imposter clip" },
+          visibility: { stringValue: "public" },
+          moderationHidden: { booleanValue: false },
+        },
+      },
+    ],
+  ]);
+
+  const patchedBadgeEvents = [];
+
+  const mockFetch = async (url, init = {}) => {
+    const target = String(url);
+    const method = (init.method || "GET").toUpperCase();
+
+    if (target.startsWith("https://www.googleapis.com/service_accounts/v1/jwk/")) {
+      return new Response(
+        JSON.stringify({ keys: [{ ...firebasePublicJwk, kid: "test_kid_1", use: "sig", alg: "RS256" }] }),
+        { status: 200, headers: { "cache-control": "public, max-age=3600" } }
+      );
+    }
+    if (target === "https://oauth2.googleapis.com/token") {
+      return new Response(JSON.stringify({ access_token: "oauth_badge_test", expires_in: 3600 }), { status: 200 });
+    }
+    if (target.includes("/blocked")) {
+      return target.includes("?")
+        ? new Response(JSON.stringify({ documents: [] }), { status: 200 })
+        : new Response(JSON.stringify({ error: { status: "NOT_FOUND" } }), { status: 404 });
+    }
+
+    const sessionDocMatch = target.match(/\/documents\/users\/([^/]+)\/sessions\/([^/?]+)/);
+    if (sessionDocMatch) {
+      const [, uid, sid] = sessionDocMatch;
+      const doc = sessionsByUid.get(uid)?.get(sid);
+      return doc
+        ? new Response(JSON.stringify(doc), { status: 200 })
+        : new Response(JSON.stringify({ error: { status: "NOT_FOUND" } }), { status: 404 });
+    }
+    const sessionListMatch = target.match(/\/documents\/users\/([^/]+)\/sessions(\?|$)/);
+    if (sessionListMatch) {
+      const map = sessionsByUid.get(sessionListMatch[1]) || new Map();
+      return new Response(JSON.stringify({ documents: Array.from(map.values()) }), { status: 200 });
+    }
+
+    if (target.includes(":runQuery") && method === "POST") {
+      const parsed = JSON.parse(String(init.body || "{}"));
+      const fieldFilter = parsed?.structuredQuery?.where?.fieldFilter;
+      const fieldPath = fieldFilter?.field?.fieldPath;
+      if (fieldPath === "username") {
+        const uname = fieldFilter?.value?.stringValue;
+        const found = Array.from(publicDocs.values()).find((d) => d.fields?.username?.stringValue === uname);
+        return new Response(JSON.stringify(found ? [{ document: found }] : []), { status: 200 });
+      }
+      if (fieldPath === "discoverable") {
+        return new Response(
+          JSON.stringify(Array.from(publicDocs.values()).map((document) => ({ document }))),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    }
+
+    const pubMatch = target.match(/\/documents\/users_public\/([^/?]+)/);
+    if (pubMatch) {
+      const uid = decodeURIComponent(pubMatch[1]);
+      if (method === "PATCH") {
+        const patchBody = JSON.parse(String(init.body || "{}"));
+        const existing = publicDocs.get(uid);
+        if (!existing) return new Response(JSON.stringify({ error: { status: "NOT_FOUND" } }), { status: 404 });
+        const nextVerified = patchBody.fields?.verifiedOwner?.booleanValue;
+        patchedBadgeEvents.push({ uid, verifiedOwner: nextVerified, url: target });
+        const updated = {
+          ...existing,
+          fields: { ...existing.fields, ...patchBody.fields },
+        };
+        publicDocs.set(uid, updated);
+        return new Response(JSON.stringify(updated), { status: 200 });
+      }
+      const doc = publicDocs.get(uid);
+      return doc
+        ? new Response(JSON.stringify(doc), { status: 200 })
+        : new Response(JSON.stringify({ error: { status: "NOT_FOUND" } }), { status: 404 });
+    }
+
+    const vidMatch = target.match(/\/documents\/videos\/([^/?]+)/);
+    if (vidMatch) {
+      const doc = videoDocs.get(decodeURIComponent(vidMatch[1]));
+      return doc
+        ? new Response(JSON.stringify(doc), { status: 200 })
+        : new Response(JSON.stringify({ error: { status: "NOT_FOUND" } }), { status: 404 });
+    }
+
+    return new Response(JSON.stringify({ error: { status: "NOT_FOUND" } }), { status: 404 });
+  };
+
+  const env = {
+    FIREBASE_PROJECT_ID: PROJECT_ID,
+    FIRESTORE_DATABASE_ID: DATABASE_ID,
+    FIREBASE_SERVICE_ACCOUNT_EMAIL: "vynoza-push-worker@gen-lang-client-0304923032.iam.gserviceaccount.com",
+    FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY: saPem,
+    LIBRARY_OWNER_UID: realOwnerUid,
+  };
+
+  const getPage = (path, customEnv = env) =>
+    handleRequest(new Request(`https://vynoza-push.workers.dev${path}`, { method: "GET" }), customEnv, {
+      fetchImpl: mockFetch,
+      nowMs: () => nowMs,
+    });
+
+  const postJson = (path, jwt, instId, body, customEnv = env) =>
+    handleRequest(
+      new Request(`https://vynoza-push.workers.dev${path}`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${jwt}`,
+          "x-vynoza-installation-id": instId,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(body),
+      }),
+      customEnv,
+      { fetchImpl: mockFetch, nowMs: () => nowMs }
+    );
+
+  // 1. Share landing pages: real owner gets badge right beside @founder even when doc had verifiedOwner=false
+  const ownerProfileHtml = await (await getPage(`/u/${realOwnerUid}`)).text();
+  assert.equal(ownerProfileHtml.includes('aria-label="Verified VYNOZA owner"'), true);
+  assert.equal(ownerProfileHtml.includes("#1D9BF0"), true);
+  assert.equal(ownerProfileHtml.includes("@founder"), true);
+
+  const ownerVideoHtml = await (await getPage("/v/vid_owner_1")).text();
+  assert.equal(ownerVideoHtml.includes('aria-label="Verified VYNOZA owner"'), true);
+  assert.equal(ownerVideoHtml.includes("#1D9BF0"), true);
+  const handleIdx = ownerVideoHtml.indexOf("<span>@founder</span>");
+  const badgeIdx = ownerVideoHtml.indexOf('aria-label="Verified VYNOZA owner"', handleIdx);
+  const suffixIdx = ownerVideoHtml.indexOf("on VYNOZA", badgeIdx);
+  assert.equal(handleIdx > -1 && badgeIdx > handleIdx && suffixIdx > badgeIdx, true);
+
+  // 2. @vynoza imposter does NOT receive badge even with spoofed verifiedOwner=true in Firestore
+  const impProfileHtml = await (await getPage(`/u/${imposterUid}`)).text();
+  assert.equal(impProfileHtml.includes('class="verified-badge"'), false);
+  assert.equal(impProfileHtml.includes("#1D9BF0"), false);
+
+  const impVideoHtml = await (await getPage("/v/vid_imposter_1")).text();
+  assert.equal(impVideoHtml.includes('class="verified-badge"'), false);
+  assert.equal(impVideoHtml.includes("#1D9BF0"), false);
+
+  // 3. Discover creators returns server-computed verifiedOwner and syncs mismatched Firestore docs
+  const discoverRes = await postJson("/discover/creators", viewerJwt, "inst_view_b", {});
+  assert.equal(discoverRes.status, 200);
+  const discoverCreators = (await discoverRes.json()).creators;
+  const founderItem = discoverCreators.find((c) => c.userId === realOwnerUid);
+  const imposterItem = discoverCreators.find((c) => c.userId === imposterUid);
+  assert.equal(founderItem.verifiedOwner, true);
+  assert.equal(imposterItem.verifiedOwner, false);
+  assert.equal(publicDocs.get(realOwnerUid).fields.verifiedOwner.booleanValue, true);
+  assert.equal(publicDocs.get(imposterUid).fields.verifiedOwner.booleanValue, false);
+  assert.equal(
+    patchedBadgeEvents.some((e) => e.uid === realOwnerUid && e.verifiedOwner === true),
+    true
+  );
+  assert.equal(
+    patchedBadgeEvents.some((e) => e.uid === imposterUid && e.verifiedOwner === false),
+    true
+  );
+
+  // 4. Discover username lookup mirrors exact trusted check
+  const founderLookup = await (await postJson("/discover/username", viewerJwt, "inst_view_b", { username: "@founder" })).json();
+  assert.equal(founderLookup.creator.verifiedOwner, true);
+  const imposterLookup = await (await postJson("/discover/username", viewerJwt, "inst_view_b", { username: "@vynoza" })).json();
+  assert.equal(imposterLookup.creator.verifiedOwner, false);
+
+  // 5. /music/admin/status stamps verifiedOwner=true for owner and denies non-owner
+  publicDocs.get(realOwnerUid).fields.verifiedOwner = { booleanValue: false };
+  const adminStatusOwner = await postJson("/music/admin/status", ownerJwt, "inst_owner_b", {});
+  assert.equal(adminStatusOwner.status, 200);
+  assert.equal(publicDocs.get(realOwnerUid).fields.verifiedOwner.booleanValue, true);
+
+  publicDocs.get(imposterUid).fields.verifiedOwner = { booleanValue: false };
+  const adminStatusImp = await postJson("/music/admin/status", imposterJwt, "inst_imp_b", {});
+  assert.equal(adminStatusImp.status, 200);
+  assert.equal((await adminStatusImp.json()).isOwner, false);
+  assert.equal(publicDocs.get(imposterUid).fields.verifiedOwner.booleanValue, false);
+
+  // 6. Fail-closed when LIBRARY_OWNER_UID is empty
+  const noOwnerEnv = { ...env, LIBRARY_OWNER_UID: "" };
+  const noOwnerProfileHtml = await (await getPage(`/u/${realOwnerUid}`, noOwnerEnv)).text();
+  assert.equal(noOwnerProfileHtml.includes('class="verified-badge"'), false);
+  assert.equal(noOwnerProfileHtml.includes("#1D9BF0"), false);
+
+  const noOwnerDiscover = await (await postJson("/discover/creators", viewerJwt, "inst_view_b", {}, noOwnerEnv)).json();
+  assert.equal(noOwnerDiscover.creators.every((c) => c.verifiedOwner === false), true);
+});
+
+test("Smart App Updater diagnostics: auth, allowlisted report validation, rate limiting, and owner-only access", async () => {
+  const nowMs = Date.parse("2026-12-20T12:00:00Z");
+  const nowSec = Math.floor(nowMs / 1000);
+  const ownerUid = "owner_upd_diag_1";
+  const userUid = "user_upd_diag_2";
+
+  const { privateKey: fbPriv, publicKey: fbPub } = await crypto.subtle.generateKey(
+    { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
+    true,
+    ["sign", "verify"]
+  );
+  const fbJwk = await crypto.subtle.exportKey("jwk", fbPub);
+  const { privateKey: saPriv } = await crypto.subtle.generateKey(
+    { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
+    true,
+    ["sign", "verify"]
+  );
+  const saPkcs8 = await crypto.subtle.exportKey("pkcs8", saPriv);
+  const saPem = [
+    "-----BEGIN PRIVATE KEY-----",
+    ...Buffer.from(saPkcs8).toString("base64").match(/.{1,64}/g),
+    "-----END PRIVATE KEY-----",
+  ].join("\n");
+
+  const signJwt = async (uid) => {
+    const toBase64Url = (buf) => Buffer.from(buf).toString("base64url");
+    const header = toBase64Url(JSON.stringify({ alg: "RS256", typ: "JWT", kid: "upd_kid" }));
+    const payload = toBase64Url(JSON.stringify({
+      iss: `https://securetoken.google.com/${PROJECT_ID}`,
+      aud: PROJECT_ID,
+      sub: uid,
+      user_id: uid,
+      iat: nowSec - 60,
+      exp: nowSec + 3600,
+      auth_time: nowSec - 60,
+    }));
+    const input = new TextEncoder().encode(`${header}.${payload}`);
+    const sig = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", fbPriv, input);
+    return `${header}.${payload}.${toBase64Url(new Uint8Array(sig))}`;
+  };
+
+  const ownerJwt = await signJwt(ownerUid);
+  const userJwt = await signJwt(userUid);
+
+  const sessions = new Map([
+    [ownerUid, new Map([["inst_owner_u", { name: `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/users/${ownerUid}/sessions/inst_owner_u`, fields: { userId: { stringValue: ownerUid }, installationId: { stringValue: "inst_owner_u" }, revoked: { booleanValue: false }, authTimeSec: { integerValue: String(nowSec - 60) }, expiresAt: { timestampValue: new Date(nowMs + 86_400_000).toISOString() } } }]])],
+    [userUid, new Map([["inst_user_u", { name: `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/users/${userUid}/sessions/inst_user_u`, fields: { userId: { stringValue: userUid }, installationId: { stringValue: "inst_user_u" }, revoked: { booleanValue: false }, authTimeSec: { integerValue: String(nowSec - 60) }, expiresAt: { timestampValue: new Date(nowMs + 86_400_000).toISOString() } } }]])],
+  ]);
+
+  const updateReports = new Map();
+  let telemetrySummary = null;
+  const auditLogs = [];
+
+  const mockFetch = async (url, init = {}) => {
+    const target = String(url);
+    const method = (init.method || "GET").toUpperCase();
+
+    if (target.startsWith("https://www.googleapis.com/service_accounts/v1/jwk/")) {
+      return new Response(JSON.stringify({ keys: [{ ...fbJwk, kid: "upd_kid", use: "sig", alg: "RS256" }] }), { status: 200 });
+    }
+    if (target === "https://oauth2.googleapis.com/token") {
+      return new Response(JSON.stringify({ access_token: "oauth_upd_test", expires_in: 3600 }), { status: 200 });
+    }
+
+    const sessionDocMatch = target.match(/\/documents\/users\/([^/]+)\/sessions\/([^/?]+)/);
+    if (sessionDocMatch) {
+      const [, uid, sid] = sessionDocMatch;
+      const doc = sessions.get(uid)?.get(decodeURIComponent(sid));
+      return doc
+        ? new Response(JSON.stringify(doc), { status: 200 })
+        : new Response(JSON.stringify({ error: { status: "NOT_FOUND" } }), { status: 404 });
+    }
+    const sessionListMatch = target.match(/\/documents\/users\/([^/]+)\/sessions(\?|$)/);
+    if (sessionListMatch) {
+      const map = sessions.get(sessionListMatch[1]) || new Map();
+      return new Response(JSON.stringify({ documents: Array.from(map.values()) }), { status: 200 });
+    }
+
+    if (target.includes(":runQuery") && method === "POST") {
+      const parsed = JSON.parse(String(init.body || "{}"));
+      const col = parsed?.structuredQuery?.from?.[0]?.collectionId;
+      if (col === "update_error_reports") {
+        const uid = parsed?.structuredQuery?.where?.fieldFilter?.value?.stringValue;
+        const rows = Array.from(updateReports.values())
+          .filter((d) => d.fields?.reporterUserId?.stringValue === uid)
+          .map((document) => ({ document }));
+        return new Response(JSON.stringify(rows), { status: 200 });
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    }
+
+    if (target.includes("/documents/update_telemetry_counters/summary")) {
+      if (method === "PATCH") {
+        const body = JSON.parse(String(init.body || "{}"));
+        telemetrySummary = {
+          name: `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/update_telemetry_counters/summary`,
+          fields: { ...(telemetrySummary?.fields || {}), ...body.fields },
+        };
+        return new Response(JSON.stringify(telemetrySummary), { status: 200 });
+      }
+      return telemetrySummary
+        ? new Response(JSON.stringify(telemetrySummary), { status: 200 })
+        : new Response(JSON.stringify({ error: { status: "NOT_FOUND" } }), { status: 404 });
+    }
+
+    const repListMatch = target.match(/\/documents\/update_error_reports(\?|$)/);
+    if (repListMatch && method === "GET") {
+      return new Response(JSON.stringify({ documents: Array.from(updateReports.values()) }), { status: 200 });
+    }
+
+    const repCreateMatch = target.match(/\/documents\/update_error_reports\?documentId=([^&]+)/);
+    if (repCreateMatch && method === "POST") {
+      const id = decodeURIComponent(repCreateMatch[1]);
+      const body = JSON.parse(String(init.body || "{}"));
+      const doc = { name: `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/update_error_reports/${id}`, fields: body.fields };
+      updateReports.set(id, doc);
+      return new Response(JSON.stringify(doc), { status: 200 });
+    }
+
+    const repDocMatch = target.match(/\/documents\/update_error_reports\/([^/?]+)/);
+    if (repDocMatch) {
+      const id = decodeURIComponent(repDocMatch[1]);
+      if (method === "PATCH") {
+        const body = JSON.parse(String(init.body || "{}"));
+        const existing = updateReports.get(id);
+        if (!existing) {
+          if (target.includes("currentDocument.exists=false")) {
+            const doc = { name: `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/update_error_reports/${id}`, fields: body.fields };
+            updateReports.set(id, doc);
+            return new Response(JSON.stringify(doc), { status: 200 });
+          }
+          return new Response(JSON.stringify({ error: { status: "NOT_FOUND" } }), { status: 404 });
+        }
+        const updated = { ...existing, fields: { ...existing.fields, ...body.fields } };
+        updateReports.set(id, updated);
+        return new Response(JSON.stringify(updated), { status: 200 });
+      }
+      const existing = updateReports.get(id);
+      return existing
+        ? new Response(JSON.stringify(existing), { status: 200 })
+        : new Response(JSON.stringify({ error: { status: "NOT_FOUND" } }), { status: 404 });
+    }
+
+    if (target.includes("/documents/admin_audit_logs/") && method === "PATCH") {
+      const body = JSON.parse(String(init.body || "{}"));
+      auditLogs.push(body.fields);
+      return new Response(JSON.stringify({ fields: body.fields }), { status: 200 });
+    }
+
+    return new Response(JSON.stringify({ error: { status: "NOT_FOUND" } }), { status: 404 });
+  };
+
+  const env = {
+    FIREBASE_PROJECT_ID: PROJECT_ID,
+    FIRESTORE_DATABASE_ID: DATABASE_ID,
+    FIREBASE_SERVICE_ACCOUNT_EMAIL: "vynoza-push-worker@gen-lang-client-0304923032.iam.gserviceaccount.com",
+    FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY: saPem,
+    LIBRARY_OWNER_UID: ownerUid,
+  };
+
+  const postJson = (path, jwt, instId, body, customEnv = env) =>
+    handleRequest(
+      new Request(`https://vynoza-push.workers.dev${path}`, {
+        method: "POST",
+        headers: {
+          ...(jwt ? { authorization: `Bearer ${jwt}` } : {}),
+          ...(instId ? { "x-vynoza-installation-id": instId } : {}),
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(body),
+      }),
+      customEnv,
+      { fetchImpl: mockFetch, nowMs: () => nowMs }
+    );
+
+  const validReportPayload = {
+    appVersionName: "1.0.16",
+    appVersionCode: 17,
+    androidVersion: "11",
+    androidSdkInt: 30,
+    deviceManufacturer: "Samsung",
+    deviceModel: "SM-A525F",
+    errorCategory: "certificate_tls",
+    downloadStage: "download_apk",
+    targetVersionName: "1.0.17",
+    targetVersionCode: 18,
+    timestampMs: nowMs,
+    userDescription: "Stopped with certificate error on Wi-Fi.",
+  };
+
+  assert.equal((await postJson("/updates/diagnostics/event", null, null, { eventType: "attempt" })).status, 401);
+  assert.equal((await postJson("/updates/diagnostics/report", null, null, validReportPayload)).status, 401);
+
+  const evt1 = await postJson("/updates/diagnostics/event", userJwt, "inst_user_u", { eventType: "attempt" });
+  assert.equal(evt1.status, 200);
+  const evt2 = await postJson("/updates/diagnostics/event", userJwt, "inst_user_u", { eventType: "download_success" });
+  assert.equal(evt2.status, 200);
+  assert.equal((await evt2.json()).successfulDownloads, 1);
+
+  assert.equal(
+    (await postJson("/updates/diagnostics/report", userJwt, "inst_user_u", { ...validReportPayload, password: "secret" })).status,
+    400
+  );
+  assert.equal(
+    (await postJson("/updates/diagnostics/report", userJwt, "inst_user_u", { ...validReportPayload, errorCategory: "hack" })).status,
+    400
+  );
+
+  const createRes = await postJson("/updates/diagnostics/report", userJwt, "inst_user_u", validReportPayload);
+  assert.equal(createRes.status, 201);
+  const created = await createRes.json();
+  assert.equal(created.status, "new");
+
+  assert.equal((await postJson("/admin/updates/diagnostics/list", userJwt, "inst_user_u", { status: "all" })).status, 403);
+  assert.equal(
+    (await postJson("/admin/updates/diagnostics/action", userJwt, "inst_user_u", { reportId: created.reportId, status: "resolved" })).status,
+    403
+  );
+  assert.equal(
+    (await postJson("/admin/updates/diagnostics/list", ownerJwt, "inst_owner_u", { status: "all" }, { ...env, LIBRARY_OWNER_UID: "" })).status,
+    503
+  );
+
+  const listRes = await postJson("/admin/updates/diagnostics/list", ownerJwt, "inst_owner_u", { status: "all" });
+  assert.equal(listRes.status, 200);
+  const listBody = await listRes.json();
+  assert.equal(listBody.summary.totalAttempts, 1);
+  assert.equal(listBody.summary.successfulDownloads, 1);
+  assert.equal(listBody.summary.counts.new, 1);
+  assert.equal(listBody.reports.length, 1);
+  assert.equal(listBody.reports[0].errorCategory, "certificate_tls");
+  assert.equal("reporterUserId" in listBody.reports[0], false);
+
+  const invRes = await postJson("/admin/updates/diagnostics/action", ownerJwt, "inst_owner_u", {
+    reportId: created.reportId,
+    status: "investigating",
+    note: "Checking Sectigo root compatibility",
+  });
+  assert.equal(invRes.status, 200);
+  const resRes = await postJson("/admin/updates/diagnostics/action", ownerJwt, "inst_owner_u", {
+    reportId: created.reportId,
+    status: "resolved",
+    note: "Fixed in next build",
+  });
+  assert.equal(resRes.status, 200);
+  assert.equal(auditLogs.length >= 2, true);
+
+  for (let i = 0; i < 9; i++) {
+    const r = await postJson("/updates/diagnostics/report", userJwt, "inst_user_u", validReportPayload);
+    assert.equal(r.status, 201);
+  }
+  const rateLimitedRes = await postJson("/updates/diagnostics/report", userJwt, "inst_user_u", validReportPayload);
+  assert.equal(rateLimitedRes.status, 429);
+});
+
+test("Worker enforces direct messaging privacy, message requests, blocks, receipts, rate limits, and DM push suppression/dedup", async () => {
+  resetWorkerCachesForTest();
+  const fixtures = await generateRsaTestFixtures();
+  const db = createInMemoryD1();
+  let nowMs = 1_700_200_000_000;
+  const nowSec = Math.floor(nowMs / 1000);
+  const authTimeSec = nowSec - 20;
+
+  const docs = new Map();
+  const fcmSentPayloads = [];
+  const docKey = (path) => path.replace(/^\/+/, "");
+
+  const setDoc = (path, fields) => {
+    docs.set(docKey(path), {
+      name: `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/${docKey(path)}`,
+      fields,
+    });
+  };
+
+  for (const [uid, inst] of [
+    ["alice", "inst_alice"],
+    ["bob", "inst_bob"],
+    ["cara", "inst_cara"],
+    ["dave", "inst_dave"],
+  ]) {
+    setDoc(`users/${uid}/sessions/${inst}`, {
+      installationId: { stringValue: inst },
+      userId: { stringValue: uid },
+      revoked: { booleanValue: false },
+      createdAt: { timestampValue: new Date(nowMs - 10_000).toISOString() },
+      lastActiveAt: { timestampValue: new Date(nowMs - 5_000).toISOString() },
+      expiresAt: { timestampValue: new Date(nowMs + 86_400_000).toISOString() },
+      authTimeSec: { integerValue: String(authTimeSec) },
+    });
+  }
+
+  setDoc("users_public/alice", {
+    userId: { stringValue: "alice" },
+    username: { stringValue: "alice_v" },
+    displayName: { stringValue: "Alice V" },
+    messagePrivacy: { stringValue: "everyone" },
+    accountStatus: { stringValue: "active" },
+  });
+  setDoc("users_public/bob", {
+    userId: { stringValue: "bob" },
+    username: { stringValue: "bob_v" },
+    displayName: { stringValue: "Bob V" },
+    messagePrivacy: { stringValue: "everyone" },
+    accountStatus: { stringValue: "active" },
+  });
+  setDoc("users_public/cara", {
+    userId: { stringValue: "cara" },
+    username: { stringValue: "cara_v" },
+    displayName: { stringValue: "Cara V" },
+    messagePrivacy: { stringValue: "following" },
+    accountStatus: { stringValue: "active" },
+  });
+  setDoc("users_public/dave", {
+    userId: { stringValue: "dave" },
+    username: { stringValue: "dave_v" },
+    displayName: { stringValue: "Dave V" },
+    messagePrivacy: { stringValue: "nobody" },
+    accountStatus: { stringValue: "active" },
+  });
+
+  // Bob follows Alice -> Alice messages Bob directly into "messages"
+  setDoc("users/bob/following/alice", {
+    targetUserId: { stringValue: "alice" },
+    followerId: { stringValue: "bob" },
+  });
+
+  const mockFetch = async (url, init = {}) => {
+    const target = String(url);
+    const method = (init.method || "GET").toUpperCase();
+
+    if (target.includes("securetoken@system.gserviceaccount.com")) {
+      return new Response(JSON.stringify({ keys: [fixtures.firebasePublicJwk] }), {
+        status: 200,
+        headers: { "cache-control": "public, max-age=3600" },
+      });
+    }
+    if (target === "https://oauth2.googleapis.com/token") {
+      return new Response(JSON.stringify({ access_token: "sa_tok_dm", expires_in: 3600 }), { status: 200 });
+    }
+    if (target.includes("/messages:send")) {
+      const payload = JSON.parse(String(init.body || "{}"));
+      fcmSentPayloads.push(payload.message);
+      return new Response(JSON.stringify({ name: "projects/test/messages/dm_push" }), { status: 200 });
+    }
+
+    const prefix = `/databases/${DATABASE_ID}/documents/`;
+    const idx = target.indexOf(prefix);
+    if (idx !== -1) {
+      const pathAndQuery = target.slice(idx + prefix.length);
+      const [rawPath, queryStr = ""] = pathAndQuery.split("?");
+
+      if (method === "GET" && rawPath.endsWith("/fcm_tokens")) {
+        const uid = rawPath.split("/")[1];
+        return new Response(
+          JSON.stringify({
+            documents: [
+              {
+                name: `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/users/${uid}/fcm_tokens/inst_main`,
+                fields: { token: { stringValue: `${uid}_fcm_token_abcdef123456` } },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+
+      if (method === "GET") {
+        const found = docs.get(rawPath);
+        return found ? new Response(JSON.stringify(found), { status: 200 }) : new Response("Not found", { status: 404 });
+      }
+
+      if (method === "POST" && queryStr.includes("documentId=")) {
+        const docId = decodeURIComponent(new URLSearchParams(queryStr).get("documentId") || "");
+        const fullPath = `${rawPath}/${docId}`;
+        if (docs.has(fullPath)) {
+          return new Response(JSON.stringify({ error: { status: "ALREADY_EXISTS" } }), { status: 409 });
+        }
+        const body = JSON.parse(String(init.body || "{}"));
+        const created = {
+          name: `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/${fullPath}`,
+          fields: body.fields || {},
+        };
+        docs.set(fullPath, created);
+        return new Response(JSON.stringify(created), { status: 200 });
+      }
+
+      if (method === "PATCH") {
+        const body = JSON.parse(String(init.body || "{}"));
+        const existing = docs.get(rawPath);
+        if (!existing && queryStr.includes("currentDocument.exists=false")) {
+          const created = {
+            name: `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/${rawPath}`,
+            fields: body.fields || {},
+          };
+          docs.set(rawPath, created);
+          return new Response(JSON.stringify(created), { status: 200 });
+        }
+        if (!existing && queryStr.includes("currentDocument.exists=false") === false) {
+          const created = {
+            name: `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/${rawPath}`,
+            fields: body.fields || {},
+          };
+          docs.set(rawPath, created);
+          return new Response(JSON.stringify(created), { status: 200 });
+        }
+        if (existing && queryStr.includes("currentDocument.exists=false")) {
+          return new Response(JSON.stringify({ error: { status: "ALREADY_EXISTS" } }), { status: 409 });
+        }
+        const merged = {
+          name: `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/${rawPath}`,
+          fields: { ...(existing?.fields || {}), ...(body.fields || {}) },
+        };
+        docs.set(rawPath, merged);
+        return new Response(JSON.stringify(merged), { status: 200 });
+      }
+
+      if (method === "DELETE") {
+        docs.delete(rawPath);
+        return new Response("", { status: 200 });
+      }
+    }
+    return new Response("Not found", { status: 404 });
+  };
+
+  const env = {
+    FIREBASE_PROJECT_ID: PROJECT_ID,
+    FIRESTORE_DATABASE_ID: DATABASE_ID,
+    FIREBASE_SERVICE_ACCOUNT_EMAIL: "worker@test.iam.gserviceaccount.com",
+    FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY: fixtures.saPem,
+    MESSAGE_RATE_LIMIT_PER_MINUTE: "4",
+    DB: db,
+  };
+
+  const aliceJwt = await signFirebaseJwt(fixtures.firebasePrivateKey, "alice", nowSec, 3600, authTimeSec);
+  const bobJwt = await signFirebaseJwt(fixtures.firebasePrivateKey, "bob", nowSec, 3600, authTimeSec);
+  const caraJwt = await signFirebaseJwt(fixtures.firebasePrivateKey, "cara", nowSec, 3600, authTimeSec);
+
+  const postDm = (path, jwt, instId, body) =>
+    handleRequest(
+      new Request(`https://worker.test${path}`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${jwt}`,
+          "x-vynoza-installation-id": instId,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(body),
+      }),
+      env,
+      { fetchImpl: mockFetch, nowMs: () => nowMs }
+    );
+
+  // 1. Bob does NOT follow Cara? Wait: Alice DOES NOT appear in Alice's following, and Bob does not follow Alice?
+  // Wait: Bob follows Alice, so Alice -> Bob enters "messages"; Bob -> Alice enters "requests" because Alice doesn't follow Bob.
+  const openAliceToBob = await postDm("/messages/open", aliceJwt, "inst_alice", { targetUserId: "bob" });
+  assert.equal(openAliceToBob.status, 200);
+  const openBody1 = await openAliceToBob.json();
+  assert.equal(openBody1.conversation.conversationId, "dm_alice__bob");
+  assert.equal(openBody1.conversation.folderByUser.bob, "messages");
+
+  // Bob opens conversation with Alice -> Alice doesn't follow Bob, so recipient folder starts in "requests" if fresh;
+  // Let's test Bob -> Cara (privacy: following) fails when Cara doesn't follow Bob
+  const bobToCaraFail = await postDm("/messages/open", bobJwt, "inst_bob", { targetUserId: "cara" });
+  assert.equal(bobToCaraFail.status, 403);
+  assert.equal((await bobToCaraFail.json()).code, "recipient_messages_following_only");
+
+  // Alice -> Dave (privacy: nobody) fails
+  const aliceToDaveFail = await postDm("/messages/send", aliceJwt, "inst_alice", {
+    recipientId: "dave",
+    text: "Hello Dave",
+  });
+  assert.equal(aliceToDaveFail.status, 403);
+  assert.equal((await aliceToDaveFail.json()).code, "recipient_messages_nobody");
+
+  // Cara follows Bob -> Bob -> Cara opens and sends into "messages", triggers push
+  setDoc("users/cara/following/bob", { targetUserId: { stringValue: "bob" }, followerId: { stringValue: "cara" } });
+  const bobSendCara = await postDm("/messages/send", bobJwt, "inst_bob", {
+    recipientId: "cara",
+    text: "Hey Cara!",
+    messageId: "msg_bob_cara_1",
+  });
+  assert.equal(bobSendCara.status, 201);
+  const bobSendCaraBody = await bobSendCara.json();
+  assert.equal(bobSendCaraBody.recipientFolder, "messages");
+  assert.equal(bobSendCaraBody.push.sent, 1);
+  assert.equal(fcmSentPayloads[0].data.type, "message");
+  assert.equal(fcmSentPayloads[0].data.conversationId, "dm_bob__cara");
+
+  // Duplicate messageId is deduplicated in D1
+  const bobReplayCara = await postDm("/messages/send", bobJwt, "inst_bob", {
+    recipientId: "cara",
+    text: "Hey Cara!",
+    messageId: "msg_bob_cara_1",
+  });
+  assert.equal(bobReplayCara.status, 201);
+  assert.equal((await bobReplayCara.json()).push.skipped, "deduplicated");
+  assert.equal(fcmSentPayloads.length, 1);
+
+  // If Cara later unfollows Bob and keeps privacy "following", Bob CANNOT send even though conv exists
+  docs.delete("users/cara/following/bob");
+  const bobSendAfterUnfollow = await postDm("/messages/send", bobJwt, "inst_bob", {
+    recipientId: "cara",
+    text: "Still here?",
+  });
+  assert.equal(bobSendAfterUnfollow.status, 403);
+  assert.equal((await bobSendAfterUnfollow.json()).code, "recipient_messages_following_only");
+
+  // Bob sends message to Dave? No, Bob sends message to Alice (fresh dm_alice__bob already has bob in "messages", wait test Alice -> new user "erin" for requests)
+  setDoc("users_public/erin", {
+    userId: { stringValue: "erin" },
+    username: { stringValue: "erin_v" },
+    displayName: { stringValue: "Erin V" },
+    messagePrivacy: { stringValue: "everyone" },
+    accountStatus: { stringValue: "active" },
+  });
+  setDoc("users/erin/sessions/inst_erin", {
+    installationId: { stringValue: "inst_erin" },
+    userId: { stringValue: "erin" },
+    revoked: { booleanValue: false },
+    expiresAt: { timestampValue: new Date(nowMs + 86_400_000).toISOString() },
+    authTimeSec: { integerValue: String(authTimeSec) },
+  });
+  const erinJwt = await signFirebaseJwt(fixtures.firebasePrivateKey, "erin", nowSec, 3600, authTimeSec);
+
+  // Alice does NOT follow? Wait Erin does NOT follow Alice -> Alice -> Erin lands in Erin's "requests"
+  const aliceSendErin = await postDm("/messages/send", aliceJwt, "inst_alice", {
+    recipientId: "erin",
+    text: "Hi Erin, collab?",
+    messageId: "msg_alice_erin_1",
+  });
+  assert.equal(aliceSendErin.status, 201);
+  const aliceErinBody = await aliceSendErin.json();
+  assert.equal(aliceErinBody.recipientFolder, "requests");
+  assert.equal(aliceErinBody.push.sent, 1);
+
+  // Non-participant Cara cannot accept/decline Alice<->Erin conversation
+  const nonParticipantRes = await postDm("/messages/request/respond", caraJwt, "inst_cara", {
+    conversationId: "dm_alice__erin",
+    action: "accept",
+  });
+  assert.equal(nonParticipantRes.status, 403);
+  assert.equal((await nonParticipantRes.json()).code, "not_participant");
+
+  // Erin accepts request -> moves to "messages"
+  const acceptRes = await postDm("/messages/request/respond", erinJwt, "inst_erin", {
+    conversationId: "dm_alice__erin",
+    action: "accept",
+  });
+  assert.equal(acceptRes.status, 200);
+  assert.equal((await acceptRes.json()).folder, "messages");
+
+  // Erin sends delivery & read receipts -> clears unread and patches message status
+  nowMs += 2000;
+  const deliveredRes = await postDm("/messages/receipt", erinJwt, "inst_erin", {
+    conversationId: "dm_alice__erin",
+    kind: "delivered",
+    messageId: "msg_alice_erin_1",
+    upToMs: nowMs,
+  });
+  assert.equal(deliveredRes.status, 200);
+  assert.equal(docs.get("conversations/dm_alice__erin/messages/msg_alice_erin_1").fields.status.stringValue, "delivered");
+
+  nowMs += 2000;
+  const readRes = await postDm("/messages/receipt", erinJwt, "inst_erin", {
+    conversationId: "dm_alice__erin",
+    kind: "read",
+    messageId: "msg_alice_erin_1",
+    upToMs: nowMs,
+  });
+  assert.equal(readRes.status, 200);
+  assert.equal(docs.get("conversations/dm_alice__erin/messages/msg_alice_erin_1").fields.status.stringValue, "read");
+  assert.equal(docs.get("conversations/dm_alice__erin").fields.unreadCountByUser.mapValue.fields.erin.integerValue, "0");
+
+  // Erin disables messagesEnabled -> subsequent push is skipped
+  setDoc("users/erin/preferences/notifications", {
+    pushEnabled: { booleanValue: true },
+    messagesEnabled: { booleanValue: false },
+  });
+  nowMs += 1000;
+  const aliceSendMuted = await postDm("/messages/send", aliceJwt, "inst_alice", {
+    recipientId: "erin",
+    text: "Check prefs",
+    messageId: "msg_alice_erin_2",
+  });
+  assert.equal(aliceSendMuted.status, 201);
+  assert.equal((await aliceSendMuted.json()).push.skipped, "recipient_preferences_disabled");
+
+  // Erin declines -> future sends get 403 message_request_declined
+  const declineRes = await postDm("/messages/request/respond", erinJwt, "inst_erin", {
+    conversationId: "dm_alice__erin",
+    action: "decline",
+  });
+  assert.equal(declineRes.status, 200);
+  const sendAfterDecline = await postDm("/messages/send", aliceJwt, "inst_alice", {
+    recipientId: "erin",
+    text: "Still blocked?",
+  });
+  assert.equal(sendAfterDecline.status, 403);
+  assert.equal((await sendAfterDecline.json()).code, "message_request_declined");
+
+  // Rate limit check on Alice (limit=4 per minute; Alice has sent msg 1, msg 2, and rate counter counts validated sends before policy):
+  // Let's advance window, then send 4 allowed messages and verify 5th returns 429
+  nowMs += 65_000;
+  for (let i = 0; i < 4; i++) {
+    const ok = await postDm("/messages/send", aliceJwt, "inst_alice", {
+      recipientId: "bob",
+      text: `Ping ${i}`,
+      messageId: `msg_rate_${i}`,
+    });
+    assert.equal(ok.status, 201);
+  }
+  const limited = await postDm("/messages/send", aliceJwt, "inst_alice", {
+    recipientId: "bob",
+    text: "Ping 5",
+    messageId: "msg_rate_5",
+  });
+  assert.equal(limited.status, 429);
+  assert.equal((await limited.json()).code, "message_rate_limited");
+
+  // Erin blocks Bob on a message request -> writes users/erin/blocked/bob and rejects Bob's future sends
+  const bobToErin = await postDm("/messages/send", bobJwt, "inst_bob", {
+    recipientId: "erin",
+    text: "Hello Erin",
+    messageId: "msg_bob_erin_1",
+  });
+  assert.equal(bobToErin.status, 201);
+  const blockRes = await postDm("/messages/request/respond", erinJwt, "inst_erin", {
+    conversationId: "dm_bob__erin",
+    action: "block",
+  });
+  assert.equal(blockRes.status, 200);
+  assert.equal(Boolean(docs.get("users/erin/blocked/bob")), true);
+
+  const bobAfterBlock = await postDm("/messages/send", bobJwt, "inst_bob", {
+    recipientId: "erin",
+    text: "After block",
+  });
+  assert.equal(bobAfterBlock.status, 403);
+  assert.equal((await bobAfterBlock.json()).code, "user_blocked");
+});
+
+test("Admin Verified Accounts Manager: owner-only grant/revoke, owner protection, audit logs, and discover/share sync preservation", async () => {
+  resetWorkerCachesForTest();
+  const nowMs = Date.parse("2026-12-21T12:00:00Z");
+  const nowSec = Math.floor(nowMs / 1000);
+  const projectId = "vynoza-verified-mgr-test";
+  const databaseId = "(default)";
+  const ownerUid = "owner_mgr_001";
+  const creatorUid = "creator_mgr_002";
+  const imposterUid = "imposter_mgr_003";
+  const docBase = `projects/${projectId}/databases/${databaseId}/documents`;
+
+  const { privateKey: fbPriv, publicKey: fbPub } = await crypto.subtle.generateKey(
+    { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
+    true,
+    ["sign", "verify"]
+  );
+  const fbJwk = await crypto.subtle.exportKey("jwk", fbPub);
+  const { privateKey: saPriv } = await crypto.subtle.generateKey(
+    { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
+    true,
+    ["sign", "verify"]
+  );
+  const saPkcs8 = await crypto.subtle.exportKey("pkcs8", saPriv);
+  const saPem = `-----BEGIN PRIVATE KEY-----\n${Buffer.from(saPkcs8).toString("base64")}\n-----END PRIVATE KEY-----`;
+
+  const signJwt = async (uid) => {
+    const header = { alg: "RS256", kid: "kid-verified-mgr", typ: "JWT" };
+    const payload = {
+      iss: `https://securetoken.google.com/${projectId}`,
+      aud: projectId,
+      sub: uid,
+      user_id: uid,
+      iat: nowSec - 30,
+      exp: nowSec + 3600,
+      auth_time: nowSec - 10,
+      firebase: { sign_in_provider: "google.com" },
+    };
+    const enc = (obj) => Buffer.from(JSON.stringify(obj)).toString("base64url");
+    const signingInput = `${enc(header)}.${enc(payload)}`;
+    const sig = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", fbPriv, new TextEncoder().encode(signingInput));
+    return `${signingInput}.${Buffer.from(sig).toString("base64url")}`;
+  };
+
+  const ownerJwt = await signJwt(ownerUid);
+  const creatorJwt = await signJwt(creatorUid);
+
+  const env = {
+    FIREBASE_PROJECT_ID: projectId,
+    FIRESTORE_DATABASE_ID: databaseId,
+    LIBRARY_OWNER_UID: ownerUid,
+    FIREBASE_SERVICE_ACCOUNT_EMAIL: "svc@test.iam.gserviceaccount.com",
+    FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY: saPem,
+  };
+
+  const docs = new Map([
+    [
+      `users/${ownerUid}/sessions/inst_owner`,
+      {
+        name: `${docBase}/users/${ownerUid}/sessions/inst_owner`,
+        fields: {
+          userId: { stringValue: ownerUid },
+          revoked: { booleanValue: false },
+          expiresAt: { timestampValue: new Date(nowMs + 86_400_000).toISOString() },
+          authTimeSec: { integerValue: String(nowSec - 10) },
+        },
+      },
+    ],
+    [
+      `users/${creatorUid}/sessions/inst_creator`,
+      {
+        name: `${docBase}/users/${creatorUid}/sessions/inst_creator`,
+        fields: {
+          userId: { stringValue: creatorUid },
+          revoked: { booleanValue: false },
+          expiresAt: { timestampValue: new Date(nowMs + 86_400_000).toISOString() },
+          authTimeSec: { integerValue: String(nowSec - 10) },
+        },
+      },
+    ],
+    [
+      `users_public/${ownerUid}`,
+      {
+        name: `${docBase}/users_public/${ownerUid}`,
+        fields: {
+          userId: { stringValue: ownerUid },
+          username: { stringValue: "vynoza_founder" },
+          displayName: { stringValue: "VYNOZA Founder" },
+          avatarUrl: { stringValue: "https://example.com/owner.png" },
+          discoverable: { booleanValue: true },
+          privateAccount: { booleanValue: false },
+          verifiedOwner: { booleanValue: true },
+        },
+      },
+    ],
+    [
+      `users_public/${creatorUid}`,
+      {
+        name: `${docBase}/users_public/${creatorUid}`,
+        fields: {
+          userId: { stringValue: creatorUid },
+          username: { stringValue: "partner_creator" },
+          displayName: { stringValue: "Partner Creator" },
+          avatarUrl: { stringValue: "https://example.com/partner.png" },
+          discoverable: { booleanValue: true },
+          privateAccount: { booleanValue: false },
+          verifiedOwner: { booleanValue: false },
+        },
+      },
+    ],
+    [
+      `users_public/${imposterUid}`,
+      {
+        name: `${docBase}/users_public/${imposterUid}`,
+        fields: {
+          userId: { stringValue: imposterUid },
+          username: { stringValue: "fake_badge" },
+          displayName: { stringValue: "Fake Badge" },
+          discoverable: { booleanValue: true },
+          privateAccount: { booleanValue: false },
+          verifiedOwner: { booleanValue: true },
+        },
+      },
+    ],
+    [
+      `videos/vid_partner_1`,
+      {
+        name: `${docBase}/videos/vid_partner_1`,
+        fields: {
+          authorId: { stringValue: creatorUid },
+          authorUsername: { stringValue: "partner_creator" },
+          caption: { stringValue: "Partner showcase" },
+          visibility: { stringValue: "public" },
+          moderationHidden: { booleanValue: false },
+        },
+      },
+    ],
+  ]);
+
+  const mockFetch = async (url, init = {}) => {
+    const target = String(url);
+    const method = (init.method || "GET").toUpperCase();
+    if (target.includes("securetoken@system.gserviceaccount.com")) {
+      return new Response(JSON.stringify({ keys: [{ ...fbJwk, kid: "kid-verified-mgr", alg: "RS256", use: "sig" }] }), {
+        status: 200,
+        headers: { "content-type": "application/json", "cache-control": "max-age=3600" },
+      });
+    }
+    if (target.includes("oauth2.googleapis.com/token")) {
+      return new Response(JSON.stringify({ access_token: "sa_token_mgr", expires_in: 3600 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (target.endsWith("/documents:runQuery") && method === "POST") {
+      const body = JSON.parse(init.body || "{}");
+      const colId = body?.structuredQuery?.from?.[0]?.collectionId;
+      const filterField = body?.structuredQuery?.where?.fieldFilter?.field?.fieldPath;
+      const filterVal = body?.structuredQuery?.where?.fieldFilter?.value;
+      const matched = [];
+      for (const [path, doc] of docs.entries()) {
+        if (!path.startsWith(`${colId}/`) || path.slice(colId.length + 1).includes("/")) continue;
+        if (filterField === "discoverable" && doc.fields.discoverable?.booleanValue !== filterVal?.booleanValue) continue;
+        if (filterField === "username" && doc.fields.username?.stringValue !== filterVal?.stringValue) continue;
+        matched.push({ document: doc });
+      }
+      return new Response(JSON.stringify(matched), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    const prefix = `https://firestore.googleapis.com/v1/${docBase}/`;
+    if (target.startsWith(prefix)) {
+      const [relPath, queryStr = ""] = target.slice(prefix.length).split("?");
+      const decodedPath = decodeURIComponent(relPath);
+      if (method === "GET") {
+        if (queryStr.includes("pageSize=")) {
+          const collectionDocs = [];
+          for (const [path, doc] of docs.entries()) {
+            if (path.startsWith(`${decodedPath}/`) && !path.slice(decodedPath.length + 1).includes("/")) {
+              collectionDocs.push(doc);
+            }
+          }
+          return new Response(JSON.stringify({ documents: collectionDocs }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        const doc = docs.get(decodedPath);
+        if (!doc) return new Response(JSON.stringify({ error: { status: "NOT_FOUND" } }), { status: 404 });
+        return new Response(JSON.stringify(doc), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (method === "PATCH") {
+        const body = JSON.parse(init.body || "{}");
+        const existing = docs.get(decodedPath) || { name: `${docBase}/${decodedPath}`, fields: {} };
+        const merged = { ...existing.fields, ...(body.fields || {}) };
+        const updated = { name: existing.name, fields: merged };
+        docs.set(decodedPath, updated);
+        return new Response(JSON.stringify(updated), { status: 200, headers: { "content-type": "application/json" } });
+      }
+    }
+    return new Response(JSON.stringify({ error: `Unexpected ${method} ${target}` }), { status: 500 });
+  };
+
+  const callRoute = (path, jwt, instId, body) =>
+    handleRequest(
+      new Request(`https://worker.test${path}`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${jwt}`,
+          "x-vynoza-installation-id": instId,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(body),
+      }),
+      env,
+      { fetchImpl: mockFetch, nowMs: () => nowMs }
+    );
+
+  const getShare = (path) =>
+    handleRequest(new Request(`https://worker.test${path}`, { method: "GET" }), env, {
+      fetchImpl: mockFetch,
+      nowMs: () => nowMs,
+    });
+
+  // 1. Ordinary users cannot list, grant, or revoke verification
+  assert.equal((await callRoute("/admin/verified/list", creatorJwt, "inst_creator", {})).status, 403);
+  assert.equal((await callRoute("/admin/verified/grant", creatorJwt, "inst_creator", { userId: creatorUid })).status, 403);
+  assert.equal((await callRoute("/admin/verified/revoke", creatorJwt, "inst_creator", { userId: ownerUid })).status, 403);
+
+  // 2. Owner sees protected owner account as verified initially
+  const initListRes = await callRoute("/admin/verified/list", ownerJwt, "inst_owner", { query: "@partner" });
+  assert.equal(initListRes.status, 200);
+  const initList = await initListRes.json();
+  assert.equal(initList.totalVerified, 1);
+  assert.equal(initList.verifiedAccounts[0].uid, ownerUid);
+  assert.equal(initList.verifiedAccounts[0].isOwnerProtected, true);
+  assert.equal(initList.searchResults.length, 1);
+  assert.equal(initList.searchResults[0].uid, creatorUid);
+  assert.equal(initList.searchResults[0].isVerified, false);
+
+  // 3. Invalid and nonexistent UIDs rejected
+  assert.equal((await callRoute("/admin/verified/grant", ownerJwt, "inst_owner", { userId: "bad/uid" })).status, 400);
+  assert.equal((await callRoute("/admin/verified/grant", ownerJwt, "inst_owner", { userId: "missing_user_999" })).status, 404);
+
+  // 4. Owner grants badge to creator by UID
+  const grantRes = await callRoute("/admin/verified/grant", ownerJwt, "inst_owner", {
+    userId: creatorUid,
+    note: "Official partner",
+  });
+  assert.equal(grantRes.status, 200);
+  const grantBody = await grantRes.json();
+  assert.equal(grantBody.isVerified, true);
+  assert.equal(grantBody.isOwnerProtected, false);
+  assert.equal(docs.get(`verified_accounts/${creatorUid}`).fields.verified.booleanValue, true);
+  assert.equal(docs.get(`users_public/${creatorUid}`).fields.verifiedOwner.booleanValue, true);
+
+  // 5. Discover creators, username lookup, and share pages preserve granted badge and strip imposter spoof
+  const discoverJson = await (await callRoute("/discover/creators", ownerJwt, "inst_owner", {})).json();
+  const discoveredCreator = discoverJson.creators.find((c) => c.userId === creatorUid);
+  const discoveredImposter = discoverJson.creators.find((c) => c.userId === imposterUid);
+  assert.equal(discoveredCreator.verifiedOwner, true);
+  assert.equal(discoveredImposter.verifiedOwner, false);
+  assert.equal(docs.get(`users_public/${creatorUid}`).fields.verifiedOwner.booleanValue, true);
+  assert.equal(docs.get(`users_public/${imposterUid}`).fields.verifiedOwner.booleanValue, false);
+
+  const usernameLookup = await (
+    await callRoute("/discover/username", ownerJwt, "inst_owner", { username: "partner_creator" })
+  ).json();
+  assert.equal(usernameLookup.creator.verifiedOwner, true);
+
+  const partnerProfileHtml = await (await getShare(`/u/${creatorUid}`)).text();
+  assert.equal(partnerProfileHtml.includes('aria-label="Verified VYNOZA owner"'), true);
+  const partnerVideoHtml = await (await getShare("/v/vid_partner_1")).text();
+  assert.equal(partnerVideoHtml.includes('aria-label="Verified VYNOZA owner"'), true);
+
+  // 6. Owner cannot be revoked
+  const revokeOwnerRes = await callRoute("/admin/verified/revoke", ownerJwt, "inst_owner", { userId: ownerUid });
+  assert.equal(revokeOwnerRes.status, 403);
+  assert.equal((await revokeOwnerRes.json()).code, "owner_protected");
+  assert.equal(docs.get(`users_public/${ownerUid}`).fields.verifiedOwner.booleanValue, true);
+
+  // 7. Search by UID and verify audit log records grant
+  const afterGrantList = await (await callRoute("/admin/verified/list", ownerJwt, "inst_owner", { query: creatorUid })).json();
+  assert.equal(afterGrantList.totalVerified, 2);
+  assert.equal(afterGrantList.searchResults[0].uid, creatorUid);
+  assert.equal(afterGrantList.searchResults[0].isVerified, true);
+  assert.equal(afterGrantList.auditLogs.length, 1);
+  assert.equal(afterGrantList.auditLogs[0].action, "verified_badge_granted");
+  assert.equal(afterGrantList.auditLogs[0].actorUid, ownerUid);
+  assert.equal(afterGrantList.auditLogs[0].targetUserId, creatorUid);
+
+  // 8. Owner revokes granted badge -> removes badge everywhere & logs revocation
+  const revokeRes = await callRoute("/admin/verified/revoke", ownerJwt, "inst_owner", { userId: creatorUid });
+  assert.equal(revokeRes.status, 200);
+  assert.equal(docs.get(`verified_accounts/${creatorUid}`).fields.verified.booleanValue, false);
+  assert.equal(docs.get(`users_public/${creatorUid}`).fields.verifiedOwner.booleanValue, false);
+
+  const afterRevokeList = await (await callRoute("/admin/verified/list", ownerJwt, "inst_owner", {})).json();
+  assert.equal(afterRevokeList.totalVerified, 1);
+  assert.equal(afterRevokeList.auditLogs.length, 2);
+  assert.equal(afterRevokeList.auditLogs.some((e) => e.action === "verified_badge_revoked" && e.targetUserId === creatorUid), true);
+
+  const afterRevokeDiscover = await (await callRoute("/discover/creators", ownerJwt, "inst_owner", {})).json();
+  assert.equal(afterRevokeDiscover.creators.find((c) => c.userId === creatorUid).verifiedOwner, false);
+  const afterRevokeHtml = await (await getShare(`/u/${creatorUid}`)).text();
+  assert.equal(afterRevokeHtml.includes('class="verified-badge"'), false);
+});
+
+
+
 
 
 

@@ -32,6 +32,8 @@ let cachedPrivateKey = {
 
 let cachedAdminSetupCompleted = new Map();
 let failedAdminSetupAttemptsByIp = new Map();
+let messageRateLimitBySender = new Map();
+let dispatchedMessagePushKeys = new Set();
 
 export function resetWorkerCachesForTest() {
   cachedJwks = { keysByKid: new Map(), expiresAtMs: 0 };
@@ -39,6 +41,8 @@ export function resetWorkerCachesForTest() {
   cachedPrivateKey = { pem: null, cryptoKey: null };
   cachedAdminSetupCompleted = new Map();
   failedAdminSetupAttemptsByIp = new Map();
+  messageRateLimitBySender = new Map();
+  dispatchedMessagePushKeys = new Set();
 }
 
 function jsonResponse(status, body) {
@@ -836,6 +840,7 @@ function isPreferenceAllowed(prefDoc, type) {
   }
   if (type === "follow") return readBoolField(prefDoc, "followsEnabled", true);
   if (type === "mention") return readBoolField(prefDoc, "mentionsEnabled", true);
+  if (type === "message") return readBoolField(prefDoc, "messagesEnabled", true);
   if (type === "announcement") return readBoolField(prefDoc, "announcementsEnabled", true);
   return true;
 }
@@ -1654,6 +1659,10 @@ async function handleSessionLogin(request, env, projectId, databaseId, actor, fe
     alertSent = delivery.sentCount;
   }
 
+  if (parseOwnerUidSet(env).size > 0) {
+    await syncOwnerVerifiedBadgeForProfile(projectId, databaseId, actor.uid, null, env, accessToken, fetchImpl);
+  }
+
   return jsonResponse(200, {
     ok: true,
     isNewDeviceAlert: shouldTriggerAlert,
@@ -1941,8 +1950,13 @@ async function handleMediaPlaybackUrl(request, env, projectId, databaseId, actor
   });
 }
 
-function serializePublicProfileDoc(doc) {
+function serializePublicProfileDoc(doc, env = null, grantedVerifiedSet = null) {
   const userId = readStringField(doc, "userId") || (doc?.name ? doc.name.split("/").pop() : "");
+  const isOwner = env ? isVerifiedOwnerUid(userId, env) : false;
+  const isGranted = grantedVerifiedSet instanceof Set ? grantedVerifiedSet.has(userId) : false;
+  const verifiedOwner = env || grantedVerifiedSet instanceof Set
+    ? (isOwner || isGranted)
+    : readBoolField(doc, "verifiedOwner", false);
   return {
     userId,
     username: readStringField(doc, "username") || "",
@@ -1951,6 +1965,7 @@ function serializePublicProfileDoc(doc) {
     avatarUrl: readStringField(doc, "avatarUrl"),
     discoverable: readBoolField(doc, "discoverable", true),
     privateAccount: readBoolField(doc, "privateAccount", false),
+    verifiedOwner,
     followersCount: readIntegerField(doc, "followersCount") ?? 0,
     followingCount: readIntegerField(doc, "followingCount") ?? 0,
     videosCount: readIntegerField(doc, "videosCount") ?? 0,
@@ -1972,7 +1987,7 @@ async function handleDiscoverCreators(request, env, projectId, databaseId, actor
     return sessionCheck.errorResponse;
   }
 
-  const [candidateDocs, actorBlockedDocs] = await Promise.all([
+  const [candidateDocs, actorBlockedDocs, grantedVerifiedMap] = await Promise.all([
     firestoreRunQuery(
       projectId,
       databaseId,
@@ -1991,7 +2006,9 @@ async function handleDiscoverCreators(request, env, projectId, databaseId, actor
       fetchImpl
     ),
     firestoreListDocs(projectId, databaseId, `users/${actor.uid}/blocked`, accessToken, fetchImpl),
+    loadGrantedVerifiedAccountsMap(projectId, databaseId, accessToken, fetchImpl),
   ]);
+  const grantedVerifiedSet = new Set(grantedVerifiedMap.keys());
 
   const blockedByActor = new Set(
     actorBlockedDocs
@@ -2000,9 +2017,9 @@ async function handleDiscoverCreators(request, env, projectId, databaseId, actor
   );
 
   const visibleCandidates = candidateDocs
-    .map(serializePublicProfileDoc)
+    .map((doc) => ({ doc, profile: serializePublicProfileDoc(doc, env, grantedVerifiedSet) }))
     .filter(
-      (profile) =>
+      ({ profile }) =>
         profile.userId &&
         profile.userId !== actor.uid &&
         profile.discoverable &&
@@ -2010,8 +2027,27 @@ async function handleDiscoverCreators(request, env, projectId, databaseId, actor
         !blockedByActor.has(profile.userId)
     );
 
+  if (parseOwnerUidSet(env).size > 0 || grantedVerifiedSet.size > 0) {
+    await Promise.all(
+      visibleCandidates
+        .filter(({ doc, profile }) => readBoolField(doc, "verifiedOwner", false) !== profile.verifiedOwner)
+        .map(({ doc, profile }) =>
+          syncOwnerVerifiedBadgeForProfile(
+            projectId,
+            databaseId,
+            profile.userId,
+            doc,
+            env,
+            accessToken,
+            fetchImpl,
+            grantedVerifiedSet
+          )
+        )
+    );
+  }
+
   const reverseBlockChecks = await Promise.all(
-    visibleCandidates.map(async (profile) => {
+    visibleCandidates.map(async ({ profile }) => {
       const blockedDoc = await firestoreGetDoc(
         projectId,
         databaseId,
@@ -2073,9 +2109,31 @@ async function handleDiscoverUsername(request, env, projectId, databaseId, actor
     fetchImpl
   );
 
-  const match = docs.length > 0 ? serializePublicProfileDoc(docs[0]) : null;
+  const matchedDoc = docs.length > 0 ? docs[0] : null;
+  const matchedUid = matchedDoc ? (readStringField(matchedDoc, "userId") || extractDocIdFromName(matchedDoc?.name)) : "";
+  const isMatchedGranted =
+    matchedUid && ID_REGEX.test(matchedUid)
+      ? await isAccountGrantedVerified(projectId, databaseId, matchedUid, accessToken, fetchImpl)
+      : false;
+  const grantedSet = isMatchedGranted ? new Set([matchedUid]) : new Set();
+  const match = matchedDoc ? serializePublicProfileDoc(matchedDoc, env, grantedSet) : null;
   if (!match || !match.userId || !match.discoverable || match.privateAccount) {
     return jsonResponse(200, { creator: null });
+  }
+  if (
+    (parseOwnerUidSet(env).size > 0 || isMatchedGranted) &&
+    readBoolField(matchedDoc, "verifiedOwner", false) !== match.verifiedOwner
+  ) {
+    await syncOwnerVerifiedBadgeForProfile(
+      projectId,
+      databaseId,
+      match.userId,
+      matchedDoc,
+      env,
+      accessToken,
+      fetchImpl,
+      grantedSet
+    );
   }
   if (match.userId === actor.uid) {
     return jsonResponse(200, { creator: match });
@@ -2192,11 +2250,97 @@ function parseOwnerUidSet(env) {
   );
 }
 
-function isLibraryOwnerActor(actor, env) {
-  if (!actor?.uid) return false;
+function isVerifiedOwnerUid(uid, env) {
+  if (!uid || typeof uid !== "string") return false;
   const owners = parseOwnerUidSet(env);
   if (owners.size === 0) return false;
-  return owners.has(actor.uid);
+  return owners.has(uid);
+}
+
+function isLibraryOwnerActor(actor, env) {
+  return isVerifiedOwnerUid(actor?.uid, env);
+}
+
+async function loadGrantedVerifiedAccountsMap(projectId, databaseId, accessToken, fetchImpl) {
+  const map = new Map();
+  try {
+    const docs = await firestoreListDocs(
+      projectId,
+      databaseId,
+      VERIFIED_ACCOUNTS_COLLECTION,
+      accessToken,
+      fetchImpl
+    );
+    for (const doc of docs) {
+      const uid = readStringField(doc, "userId") || extractDocIdFromName(doc?.name);
+      if (!uid || !ID_REGEX.test(uid)) continue;
+      if (readBoolField(doc, "verified", false)) {
+        map.set(uid, doc);
+      }
+    }
+  } catch {
+    return map;
+  }
+  return map;
+}
+
+async function isAccountGrantedVerified(projectId, databaseId, uid, accessToken, fetchImpl) {
+  if (!projectId || !databaseId || !uid || !ID_REGEX.test(uid)) return false;
+  try {
+    const doc = await firestoreGetDoc(
+      projectId,
+      databaseId,
+      `${VERIFIED_ACCOUNTS_COLLECTION}/${uid}`,
+      accessToken,
+      fetchImpl
+    );
+    return Boolean(doc && readBoolField(doc, "verified", false));
+  } catch {
+    return false;
+  }
+}
+
+async function isAccountEffectivelyVerified(projectId, databaseId, uid, env, accessToken, fetchImpl) {
+  if (isVerifiedOwnerUid(uid, env)) return true;
+  return isAccountGrantedVerified(projectId, databaseId, uid, accessToken, fetchImpl);
+}
+
+async function syncOwnerVerifiedBadgeForProfile(
+  projectId,
+  databaseId,
+  uid,
+  existingDoc,
+  env,
+  accessToken,
+  fetchImpl,
+  grantedVerifiedSet = null
+) {
+  try {
+    if (!projectId || !databaseId || !uid || !ID_REGEX.test(uid)) return false;
+    const owners = parseOwnerUidSet(env);
+    const isGranted =
+      grantedVerifiedSet instanceof Set
+        ? grantedVerifiedSet.has(uid)
+        : await isAccountGrantedVerified(projectId, databaseId, uid, accessToken, fetchImpl);
+    if (owners.size === 0 && !isGranted) return false;
+    const expected = owners.has(uid) || isGranted;
+    const doc = existingDoc || (await firestoreGetDoc(projectId, databaseId, `users_public/${uid}`, accessToken, fetchImpl));
+    if (!doc) return false;
+    const current = readBoolField(doc, "verifiedOwner", false);
+    if (current === expected) return false;
+    await firestorePatchDoc(
+      projectId,
+      databaseId,
+      `users_public/${uid}`,
+      { verifiedOwner: { booleanValue: expected } },
+      ["verifiedOwner"],
+      accessToken,
+      fetchImpl
+    );
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function readDoubleField(doc, name, fallback = 0) {
@@ -2308,6 +2452,10 @@ async function handleMusicAdminStatus(request, env, projectId, databaseId, actor
     }
     logWorkerDiagnostic("/music/admin/status", "session_verification", errCode, ctx.errorResponse.status);
     return ctx.errorResponse;
+  }
+
+  if (ctx.ownerConfigured) {
+    await syncOwnerVerifiedBadgeForProfile(projectId, databaseId, actor.uid, null, env, ctx.accessToken, fetchImpl);
   }
 
   const { cloudName, configured: cloudinaryConfigured } = resolveCloudinaryConfig(env);
@@ -3416,6 +3564,2269 @@ export async function handleRequest(request, env, dependencies = {}) {
   }
 }
 
+const ADMIN_USERS_MAX_REASON_LENGTH = 240;
+const ADMIN_USERS_MAX_QUERY_LENGTH = 80;
+const ADMIN_USERS_DEFAULT_LIMIT = 25;
+const ADMIN_USERS_MAX_LIMIT = 50;
+const ADMIN_USER_STATUS_COLLECTION = "admin_user_status";
+const USER_REPORTS_COLLECTION = "user_reports";
+const ADMIN_AUDIT_LOGS_COLLECTION = "admin_audit_logs";
+const VERIFIED_ACCOUNTS_COLLECTION = "verified_accounts";
+const VERIFIED_BADGE_AUDIT_ACTIONS = new Set([
+  "verified_badge_granted",
+  "verified_badge_revoked",
+]);
+const ADMIN_VERIFIED_DEFAULT_LIMIT = 50;
+const ADMIN_VERIFIED_MAX_LIMIT = 100;
+const ADMIN_VERIFIED_MAX_NOTE_LENGTH = 200;
+const REPORT_MAX_DETAILS_LENGTH = 500;
+const REPORT_RATE_LIMIT_MAX_PER_HOUR = 10;
+const REPORT_RATE_LIMIT_WINDOW_MS = 60 * 60 * 1000;
+const REPORT_REASONS = new Set([
+  "Spam",
+  "Harassment or bullying",
+  "Hate or abusive content",
+  "Sexual or inappropriate content",
+  "Violence",
+  "Impersonation",
+  "Other",
+]);
+const MODERATION_STATUSES = new Set(["new", "open", "reviewed", "dismissed", "actioned"]);
+const MODERATION_ACTIONS = new Set([
+  "mark_reviewed",
+  "dismiss",
+  "mark_actioned",
+  "hide_video",
+  "restore_video",
+  "restrict_user",
+  "restore_user",
+]);
+
+function escapeHtml(raw) {
+  return String(raw ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function buildShareLandingHtml({ title, titleSuffix = "", handle = "", subtitle, deepLinkUrl, intentUrl, badgeText = "VYNOZA", verifiedOwner = false }) {
+  const safeTitle = escapeHtml(title);
+  const safeTitleSuffix = titleSuffix ? `<span class="title-suffix">${escapeHtml(titleSuffix)}</span>` : "";
+  const safeHandle = handle ? escapeHtml(handle) : "";
+  const safeSubtitle = escapeHtml(subtitle);
+  const safeDeepLink = escapeHtml(deepLinkUrl);
+  const safeIntentUrl = escapeHtml(intentUrl);
+  const safeBadge = escapeHtml(badgeText);
+  const verifiedBadgeMarkup = verifiedOwner
+    ? `<span class="verified-badge" role="img" aria-label="Verified VYNOZA owner" title="Official VYNOZA Owner"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="#1D9BF0"/><path d="M8.5 12.4L10.8 14.7L15.8 9.7" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>`
+    : "";
+  const titleMarkup = safeHandle
+    ? `<h1><span>${safeTitle}</span></h1><div class="handle"><span>${safeHandle}</span>${verifiedBadgeMarkup}</div>`
+    : `<h1><span>${safeTitle}</span>${verifiedBadgeMarkup}${safeTitleSuffix}</h1>`;
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${safeTitle}${titleSuffix ? " " + escapeHtml(titleSuffix.trim()) : ""}</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: radial-gradient(circle at top, #2a144d 0%, #0d0718 65%);
+      color: #f5f2ff;
+    }
+    .card {
+      width: 100%;
+      max-width: 420px;
+      background: rgba(26, 15, 46, 0.92);
+      border: 1px solid rgba(168, 85, 247, 0.35);
+      border-radius: 24px;
+      padding: 28px 24px;
+      text-align: center;
+      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45);
+    }
+    .badge {
+      display: inline-block;
+      padding: 6px 14px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      color: #e9d5ff;
+      background: rgba(147, 51, 234, 0.25);
+      border: 1px solid rgba(192, 132, 252, 0.4);
+      margin-bottom: 18px;
+    }
+    h1 {
+      margin: 0 0 10px;
+      font-size: 22px;
+      line-height: 1.3;
+      color: #ffffff;
+      word-break: break-word;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .handle {
+      margin: -4px 0 12px;
+      font-size: 14px;
+      font-weight: 600;
+      color: #e9d5ff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      word-break: break-word;
+    }
+    .verified-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      vertical-align: middle;
+      flex-shrink: 0;
+    }
+    .title-suffix {
+      font-weight: 600;
+      color: #e9d5ff;
+    }
+    p {
+      margin: 0 0 24px;
+      font-size: 14px;
+      line-height: 1.5;
+      color: #cfc4ea;
+      word-break: break-word;
+    }
+    .btn {
+      display: block;
+      width: 100%;
+      padding: 14px 18px;
+      border-radius: 14px;
+      text-decoration: none;
+      font-size: 15px;
+      font-weight: 700;
+      margin-bottom: 12px;
+    }
+    .btn-primary {
+      background: linear-gradient(135deg, #9333ea, #6d28d9);
+      color: #ffffff;
+    }
+    .btn-secondary {
+      background: rgba(255, 255, 255, 0.08);
+      color: #e9d5ff;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+    }
+    .hint {
+      margin: 12px 0 0;
+      font-size: 12px;
+      color: #9e90bf;
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="badge">${safeBadge}</div>
+    ${titleMarkup}
+    <p>${safeSubtitle}</p>
+    <a class="btn btn-primary" href="${safeIntentUrl}">Open in VYNOZA</a>
+    <a class="btn btn-secondary" href="${safeDeepLink}">Launch App Link</a>
+    <p class="hint">If the app does not open automatically, make sure VYNOZA is installed on your Android device.</p>
+  </main>
+</body>
+</html>`;
+}
+
+function htmlResponse(status, html) {
+  return new Response(html, {
+    status,
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "no-referrer",
+      "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'",
+    },
+  });
+}
+
+async function handleShareLandingPage(url, env, fetchImpl, nowMs) {
+  const path = url.pathname;
+  const videoMatch = /^\/(?:v|video)\/([^/]+)$/.exec(path);
+  const userMatch = /^\/(?:u|user)\/([^/]+)$/.exec(path);
+  const isVideo = Boolean(videoMatch);
+  const rawId = videoMatch ? videoMatch[1] : (userMatch ? userMatch[1] : "");
+  let targetId = rawId;
+  try {
+    targetId = decodeURIComponent(rawId);
+  } catch {
+    return htmlResponse(400, buildShareLandingHtml({
+      title: "Invalid VYNOZA link",
+      subtitle: "This share link could not be read.",
+      deepLinkUrl: "vynoza://home",
+      intentUrl: "intent://home#Intent;scheme=vynoza;package=com.vynoza.app;end",
+    }));
+  }
+  if (!ID_REGEX.test(targetId)) {
+    return htmlResponse(400, buildShareLandingHtml({
+      title: "Invalid VYNOZA link",
+      subtitle: "The link identifier is not valid.",
+      deepLinkUrl: "vynoza://home",
+      intentUrl: "intent://home#Intent;scheme=vynoza;package=com.vynoza.app;end",
+    }));
+  }
+
+  const deepLinkUrl = isVideo ? `vynoza://video/${encodeURIComponent(targetId)}` : `vynoza://user/${encodeURIComponent(targetId)}`;
+  const intentUrl = isVideo
+    ? `intent://video/${encodeURIComponent(targetId)}#Intent;scheme=vynoza;package=com.vynoza.app;end`
+    : `intent://user/${encodeURIComponent(targetId)}#Intent;scheme=vynoza;package=com.vynoza.app;end`;
+
+  const projectId = env.FIREBASE_PROJECT_ID;
+  const databaseId = env.FIRESTORE_DATABASE_ID;
+  if (!projectId || !databaseId) {
+    return htmlResponse(200, buildShareLandingHtml({
+      title: isVideo ? "Watch on VYNOZA" : "View profile on VYNOZA",
+      subtitle: isVideo ? "Tap below to open this video in the VYNOZA app." : "Tap below to view this creator profile in the VYNOZA app.",
+      deepLinkUrl,
+      intentUrl,
+    }));
+  }
+
+  try {
+    const accessToken = await getGoogleAccessToken(env, fetchImpl, nowMs);
+    if (isVideo) {
+      const videoDoc = await firestoreGetDoc(projectId, databaseId, `videos/${targetId}`, accessToken, fetchImpl);
+      if (!videoDoc) {
+        return htmlResponse(404, buildShareLandingHtml({
+          title: "Video not found",
+          subtitle: "This video may have been removed or is no longer available.",
+          deepLinkUrl: "vynoza://home",
+          intentUrl: "intent://home#Intent;scheme=vynoza;package=com.vynoza.app;end",
+        }));
+      }
+      const visibility = readStringField(videoDoc, "visibility") || "public";
+      const moderationHidden = readBoolField(videoDoc, "moderationHidden", false);
+      if (visibility !== "public" || moderationHidden) {
+        // Never leak caption, author, or playback details for non-public or hidden videos.
+        return htmlResponse(200, buildShareLandingHtml({
+          title: "Private or unavailable video",
+          subtitle: "Open VYNOZA and sign in if you have permission to view this video.",
+          deepLinkUrl,
+          intentUrl,
+        }));
+      }
+      const authorId = readStringField(videoDoc, "authorId") || "";
+      const authorDoc = authorId && ID_REGEX.test(authorId)
+        ? await firestoreGetDoc(projectId, databaseId, `users_public/${authorId}`, accessToken, fetchImpl).catch(() => null)
+        : null;
+      if (readBoolField(authorDoc, "privateAccount", false)) {
+        return htmlResponse(200, buildShareLandingHtml({
+          title: "Private creator video",
+          subtitle: "Open VYNOZA and sign in to view content from this private creator account.",
+          deepLinkUrl,
+          intentUrl,
+        }));
+      }
+      const authorUsername = readStringField(videoDoc, "authorUsername") || "creator";
+      const caption = (readStringField(videoDoc, "caption") || "").trim().slice(0, 140);
+      const authorVerified = authorId && ID_REGEX.test(authorId)
+        ? await isAccountEffectivelyVerified(projectId, databaseId, authorId, env, accessToken, fetchImpl)
+        : false;
+      return htmlResponse(200, buildShareLandingHtml({
+        badgeText: "VYNOZA VIDEO",
+        title: `@${authorUsername}`,
+        titleSuffix: "on VYNOZA",
+        subtitle: caption || "Tap below to watch this video in the VYNOZA app.",
+        deepLinkUrl,
+        intentUrl,
+        verifiedOwner: authorVerified,
+      }));
+    }
+
+    const publicDoc = await firestoreGetDoc(projectId, databaseId, `users_public/${targetId}`, accessToken, fetchImpl);
+    if (!publicDoc) {
+      return htmlResponse(404, buildShareLandingHtml({
+        title: "Profile not found",
+        subtitle: "This VYNOZA profile could not be found.",
+        deepLinkUrl: "vynoza://home",
+        intentUrl: "intent://home#Intent;scheme=vynoza;package=com.vynoza.app;end",
+      }));
+    }
+    const isPrivate = readBoolField(publicDoc, "privateAccount", false);
+    const username = readStringField(publicDoc, "username") || "creator";
+    const displayName = isPrivate ? `@${username}` : (readStringField(publicDoc, "displayName") || `@${username}`);
+    const bio = isPrivate ? "This account is private. Open VYNOZA to request to follow." : ((readStringField(publicDoc, "bio") || "").trim().slice(0, 160) || "Tap below to view this creator profile in VYNOZA.");
+    const targetVerified = await isAccountEffectivelyVerified(
+      projectId,
+      databaseId,
+      targetId,
+      env,
+      accessToken,
+      fetchImpl
+    );
+    return htmlResponse(200, buildShareLandingHtml({
+      badgeText: "VYNOZA PROFILE",
+      title: displayName,
+      handle: !isPrivate && displayName !== `@${username}` ? `@${username}` : "",
+      subtitle: bio,
+      deepLinkUrl,
+      intentUrl,
+      verifiedOwner: targetVerified,
+    }));
+  } catch {
+    return htmlResponse(200, buildShareLandingHtml({
+      title: isVideo ? "Watch on VYNOZA" : "View profile on VYNOZA",
+      subtitle: "Tap below to open this link directly in the VYNOZA app.",
+      deepLinkUrl,
+      intentUrl,
+    }));
+  }
+}
+
+function normalizeAdminUserSearchQuery(raw) {
+  if (typeof raw !== "string") return "";
+  return raw.trim().toLowerCase().slice(0, ADMIN_USERS_MAX_QUERY_LENGTH);
+}
+
+function normalizeAdminUserFilter(raw) {
+  if (typeof raw !== "string") return "all";
+  const lower = raw.trim().toLowerCase();
+  if (lower === "active" || lower === "restricted" || lower === "reported") return lower;
+  return "all";
+}
+
+function normalizeRestrictionReason(raw) {
+  if (typeof raw !== "string") return "";
+  return raw.replace(/[\r\n\t]+/g, " ").trim().slice(0, ADMIN_USERS_MAX_REASON_LENGTH);
+}
+
+function extractDocIdFromName(name) {
+  if (typeof name !== "string" || !name) return "";
+  const parts = name.split("/");
+  return parts[parts.length - 1] || "";
+}
+
+async function getAdminUsersAccessToken(env, fetchImpl, nowMs) {
+  try {
+    const token = await getGoogleAccessToken(env, fetchImpl, nowMs, {
+      scopes: ADMIN_SETUP_GOOGLE_OAUTH_SCOPES,
+      cacheKey: "google_oauth_admin_users",
+    });
+    return { accessToken: token, hasIdentityScope: true };
+  } catch (err) {
+    // Fallback strictly for read-only Firestore listing when IAM token lacks identitytoolkit scope.
+    // Mutations (restrict/restore) explicitly require hasIdentityScope === true.
+    const accessToken = await getGoogleAccessToken(env, fetchImpl, nowMs);
+    return { accessToken, hasIdentityScope: false, fallbackError: err?.message || "identity_scope_unavailable" };
+  }
+}
+
+async function lookupFirebaseAuthUsersBatch(projectId, uids, accessToken, fetchImpl) {
+  const byUid = new Map();
+  if (!Array.isArray(uids) || uids.length === 0) {
+    return { byUid, available: true };
+  }
+  const uniqueUids = Array.from(new Set(uids.filter((id) => ID_REGEX.test(id))));
+  let available = true;
+  for (let i = 0; i < uniqueUids.length; i += 100) {
+    const chunk = uniqueUids.slice(i, i + 100);
+    try {
+      const lookupUrl = `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/accounts:lookup`;
+      const res = await fetchImpl(lookupUrl, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${accessToken}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ localId: chunk }),
+      });
+      if (!res.ok) {
+        available = false;
+        break;
+      }
+      const json = await res.json();
+      const users = Array.isArray(json?.users) ? json.users : [];
+      for (const user of users) {
+        if (typeof user?.localId === "string" && ID_REGEX.test(user.localId)) {
+          const createdMs = Number(user.createdAt);
+          const lastLoginMs = Number(user.lastLoginAt);
+          byUid.set(user.localId, {
+            email: typeof user.email === "string" ? user.email : null,
+            emailVerified: Boolean(user.emailVerified),
+            disabled: Boolean(user.disabled),
+            createdAtMs: Number.isFinite(createdMs) && createdMs > 0 ? createdMs : null,
+            lastLoginAtMs: Number.isFinite(lastLoginMs) && lastLoginMs > 0 ? lastLoginMs : null,
+          });
+        }
+      }
+    } catch {
+      available = false;
+      break;
+    }
+  }
+  return { byUid, available };
+}
+
+function buildAdminUserRecord(uid, publicDoc, privateDoc, statusDoc, authInfo, reportsForUser) {
+  const username = readStringField(publicDoc, "username") || "";
+  const displayName = readStringField(publicDoc, "displayName") || username || "VYNOZA User";
+  const bio = readStringField(publicDoc, "bio") || "";
+  const avatarUrl = readStringField(publicDoc, "avatarUrl");
+  const discoverable = readBoolField(publicDoc, "discoverable", true);
+  const privateAccount = readBoolField(publicDoc, "privateAccount", false);
+  const followersCount = Math.max(0, readIntegerField(publicDoc, "followersCount") ?? 0);
+  const followingCount = Math.max(0, readIntegerField(publicDoc, "followingCount") ?? 0);
+  const videosCount = Math.max(0, readIntegerField(publicDoc, "videosCount") ?? 0);
+
+  // Strict PII minimization: never return password hashes, tokens, DOB, or phoneNumber.
+  const email = authInfo?.email || readStringField(privateDoc, "email") || null;
+  const createdAtMs =
+    authInfo?.createdAtMs ??
+    readTimestampMs(publicDoc, "createdAt") ??
+    readTimestampMs(privateDoc, "createdAt") ??
+    0;
+  const updatedAtMs =
+    readTimestampMs(publicDoc, "updatedAt") ??
+    readTimestampMs(privateDoc, "updatedAt") ??
+    createdAtMs;
+
+  const statusFlag = readStringField(statusDoc, "status");
+  const firestoreRestricted = readBoolField(statusDoc, "restricted", false) || statusFlag === "restricted";
+  const authDisabled = Boolean(authInfo?.disabled);
+  const isRestricted = firestoreRestricted || authDisabled;
+
+  const restrictedReason = isRestricted
+    ? readStringField(statusDoc, "reason") || (authDisabled ? "Disabled in Firebase Authentication" : "")
+    : "";
+  const restrictedAtMs = isRestricted ? readTimestampMs(statusDoc, "restrictedAt") : null;
+  const restrictedByUid = isRestricted ? readStringField(statusDoc, "restrictedByUid") : null;
+  const reportsList = Array.isArray(reportsForUser) ? reportsForUser : [];
+
+  return {
+    uid,
+    username,
+    displayName,
+    bio,
+    avatarUrl,
+    email,
+    discoverable,
+    privateAccount,
+    followersCount,
+    followingCount,
+    videosCount,
+    createdAtMs,
+    updatedAtMs,
+    lastLoginAtMs: authInfo?.lastLoginAtMs ?? null,
+    accountStatus: isRestricted ? "restricted" : "active",
+    authDisabled,
+    restrictedReason,
+    restrictedAtMs,
+    restrictedByUid,
+    reportsCount: reportsList.length,
+    accountTier: readStringField(privateDoc, "accountTier") || "standard",
+  };
+}
+
+function normalizeReportStatus(raw) {
+  const lower = String(raw || "new").trim().toLowerCase();
+  if (lower === "open" || lower === "new") return "new";
+  if (lower === "reviewed") return "reviewed";
+  if (lower === "dismissed") return "dismissed";
+  if (lower === "actioned") return "actioned";
+  return "new";
+}
+
+function serializeReportDoc(doc) {
+  const reportId = extractDocIdFromName(doc?.name);
+  const rawStatus = readStringField(doc, "status") || "new";
+  const targetVideoId = readStringField(doc, "targetVideoId") || "";
+  const targetTypeRaw = readStringField(doc, "targetType") || "";
+  const targetType = targetTypeRaw === "video" || targetVideoId ? "video" : "user";
+  return {
+    reportId,
+    targetType,
+    targetUserId: readStringField(doc, "targetUserId") || readStringField(doc, "reportedUserId") || "",
+    targetVideoId: targetVideoId || null,
+    reporterUserId: readStringField(doc, "reporterUserId") || readStringField(doc, "reporterId") || "",
+    reason: readStringField(doc, "reason") || "Other",
+    details: readStringField(doc, "details") || "",
+    status: normalizeReportStatus(rawStatus),
+    rawStatus,
+    moderatorNote: readStringField(doc, "moderatorNote") || "",
+    reviewedByUid: readStringField(doc, "reviewedByUid") || null,
+    reviewedAtMs: readTimestampMs(doc, "reviewedAt"),
+    lastAction: readStringField(doc, "lastAction") || null,
+    createdAtMs: readTimestampMs(doc, "createdAt") ?? 0,
+    updatedAtMs: readTimestampMs(doc, "updatedAt") ?? readTimestampMs(doc, "createdAt") ?? 0,
+  };
+}
+
+function serializeAdminPublicPostDoc(doc) {
+  const videoId = extractDocIdFromName(doc?.name);
+  return {
+    videoId,
+    caption: readStringField(doc, "caption") || "",
+    visibility: readStringField(doc, "visibility") || "public",
+    status: readStringField(doc, "status") || "ready",
+    moderationHidden: readBoolField(doc, "moderationHidden", false),
+    likesCount: Math.max(0, readIntegerField(doc, "likesCount") ?? 0),
+    commentsCount: Math.max(0, readIntegerField(doc, "commentsCount") ?? 0),
+    sharesCount: Math.max(0, readIntegerField(doc, "sharesCount") ?? 0),
+    playbackUrl: readStringField(doc, "playbackUrl"),
+    createdAtMs: readTimestampMs(doc, "createdAt") ?? 0,
+  };
+}
+
+function generateServerReportId(nowMs) {
+  const randomBytes = new Uint8Array(6);
+  crypto.getRandomValues(randomBytes);
+  const hex = Array.from(randomBytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+  return `rep_${nowMs}_${hex}`;
+}
+
+function generateServerAuditLogId(nowMs) {
+  const randomBytes = new Uint8Array(6);
+  crypto.getRandomValues(randomBytes);
+  const hex = Array.from(randomBytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+  return `audit_${nowMs}_${hex}`;
+}
+
+async function writeAdminAuditLog({
+  projectId,
+  databaseId,
+  accessToken,
+  fetchImpl,
+  nowMs,
+  actorUid,
+  action,
+  reportId = null,
+  targetUserId = null,
+  targetVideoId = null,
+  note = "",
+}) {
+  const auditId = generateServerAuditLogId(nowMs);
+  const nowIso = new Date(nowMs).toISOString();
+  const fields = {
+    auditId: { stringValue: auditId },
+    actorUid: { stringValue: actorUid },
+    action: { stringValue: action },
+    note: { stringValue: String(note || "").slice(0, 300) },
+    createdAt: { timestampValue: nowIso },
+  };
+  if (reportId) fields.reportId = { stringValue: reportId };
+  if (targetUserId) fields.targetUserId = { stringValue: targetUserId };
+  if (targetVideoId) fields.targetVideoId = { stringValue: targetVideoId };
+
+  await firestorePatchDoc(
+    projectId,
+    databaseId,
+    `${ADMIN_AUDIT_LOGS_COLLECTION}/${auditId}`,
+    fields,
+    Object.keys(fields),
+    accessToken,
+    fetchImpl
+  ).catch(() => null);
+}
+
+function buildAdminVerifiedAccountRecord(uid, publicDoc, verifiedDoc, ownerSet) {
+  const isOwnerProtected = ownerSet.has(uid);
+  const isGranted = Boolean(verifiedDoc && readBoolField(verifiedDoc, "verified", false));
+  const isVerified = isOwnerProtected || isGranted;
+  const username = publicDoc ? (readStringField(publicDoc, "username") || "") : "";
+  const displayName = publicDoc
+    ? (readStringField(publicDoc, "displayName") || (username ? `@${username}` : "VYNOZA User"))
+    : (isOwnerProtected ? "VYNOZA Owner" : "VYNOZA User");
+  const avatarUrl = publicDoc ? readStringField(publicDoc, "avatarUrl") : null;
+  const verifiedSource = isOwnerProtected ? "owner" : (isGranted ? "admin_grant" : "none");
+  const verifiedByUid = isGranted ? (readStringField(verifiedDoc, "verifiedByUid") || null) : null;
+  const verifiedAtMs = isGranted ? (readTimestampMs(verifiedDoc, "verifiedAt") ?? null) : null;
+  return {
+    uid,
+    username,
+    displayName,
+    avatarUrl: avatarUrl || null,
+    isVerified,
+    isOwnerProtected,
+    verifiedSource,
+    verifiedByUid,
+    verifiedAtMs,
+  };
+}
+
+function normalizeAdminVerifiedNote(raw) {
+  if (typeof raw !== "string") return "";
+  return raw.replace(/[\r\n\t]+/g, " ").trim().slice(0, ADMIN_VERIFIED_MAX_NOTE_LENGTH);
+}
+
+async function handleAdminVerifiedList(request, env, projectId, databaseId, actor, fetchImpl, nowMs) {
+  let body = {};
+  try {
+    const text = await request.text();
+    if (text.trim()) body = JSON.parse(text);
+  } catch {
+    return jsonResponse(400, { error: "Malformed JSON body" });
+  }
+
+  const ctx = await requireVerifiedSessionAndOwner(
+    request,
+    env,
+    projectId,
+    databaseId,
+    actor,
+    fetchImpl,
+    nowMs,
+    true
+  );
+  if (ctx.errorResponse) return ctx.errorResponse;
+
+  const rawQuery = typeof body?.query === "string" ? body.query.trim().replace(/^@+/, "").toLowerCase() : "";
+  const query = rawQuery.slice(0, ADMIN_USERS_MAX_QUERY_LENGTH);
+  const rawLimit = Number(body?.limit);
+  const limit = Number.isFinite(rawLimit)
+    ? Math.max(1, Math.min(ADMIN_VERIFIED_MAX_LIMIT, Math.trunc(rawLimit)))
+    : ADMIN_VERIFIED_DEFAULT_LIMIT;
+
+  const ownerSet = parseOwnerUidSet(env);
+  const [publicDocs, verifiedDocs, auditDocs] = await Promise.all([
+    firestoreListDocs(projectId, databaseId, "users_public", ctx.accessToken, fetchImpl),
+    firestoreListDocs(projectId, databaseId, VERIFIED_ACCOUNTS_COLLECTION, ctx.accessToken, fetchImpl).catch(() => []),
+    firestoreListDocs(projectId, databaseId, ADMIN_AUDIT_LOGS_COLLECTION, ctx.accessToken, fetchImpl).catch(() => []),
+  ]);
+
+  const publicByUid = new Map();
+  for (const doc of publicDocs) {
+    const uid = readStringField(doc, "userId") || extractDocIdFromName(doc?.name);
+    if (uid && ID_REGEX.test(uid)) publicByUid.set(uid, doc);
+  }
+
+  const verifiedByUid = new Map();
+  for (const doc of verifiedDocs) {
+    const uid = readStringField(doc, "userId") || extractDocIdFromName(doc?.name);
+    if (uid && ID_REGEX.test(uid)) verifiedByUid.set(uid, doc);
+  }
+
+  const verifiedUidSet = new Set(ownerSet);
+  for (const [uid, doc] of verifiedByUid.entries()) {
+    if (readBoolField(doc, "verified", false)) {
+      verifiedUidSet.add(uid);
+    }
+  }
+
+  const verifiedAccounts = Array.from(verifiedUidSet)
+    .map((uid) => buildAdminVerifiedAccountRecord(uid, publicByUid.get(uid) || null, verifiedByUid.get(uid) || null, ownerSet))
+    .sort((a, b) => {
+      if (a.isOwnerProtected !== b.isOwnerProtected) return a.isOwnerProtected ? -1 : 1;
+      const aTime = a.verifiedAtMs ?? 0;
+      const bTime = b.verifiedAtMs ?? 0;
+      if (bTime !== aTime) return bTime - aTime;
+      return (a.username || a.uid).localeCompare(b.username || b.uid);
+    });
+
+  let searchResults = [];
+  if (query.length > 0) {
+    const candidateUids = Array.from(new Set([...publicByUid.keys(), ...ownerSet, ...verifiedUidSet]));
+    searchResults = candidateUids
+      .map((uid) => buildAdminVerifiedAccountRecord(uid, publicByUid.get(uid) || null, verifiedByUid.get(uid) || null, ownerSet))
+      .filter((item) => {
+        const u = item.username.toLowerCase();
+        const d = item.displayName.toLowerCase();
+        const id = item.uid.toLowerCase();
+        return u.includes(query) || d.includes(query) || id.includes(query);
+      })
+      .sort((a, b) => {
+        if (a.uid.toLowerCase() === query) return -1;
+        if (b.uid.toLowerCase() === query) return 1;
+        if (a.username.toLowerCase() === query) return -1;
+        if (b.username.toLowerCase() === query) return 1;
+        if (a.isOwnerProtected !== b.isOwnerProtected) return a.isOwnerProtected ? -1 : 1;
+        if (a.isVerified !== b.isVerified) return a.isVerified ? -1 : 1;
+        return (a.username || a.uid).localeCompare(b.username || b.uid);
+      })
+      .slice(0, limit);
+  }
+
+  const auditLogs = auditDocs
+    .map((doc) => {
+      const action = readStringField(doc, "action") || "";
+      if (!VERIFIED_BADGE_AUDIT_ACTIONS.has(action)) return null;
+      const auditId = readStringField(doc, "auditId") || extractDocIdFromName(doc?.name);
+      const actorUid = readStringField(doc, "actorUid") || "";
+      const targetUserId = readStringField(doc, "targetUserId") || "";
+      const actorPublic = actorUid ? publicByUid.get(actorUid) : null;
+      const targetPublic = targetUserId ? publicByUid.get(targetUserId) : null;
+      return {
+        auditId,
+        actorUid,
+        actorUsername: actorPublic ? (readStringField(actorPublic, "username") || null) : null,
+        targetUserId,
+        targetUsername: targetPublic ? (readStringField(targetPublic, "username") || null) : null,
+        action,
+        note: readStringField(doc, "note") || "",
+        createdAtMs: readTimestampMs(doc, "createdAt") ?? 0,
+      };
+    })
+    .filter(Boolean)
+    .sort((a, b) => b.createdAtMs - a.createdAtMs)
+    .slice(0, 50);
+
+  return jsonResponse(200, {
+    totalVerified: verifiedAccounts.length,
+    verifiedAccounts,
+    searchResults,
+    auditLogs,
+  });
+}
+
+async function handleAdminVerifiedGrant(request, env, projectId, databaseId, actor, fetchImpl, nowMs) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse(400, { error: "Malformed JSON body" });
+  }
+
+  const ctx = await requireVerifiedSessionAndOwner(
+    request,
+    env,
+    projectId,
+    databaseId,
+    actor,
+    fetchImpl,
+    nowMs,
+    true
+  );
+  if (ctx.errorResponse) return ctx.errorResponse;
+
+  const userId = typeof body?.userId === "string" ? body.userId.trim() : "";
+  if (!ID_REGEX.test(userId)) {
+    return jsonResponse(400, { error: "Invalid userId", code: "invalid_user_id" });
+  }
+  const note = normalizeAdminVerifiedNote(body?.note);
+  const ownerSet = parseOwnerUidSet(env);
+  const isOwnerProtected = ownerSet.has(userId);
+
+  const [publicDoc, existingVerifiedDoc] = await Promise.all([
+    firestoreGetDoc(projectId, databaseId, `users_public/${userId}`, ctx.accessToken, fetchImpl),
+    firestoreGetDoc(projectId, databaseId, `${VERIFIED_ACCOUNTS_COLLECTION}/${userId}`, ctx.accessToken, fetchImpl).catch(() => null),
+  ]);
+
+  if (!publicDoc && !isOwnerProtected) {
+    return jsonResponse(404, { error: "Account not found", code: "user_not_found" });
+  }
+
+  const wasAlreadyVerified = isOwnerProtected || Boolean(existingVerifiedDoc && readBoolField(existingVerifiedDoc, "verified", false));
+  const nowIso = new Date(nowMs).toISOString();
+
+  if (publicDoc) {
+    await firestorePatchDoc(
+      projectId,
+      databaseId,
+      `users_public/${userId}`,
+      { verifiedOwner: { booleanValue: true } },
+      ["verifiedOwner"],
+      ctx.accessToken,
+      fetchImpl
+    );
+  }
+
+  if (isOwnerProtected) {
+    return jsonResponse(200, {
+      ok: true,
+      userId,
+      isVerified: true,
+      isOwnerProtected: true,
+      verifiedSource: "owner",
+      verifiedByUid: actor.uid,
+      verifiedAtMs: nowMs,
+      alreadyVerified: true,
+    });
+  }
+
+  if (!wasAlreadyVerified) {
+    const verifiedFields = {
+      userId: { stringValue: userId },
+      verified: { booleanValue: true },
+      verifiedByUid: { stringValue: actor.uid },
+      verifiedAt: { timestampValue: nowIso },
+      updatedAt: { timestampValue: nowIso },
+      note: { stringValue: note },
+    };
+    await firestorePatchDoc(
+      projectId,
+      databaseId,
+      `${VERIFIED_ACCOUNTS_COLLECTION}/${userId}`,
+      verifiedFields,
+      Object.keys(verifiedFields),
+      ctx.accessToken,
+      fetchImpl
+    );
+    const targetUsername = publicDoc ? (readStringField(publicDoc, "username") || "") : "";
+    const auditNote = note || (targetUsername ? `Granted verified badge to @${targetUsername}` : "Granted verified badge");
+    await writeAdminAuditLog({
+      projectId,
+      databaseId,
+      accessToken: ctx.accessToken,
+      fetchImpl,
+      nowMs,
+      actorUid: actor.uid,
+      action: "verified_badge_granted",
+      targetUserId: userId,
+      note: auditNote,
+    });
+  }
+
+  return jsonResponse(200, {
+    ok: true,
+    userId,
+    isVerified: true,
+    isOwnerProtected: false,
+    verifiedSource: "admin_grant",
+    verifiedByUid: wasAlreadyVerified
+      ? (readStringField(existingVerifiedDoc, "verifiedByUid") || actor.uid)
+      : actor.uid,
+    verifiedAtMs: wasAlreadyVerified
+      ? (readTimestampMs(existingVerifiedDoc, "verifiedAt") ?? nowMs)
+      : nowMs,
+    alreadyVerified: wasAlreadyVerified,
+  });
+}
+
+async function handleAdminVerifiedRevoke(request, env, projectId, databaseId, actor, fetchImpl, nowMs) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse(400, { error: "Malformed JSON body" });
+  }
+
+  const ctx = await requireVerifiedSessionAndOwner(
+    request,
+    env,
+    projectId,
+    databaseId,
+    actor,
+    fetchImpl,
+    nowMs,
+    true
+  );
+  if (ctx.errorResponse) return ctx.errorResponse;
+
+  const userId = typeof body?.userId === "string" ? body.userId.trim() : "";
+  if (!ID_REGEX.test(userId)) {
+    return jsonResponse(400, { error: "Invalid userId", code: "invalid_user_id" });
+  }
+  const ownerSet = parseOwnerUidSet(env);
+  if (ownerSet.has(userId)) {
+    return jsonResponse(403, {
+      error: "The VYNOZA owner account is permanently verified and cannot be revoked.",
+      code: "owner_protected",
+    });
+  }
+
+  const note = normalizeAdminVerifiedNote(body?.note);
+  const [publicDoc, existingVerifiedDoc] = await Promise.all([
+    firestoreGetDoc(projectId, databaseId, `users_public/${userId}`, ctx.accessToken, fetchImpl),
+    firestoreGetDoc(projectId, databaseId, `${VERIFIED_ACCOUNTS_COLLECTION}/${userId}`, ctx.accessToken, fetchImpl).catch(() => null),
+  ]);
+
+  if (!publicDoc && !existingVerifiedDoc) {
+    return jsonResponse(404, { error: "Account not found", code: "user_not_found" });
+  }
+
+  const wasGranted = Boolean(existingVerifiedDoc && readBoolField(existingVerifiedDoc, "verified", false));
+  const nowIso = new Date(nowMs).toISOString();
+
+  if (existingVerifiedDoc) {
+    const revokeFields = {
+      userId: { stringValue: userId },
+      verified: { booleanValue: false },
+      revokedByUid: { stringValue: actor.uid },
+      revokedAt: { timestampValue: nowIso },
+      updatedAt: { timestampValue: nowIso },
+      note: { stringValue: note },
+    };
+    await firestorePatchDoc(
+      projectId,
+      databaseId,
+      `${VERIFIED_ACCOUNTS_COLLECTION}/${userId}`,
+      revokeFields,
+      Object.keys(revokeFields),
+      ctx.accessToken,
+      fetchImpl
+    );
+  }
+
+  if (publicDoc) {
+    await firestorePatchDoc(
+      projectId,
+      databaseId,
+      `users_public/${userId}`,
+      { verifiedOwner: { booleanValue: false } },
+      ["verifiedOwner"],
+      ctx.accessToken,
+      fetchImpl
+    );
+  }
+
+  if (wasGranted) {
+    const targetUsername = publicDoc ? (readStringField(publicDoc, "username") || "") : "";
+    const auditNote = note || (targetUsername ? `Removed verified badge from @${targetUsername}` : "Removed verified badge");
+    await writeAdminAuditLog({
+      projectId,
+      databaseId,
+      accessToken: ctx.accessToken,
+      fetchImpl,
+      nowMs,
+      actorUid: actor.uid,
+      action: "verified_badge_revoked",
+      targetUserId: userId,
+      note: auditNote,
+    });
+  }
+
+  return jsonResponse(200, {
+    ok: true,
+    userId,
+    isVerified: false,
+    isOwnerProtected: false,
+    revokedByUid: actor.uid,
+    updatedAtMs: nowMs,
+  });
+}
+
+async function handleAdminUsersList(request, env, projectId, databaseId, actor, fetchImpl, nowMs) {
+  let body = {};
+  try {
+    const text = await request.text();
+    if (text.trim()) body = JSON.parse(text);
+  } catch {
+    return jsonResponse(400, { error: "Malformed JSON body" });
+  }
+
+  const ctx = await requireVerifiedSessionAndOwner(
+    request,
+    env,
+    projectId,
+    databaseId,
+    actor,
+    fetchImpl,
+    nowMs,
+    true
+  );
+  if (ctx.errorResponse) return ctx.errorResponse;
+
+  const query = normalizeAdminUserSearchQuery(body?.query);
+  const filter = normalizeAdminUserFilter(body?.filter);
+  const rawLimit = Number(body?.limit);
+  const limit = Number.isFinite(rawLimit)
+    ? Math.max(1, Math.min(ADMIN_USERS_MAX_LIMIT, Math.trunc(rawLimit)))
+    : ADMIN_USERS_DEFAULT_LIMIT;
+  const rawOffset = Number(body?.offset);
+  const offset = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.trunc(rawOffset) : 0;
+
+  const [publicDocs, privateDocs, statusDocs, reportDocs] = await Promise.all([
+    firestoreListDocs(projectId, databaseId, "users_public", ctx.accessToken, fetchImpl),
+    firestoreListDocs(projectId, databaseId, "users", ctx.accessToken, fetchImpl).catch(() => []),
+    firestoreListDocs(projectId, databaseId, ADMIN_USER_STATUS_COLLECTION, ctx.accessToken, fetchImpl).catch(() => []),
+    firestoreListDocs(projectId, databaseId, USER_REPORTS_COLLECTION, ctx.accessToken, fetchImpl).catch(() => []),
+  ]);
+
+  const publicByUid = new Map();
+  for (const doc of publicDocs) {
+    const uid = readStringField(doc, "userId") || extractDocIdFromName(doc?.name);
+    if (uid && ID_REGEX.test(uid)) publicByUid.set(uid, doc);
+  }
+  const privateByUid = new Map();
+  for (const doc of privateDocs) {
+    const uid = readStringField(doc, "userId") || extractDocIdFromName(doc?.name);
+    if (uid && ID_REGEX.test(uid)) privateByUid.set(uid, doc);
+  }
+  const statusByUid = new Map();
+  for (const doc of statusDocs) {
+    const uid = readStringField(doc, "userId") || extractDocIdFromName(doc?.name);
+    if (uid && ID_REGEX.test(uid)) statusByUid.set(uid, doc);
+  }
+  const reportsByUid = new Map();
+  for (const doc of reportDocs) {
+    const rep = serializeReportDoc(doc);
+    if (!rep.targetUserId) continue;
+    const list = reportsByUid.get(rep.targetUserId) || [];
+    list.push(rep);
+    reportsByUid.set(rep.targetUserId, list);
+  }
+
+  const allUids = Array.from(new Set([
+    ...publicByUid.keys(),
+    ...privateByUid.keys(),
+    ...statusByUid.keys(),
+  ]));
+
+  const adminTokenInfo = await getAdminUsersAccessToken(env, fetchImpl, nowMs);
+  const authLookup = adminTokenInfo.hasIdentityScope
+    ? await lookupFirebaseAuthUsersBatch(projectId, allUids, adminTokenInfo.accessToken, fetchImpl)
+    : { byUid: new Map(), available: false };
+
+  const allUsers = allUids
+    .map((uid) =>
+      buildAdminUserRecord(
+        uid,
+        publicByUid.get(uid) || null,
+        privateByUid.get(uid) || null,
+        statusByUid.get(uid) || null,
+        authLookup.byUid.get(uid) || null,
+        reportsByUid.get(uid) || []
+      )
+    )
+    .sort((a, b) => (b.createdAtMs - a.createdAtMs) || a.username.localeCompare(b.username));
+
+  const totalUsers = allUsers.length;
+  const restrictedUsers = allUsers.filter((u) => u.accountStatus === "restricted").length;
+  const activeUsers = totalUsers - restrictedUsers;
+  const reportedUsers = allUsers.filter((u) => u.reportsCount > 0).length;
+
+  const filteredUsers = allUsers.filter((user) => {
+    if (filter === "active" && user.accountStatus !== "active") return false;
+    if (filter === "restricted" && user.accountStatus !== "restricted") return false;
+    if (filter === "reported" && user.reportsCount <= 0) return false;
+    if (!query) return true;
+    const emailMatch = user.email ? user.email.toLowerCase().includes(query) : false;
+    return (
+      user.username.toLowerCase().includes(query) ||
+      user.displayName.toLowerCase().includes(query) ||
+      user.uid.toLowerCase().includes(query) ||
+      emailMatch
+    );
+  });
+
+  const pagedUsers = filteredUsers.slice(offset, offset + limit);
+  const nextOffset = offset + pagedUsers.length < filteredUsers.length ? offset + pagedUsers.length : null;
+
+  return jsonResponse(200, {
+    ok: true,
+    totalUsers,
+    activeUsers,
+    restrictedUsers,
+    reportedUsers,
+    filteredTotal: filteredUsers.length,
+    hasReportsData: reportDocs.length > 0,
+    authLookupAvailable: authLookup.available,
+    users: pagedUsers,
+    nextOffset,
+  });
+}
+
+async function handleAdminUserDetail(request, env, projectId, databaseId, actor, fetchImpl, nowMs) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse(400, { error: "Malformed JSON body" });
+  }
+
+  const ctx = await requireVerifiedSessionAndOwner(
+    request,
+    env,
+    projectId,
+    databaseId,
+    actor,
+    fetchImpl,
+    nowMs,
+    true
+  );
+  if (ctx.errorResponse) return ctx.errorResponse;
+
+  const targetUid = typeof body?.userId === "string" ? body.userId.trim() : "";
+  if (!ID_REGEX.test(targetUid)) {
+    return jsonResponse(400, { error: "Invalid userId", code: "invalid_user_id" });
+  }
+
+  const [publicDoc, privateDoc, statusDoc, postDocs, reportDocs] = await Promise.all([
+    firestoreGetDoc(projectId, databaseId, `users_public/${targetUid}`, ctx.accessToken, fetchImpl),
+    firestoreGetDoc(projectId, databaseId, `users/${targetUid}`, ctx.accessToken, fetchImpl).catch(() => null),
+    firestoreGetDoc(projectId, databaseId, `${ADMIN_USER_STATUS_COLLECTION}/${targetUid}`, ctx.accessToken, fetchImpl).catch(() => null),
+    firestoreRunQuery(
+      projectId,
+      databaseId,
+      {
+        from: [{ collectionId: "videos" }],
+        where: {
+          compositeFilter: {
+            op: "AND",
+            filters: [
+              {
+                fieldFilter: {
+                  field: { fieldPath: "authorId" },
+                  op: "EQUAL",
+                  value: { stringValue: targetUid },
+                },
+              },
+              {
+                fieldFilter: {
+                  field: { fieldPath: "visibility" },
+                  op: "EQUAL",
+                  value: { stringValue: "public" },
+                },
+              },
+            ],
+          },
+        },
+        limit: 30,
+      },
+      ctx.accessToken,
+      fetchImpl
+    ).catch(() => []),
+    firestoreRunQuery(
+      projectId,
+      databaseId,
+      {
+        from: [{ collectionId: USER_REPORTS_COLLECTION }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath: "targetUserId" },
+            op: "EQUAL",
+            value: { stringValue: targetUid },
+          },
+        },
+        limit: 30,
+      },
+      ctx.accessToken,
+      fetchImpl
+    ).catch(() => []),
+  ]);
+
+  const adminTokenInfo = await getAdminUsersAccessToken(env, fetchImpl, nowMs);
+  const authLookup = adminTokenInfo.hasIdentityScope
+    ? await lookupFirebaseAuthUsersBatch(projectId, [targetUid], adminTokenInfo.accessToken, fetchImpl)
+    : { byUid: new Map(), available: false };
+  const authInfo = authLookup.byUid.get(targetUid) || null;
+
+  if (!publicDoc && !privateDoc && !statusDoc && !authInfo) {
+    return jsonResponse(404, { error: "User account not found.", code: "user_not_found" });
+  }
+
+  const reports = reportDocs
+    .map(serializeReportDoc)
+    .sort((a, b) => b.createdAtMs - a.createdAtMs);
+  const posts = postDocs
+    .map(serializeAdminPublicPostDoc)
+    .sort((a, b) => b.createdAtMs - a.createdAtMs);
+
+  const user = buildAdminUserRecord(targetUid, publicDoc, privateDoc, statusDoc, authInfo, reports);
+  return jsonResponse(200, {
+    ok: true,
+    user,
+    posts,
+    reports,
+    authLookupAvailable: authLookup.available,
+  });
+}
+
+async function handleAdminUserStatusMutation(
+  request,
+  env,
+  projectId,
+  databaseId,
+  actor,
+  fetchImpl,
+  nowMs,
+  shouldRestrict
+) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse(400, { error: "Malformed JSON body" });
+  }
+
+  const ctx = await requireVerifiedSessionAndOwner(
+    request,
+    env,
+    projectId,
+    databaseId,
+    actor,
+    fetchImpl,
+    nowMs,
+    true
+  );
+  if (ctx.errorResponse) return ctx.errorResponse;
+
+  const targetUid = typeof body?.userId === "string" ? body.userId.trim() : "";
+  if (!ID_REGEX.test(targetUid)) {
+    return jsonResponse(400, { error: "Invalid userId", code: "invalid_user_id" });
+  }
+  if (targetUid === actor.uid) {
+    return jsonResponse(400, {
+      error: "You cannot restrict or modify your own administrator account here.",
+      code: "cannot_modify_self",
+    });
+  }
+  const ownerSet = parseOwnerUidSet(env);
+  if (ownerSet.has(targetUid)) {
+    return jsonResponse(403, {
+      error: "Administrator owner accounts cannot be restricted.",
+      code: "cannot_modify_owner",
+    });
+  }
+
+  const reason = shouldRestrict ? normalizeRestrictionReason(body?.reason) : "";
+  const route = shouldRestrict ? "/admin/users/restrict" : "/admin/users/restore";
+
+  const [publicDoc, privateDoc] = await Promise.all([
+    firestoreGetDoc(projectId, databaseId, `users_public/${targetUid}`, ctx.accessToken, fetchImpl),
+    firestoreGetDoc(projectId, databaseId, `users/${targetUid}`, ctx.accessToken, fetchImpl).catch(() => null),
+  ]);
+  if (!publicDoc && !privateDoc) {
+    return jsonResponse(404, { error: "User account not found.", code: "user_not_found" });
+  }
+
+  // Update Firebase Authentication disabled flag strictly on the backend using Identity Toolkit.
+  let adminToken;
+  try {
+    adminToken = await getGoogleAccessToken(env, fetchImpl, nowMs, {
+      scopes: ADMIN_SETUP_GOOGLE_OAUTH_SCOPES,
+      cacheKey: "google_oauth_admin_users",
+    });
+  } catch {
+    logWorkerDiagnostic(route, "oauth_identity_scope", "identity_scope_unavailable", 503);
+    return jsonResponse(503, {
+      error: "Service account is missing permission to update Firebase Authentication user status.",
+      code: "identity_toolkit_unavailable",
+    });
+  }
+
+  const updateRes = await fetchImpl(
+    `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/accounts:update`,
+    {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${adminToken}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        localId: targetUid,
+        disableUser: Boolean(shouldRestrict),
+      }),
+    }
+  );
+  if (!updateRes.ok) {
+    const errText = await updateRes.text();
+    const idpCode = extractIdentityToolkitErrorCode(errText);
+    if (idpCode === "USER_NOT_FOUND") {
+      return jsonResponse(404, {
+        error: "Firebase Authentication account not found for this user.",
+        code: "auth_user_not_found",
+      });
+    }
+    logWorkerDiagnostic(route, "identity_toolkit_update", "identity_toolkit_error", 503, {
+      upstreamStatus: updateRes.status,
+      reasonHint: idpCode,
+    });
+    return jsonResponse(503, {
+      error: shouldRestrict
+        ? "Unable to suspend this Firebase Authentication account right now."
+        : "Unable to restore this Firebase Authentication account right now.",
+      code: "identity_toolkit_error",
+    });
+  }
+
+  const nowIso = new Date(nowMs).toISOString();
+  const statusFields = shouldRestrict
+    ? {
+        userId: { stringValue: targetUid },
+        status: { stringValue: "restricted" },
+        restricted: { booleanValue: true },
+        reason: { stringValue: reason || "Restricted by administrator" },
+        restrictedAt: { timestampValue: nowIso },
+        restrictedByUid: { stringValue: actor.uid },
+        updatedAt: { timestampValue: nowIso },
+      }
+    : {
+        userId: { stringValue: targetUid },
+        status: { stringValue: "active" },
+        restricted: { booleanValue: false },
+        reason: { stringValue: "" },
+        restoredAt: { timestampValue: nowIso },
+        restoredByUid: { stringValue: actor.uid },
+        updatedAt: { timestampValue: nowIso },
+      };
+
+  const maskFields = shouldRestrict
+    ? ["userId", "status", "restricted", "reason", "restrictedAt", "restrictedByUid", "updatedAt"]
+    : ["userId", "status", "restricted", "reason", "restoredAt", "restoredByUid", "updatedAt"];
+
+  await firestorePatchDoc(
+    projectId,
+    databaseId,
+    `${ADMIN_USER_STATUS_COLLECTION}/${targetUid}`,
+    statusFields,
+    maskFields,
+    ctx.accessToken,
+    fetchImpl
+  );
+
+  // If restricting, revoke active device sessions so server-verified actions stop immediately.
+  if (shouldRestrict) {
+    const sessions = await firestoreListDocs(
+      projectId,
+      databaseId,
+      `users/${targetUid}/sessions`,
+      ctx.accessToken,
+      fetchImpl
+    ).catch(() => []);
+    for (const sessionDoc of sessions) {
+      const sessionId = extractDocIdFromName(sessionDoc?.name);
+      if (!sessionId || !ID_REGEX.test(sessionId)) continue;
+      const isRevoked = readBoolField(sessionDoc, "revoked", false);
+      if (isRevoked) continue;
+      await firestorePatchDoc(
+        projectId,
+        databaseId,
+        `users/${targetUid}/sessions/${sessionId}`,
+        {
+          revoked: { booleanValue: true },
+          lastActiveAt: { timestampValue: nowIso },
+          revokedAt: { timestampValue: nowIso },
+        },
+        ["revoked", "lastActiveAt", "revokedAt"],
+        ctx.accessToken,
+        fetchImpl
+      ).catch(() => null);
+    }
+  }
+
+  logWorkerDiagnostic(route, "user_status_update", shouldRestrict ? "restricted" : "restored", 200, {
+    targetUid,
+    actorUid: actor.uid,
+  });
+
+  return jsonResponse(200, {
+    ok: true,
+    userId: targetUid,
+    accountStatus: shouldRestrict ? "restricted" : "active",
+    authDisabled: Boolean(shouldRestrict),
+    reason: shouldRestrict ? (reason || "Restricted by administrator") : "",
+    updatedAtMs: nowMs,
+  });
+}
+
+async function handleReportSubmit(request, env, projectId, databaseId, actor, fetchImpl, nowMs) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse(400, { error: "Malformed JSON body", code: "invalid_json" });
+  }
+
+  const accessToken = await getGoogleAccessToken(env, fetchImpl, nowMs);
+  const sessionCheck = await verifyCallerSession(
+    request,
+    projectId,
+    databaseId,
+    actor,
+    accessToken,
+    fetchImpl,
+    nowMs
+  );
+  if (sessionCheck.errorResponse) return sessionCheck.errorResponse;
+
+  const targetType = String(body?.targetType || "").trim().toLowerCase();
+  if (targetType !== "video" && targetType !== "user") {
+    return jsonResponse(400, { error: "Invalid report target type.", code: "invalid_target_type" });
+  }
+
+  const reason = typeof body?.reason === "string" ? body.reason.trim() : "";
+  if (!REPORT_REASONS.has(reason)) {
+    return jsonResponse(400, { error: "Please select a valid report reason.", code: "invalid_reason" });
+  }
+
+  const details = typeof body?.details === "string"
+    ? body.details.replace(/[\r\n\t]+/g, " ").trim().slice(0, REPORT_MAX_DETAILS_LENGTH)
+    : "";
+
+  let targetUserId = typeof body?.targetUserId === "string" ? body.targetUserId.trim() : "";
+  const targetVideoId = typeof body?.targetVideoId === "string" ? body.targetVideoId.trim() : "";
+
+  if (targetType === "video") {
+    if (!ID_REGEX.test(targetVideoId)) {
+      return jsonResponse(400, { error: "Invalid video ID.", code: "invalid_target_id" });
+    }
+    const videoDoc = await firestoreGetDoc(projectId, databaseId, `videos/${targetVideoId}`, accessToken, fetchImpl);
+    if (!videoDoc) {
+      return jsonResponse(404, { error: "Reported video was not found.", code: "target_not_found" });
+    }
+    const authorId = readStringField(videoDoc, "authorId") || "";
+    if (!ID_REGEX.test(authorId)) {
+      return jsonResponse(404, { error: "Video author was not found.", code: "target_not_found" });
+    }
+    if (authorId === actor.uid) {
+      return jsonResponse(400, { error: "You cannot report your own video.", code: "cannot_report_self" });
+    }
+    targetUserId = authorId;
+  } else {
+    if (!ID_REGEX.test(targetUserId)) {
+      return jsonResponse(400, { error: "Invalid user ID.", code: "invalid_target_id" });
+    }
+    if (targetUserId === actor.uid) {
+      return jsonResponse(400, { error: "You cannot report your own account.", code: "cannot_report_self" });
+    }
+    const userDoc = await firestoreGetDoc(projectId, databaseId, `users_public/${targetUserId}`, accessToken, fetchImpl);
+    if (!userDoc) {
+      return jsonResponse(404, { error: "Reported account was not found.", code: "target_not_found" });
+    }
+  }
+
+  // Enforce per-user hourly rate limit & duplicate-report prevention against real stored reports.
+  const reporterReports = await firestoreRunQuery(
+    projectId,
+    databaseId,
+    {
+      from: [{ collectionId: USER_REPORTS_COLLECTION }],
+      where: {
+        fieldFilter: {
+          field: { fieldPath: "reporterUserId" },
+          op: "EQUAL",
+          value: { stringValue: actor.uid },
+        },
+      },
+      limit: 50,
+    },
+    accessToken,
+    fetchImpl
+  ).catch(() => []);
+
+  const windowStartMs = nowMs - REPORT_RATE_LIMIT_WINDOW_MS;
+  let recentCount = 0;
+  for (const doc of reporterReports) {
+    const existingReport = serializeReportDoc(doc);
+    if (existingReport.createdAtMs >= windowStartMs) {
+      recentCount += 1;
+    }
+    const sameTarget = targetType === "video"
+      ? existingReport.targetType === "video" && existingReport.targetVideoId === targetVideoId
+      : existingReport.targetType === "user" && existingReport.targetUserId === targetUserId;
+    if (sameTarget && (existingReport.status === "new" || existingReport.status === "reviewed")) {
+      return jsonResponse(409, {
+        error: "You have already submitted an active report for this content.",
+        code: "duplicate_report",
+      });
+    }
+  }
+  if (recentCount >= REPORT_RATE_LIMIT_MAX_PER_HOUR) {
+    return jsonResponse(429, {
+      error: "Report limit reached. Please wait before submitting another report.",
+      code: "report_rate_limited",
+    });
+  }
+
+  const reportId = generateServerReportId(nowMs);
+  const nowIso = new Date(nowMs).toISOString();
+  const fields = {
+    reportId: { stringValue: reportId },
+    targetType: { stringValue: targetType },
+    targetUserId: { stringValue: targetUserId },
+    reporterUserId: { stringValue: actor.uid },
+    reason: { stringValue: reason },
+    details: { stringValue: details },
+    status: { stringValue: "new" },
+    createdAt: { timestampValue: nowIso },
+    updatedAt: { timestampValue: nowIso },
+  };
+  if (targetType === "video") {
+    fields.targetVideoId = { stringValue: targetVideoId };
+  }
+
+  await firestoreCreateDocIfNotExists(
+    projectId,
+    databaseId,
+    `${USER_REPORTS_COLLECTION}/${reportId}`,
+    fields,
+    accessToken,
+    fetchImpl
+  );
+
+  logWorkerDiagnostic("/reports/submit", "report_submit", "created", 201, {
+    targetType,
+    reportId,
+  });
+
+  return jsonResponse(201, {
+    ok: true,
+    reportId,
+    status: "new",
+    targetType,
+    createdAtMs: nowMs,
+  });
+}
+
+async function handleAdminModerationList(request, env, projectId, databaseId, actor, fetchImpl, nowMs) {
+  let body = {};
+  try {
+    const text = await request.text();
+    if (text.trim()) body = JSON.parse(text);
+  } catch {
+    return jsonResponse(400, { error: "Malformed JSON body", code: "invalid_json" });
+  }
+
+  const ctx = await requireVerifiedSessionAndOwner(
+    request,
+    env,
+    projectId,
+    databaseId,
+    actor,
+    fetchImpl,
+    nowMs,
+    true
+  );
+  if (ctx.errorResponse) return ctx.errorResponse;
+
+  const requestedStatus = String(body?.status || "new").trim().toLowerCase();
+  const normalizedFilter = requestedStatus === "all"
+    ? "all"
+    : (MODERATION_STATUSES.has(requestedStatus) ? normalizeReportStatus(requestedStatus) : "new");
+
+  const [reportDocs, publicDocs, videoDocs, statusDocs] = await Promise.all([
+    firestoreListDocs(projectId, databaseId, USER_REPORTS_COLLECTION, ctx.accessToken, fetchImpl).catch(() => []),
+    firestoreListDocs(projectId, databaseId, "users_public", ctx.accessToken, fetchImpl).catch(() => []),
+    firestoreListDocs(projectId, databaseId, "videos", ctx.accessToken, fetchImpl).catch(() => []),
+    firestoreListDocs(projectId, databaseId, ADMIN_USER_STATUS_COLLECTION, ctx.accessToken, fetchImpl).catch(() => []),
+  ]);
+
+  const publicByUid = new Map();
+  for (const doc of publicDocs) {
+    const uid = readStringField(doc, "userId") || extractDocIdFromName(doc?.name);
+    if (uid) publicByUid.set(uid, doc);
+  }
+  const videoById = new Map();
+  for (const doc of videoDocs) {
+    const vid = extractDocIdFromName(doc?.name);
+    if (vid) videoById.set(vid, doc);
+  }
+  const restrictedByUid = new Map();
+  for (const doc of statusDocs) {
+    const uid = readStringField(doc, "userId") || extractDocIdFromName(doc?.name);
+    if (uid) {
+      const restricted = readBoolField(doc, "restricted", false) || readStringField(doc, "status") === "restricted";
+      restrictedByUid.set(uid, restricted);
+    }
+  }
+
+  const allReports = reportDocs
+    .map((doc) => {
+      const rep = serializeReportDoc(doc);
+      const targetUserDoc = publicByUid.get(rep.targetUserId) || null;
+      const reporterDoc = publicByUid.get(rep.reporterUserId) || null;
+      const videoDoc = rep.targetVideoId ? (videoById.get(rep.targetVideoId) || null) : null;
+      return {
+        ...rep,
+        targetUsername: readStringField(targetUserDoc, "username") || "",
+        targetDisplayName: readStringField(targetUserDoc, "displayName") || "",
+        targetAvatarUrl: readStringField(targetUserDoc, "avatarUrl"),
+        targetAccountStatus: restrictedByUid.get(rep.targetUserId) ? "restricted" : "active",
+        reporterUsername: readStringField(reporterDoc, "username") || "",
+        reporterDisplayName: readStringField(reporterDoc, "displayName") || "",
+        videoCaption: videoDoc ? (readStringField(videoDoc, "caption") || "") : null,
+        videoVisibility: videoDoc ? (readStringField(videoDoc, "visibility") || "public") : null,
+        videoModerationHidden: videoDoc ? readBoolField(videoDoc, "moderationHidden", false) : false,
+        videoExists: rep.targetType === "video" ? Boolean(videoDoc) : false,
+      };
+    })
+    .sort((a, b) => (b.createdAtMs - a.createdAtMs));
+
+  const counts = {
+    new: 0,
+    reviewed: 0,
+    dismissed: 0,
+    actioned: 0,
+    all: allReports.length,
+  };
+  for (const rep of allReports) {
+    if (rep.status === "new") counts.new += 1;
+    else if (rep.status === "reviewed") counts.reviewed += 1;
+    else if (rep.status === "dismissed") counts.dismissed += 1;
+    else if (rep.status === "actioned") counts.actioned += 1;
+  }
+
+  const filtered = normalizedFilter === "all"
+    ? allReports
+    : allReports.filter((rep) => rep.status === normalizedFilter);
+
+  return jsonResponse(200, {
+    ok: true,
+    filter: normalizedFilter,
+    counts,
+    reports: filtered,
+  });
+}
+
+async function handleAdminModerationAction(request, env, projectId, databaseId, actor, fetchImpl, nowMs) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse(400, { error: "Malformed JSON body", code: "invalid_json" });
+  }
+
+  const ctx = await requireVerifiedSessionAndOwner(
+    request,
+    env,
+    projectId,
+    databaseId,
+    actor,
+    fetchImpl,
+    nowMs,
+    true
+  );
+  if (ctx.errorResponse) return ctx.errorResponse;
+
+  const reportId = typeof body?.reportId === "string" ? body.reportId.trim() : "";
+  const action = typeof body?.action === "string" ? body.action.trim().toLowerCase() : "";
+  const note = typeof body?.note === "string"
+    ? body.note.replace(/[\r\n\t]+/g, " ").trim().slice(0, 300)
+    : "";
+
+  if (!ID_REGEX.test(reportId)) {
+    return jsonResponse(400, { error: "Invalid reportId", code: "invalid_report_id" });
+  }
+  if (!MODERATION_ACTIONS.has(action)) {
+    return jsonResponse(400, { error: "Unsupported moderation action.", code: "invalid_action" });
+  }
+
+  const reportPath = `${USER_REPORTS_COLLECTION}/${reportId}`;
+  const reportDoc = await firestoreGetDoc(projectId, databaseId, reportPath, ctx.accessToken, fetchImpl);
+  if (!reportDoc) {
+    return jsonResponse(404, { error: "Report not found.", code: "report_not_found" });
+  }
+
+  const rep = serializeReportDoc(reportDoc);
+  const nowIso = new Date(nowMs).toISOString();
+  let nextStatus = rep.status;
+  let videoModerationHidden = null;
+  let targetAccountStatus = null;
+
+  if (action === "mark_reviewed") {
+    nextStatus = "reviewed";
+  } else if (action === "dismiss") {
+    nextStatus = "dismissed";
+  } else if (action === "mark_actioned") {
+    nextStatus = "actioned";
+  } else if (action === "hide_video") {
+    if (!rep.targetVideoId || !ID_REGEX.test(rep.targetVideoId)) {
+      return jsonResponse(400, { error: "This report does not target a video.", code: "missing_target_video" });
+    }
+    const videoDoc = await firestoreGetDoc(projectId, databaseId, `videos/${rep.targetVideoId}`, ctx.accessToken, fetchImpl);
+    if (!videoDoc) {
+      return jsonResponse(404, { error: "Target video not found.", code: "target_not_found" });
+    }
+    const currentVisibility = readStringField(videoDoc, "visibility") || "public";
+    const previousVisibility = readStringField(videoDoc, "moderationPreviousVisibility") || currentVisibility;
+    await firestorePatchDoc(
+      projectId,
+      databaseId,
+      `videos/${rep.targetVideoId}`,
+      {
+        visibility: { stringValue: "private" },
+        moderationHidden: { booleanValue: true },
+        moderationPreviousVisibility: { stringValue: previousVisibility },
+        moderationHiddenAt: { timestampValue: nowIso },
+        moderationHiddenByUid: { stringValue: actor.uid },
+        updatedAt: { timestampValue: nowIso },
+      },
+      ["visibility", "moderationHidden", "moderationPreviousVisibility", "moderationHiddenAt", "moderationHiddenByUid", "updatedAt"],
+      ctx.accessToken,
+      fetchImpl
+    );
+    videoModerationHidden = true;
+    nextStatus = "actioned";
+  } else if (action === "restore_video") {
+    if (!rep.targetVideoId || !ID_REGEX.test(rep.targetVideoId)) {
+      return jsonResponse(400, { error: "This report does not target a video.", code: "missing_target_video" });
+    }
+    const videoDoc = await firestoreGetDoc(projectId, databaseId, `videos/${rep.targetVideoId}`, ctx.accessToken, fetchImpl);
+    if (!videoDoc) {
+      return jsonResponse(404, { error: "Target video not found.", code: "target_not_found" });
+    }
+    const prevVisibility = readStringField(videoDoc, "moderationPreviousVisibility");
+    const restoredVisibility = prevVisibility === "followers" || prevVisibility === "private" || prevVisibility === "public"
+      ? prevVisibility
+      : "public";
+    await firestorePatchDoc(
+      projectId,
+      databaseId,
+      `videos/${rep.targetVideoId}`,
+      {
+        visibility: { stringValue: restoredVisibility },
+        moderationHidden: { booleanValue: false },
+        moderationRestoredAt: { timestampValue: nowIso },
+        moderationRestoredByUid: { stringValue: actor.uid },
+        updatedAt: { timestampValue: nowIso },
+      },
+      ["visibility", "moderationHidden", "moderationRestoredAt", "moderationRestoredByUid", "updatedAt"],
+      ctx.accessToken,
+      fetchImpl
+    );
+    videoModerationHidden = false;
+    nextStatus = "actioned";
+  } else if (action === "restrict_user" || action === "restore_user") {
+    if (!rep.targetUserId || !ID_REGEX.test(rep.targetUserId)) {
+      return jsonResponse(400, { error: "This report does not target a valid account.", code: "invalid_user_id" });
+    }
+    const syntheticReq = new Request(request.url, {
+      method: "POST",
+      headers: request.headers,
+      body: JSON.stringify({
+        userId: rep.targetUserId,
+        reason: note || `Moderation action from report ${reportId}: ${rep.reason}`,
+      }),
+    });
+    const statusRes = await handleAdminUserStatusMutation(
+      syntheticReq,
+      env,
+      projectId,
+      databaseId,
+      actor,
+      fetchImpl,
+      nowMs,
+      action === "restrict_user"
+    );
+    if (!statusRes.ok) {
+      return statusRes;
+    }
+    targetAccountStatus = action === "restrict_user" ? "restricted" : "active";
+    nextStatus = "actioned";
+  }
+
+  await firestorePatchDoc(
+    projectId,
+    databaseId,
+    reportPath,
+    {
+      status: { stringValue: nextStatus },
+      moderatorNote: { stringValue: note },
+      reviewedByUid: { stringValue: actor.uid },
+      reviewedAt: { timestampValue: nowIso },
+      lastAction: { stringValue: action },
+      updatedAt: { timestampValue: nowIso },
+    },
+    ["status", "moderatorNote", "reviewedByUid", "reviewedAt", "lastAction", "updatedAt"],
+    ctx.accessToken,
+    fetchImpl
+  );
+
+  await writeAdminAuditLog({
+    projectId,
+    databaseId,
+    accessToken: ctx.accessToken,
+    fetchImpl,
+    nowMs,
+    actorUid: actor.uid,
+    action,
+    reportId,
+    targetUserId: rep.targetUserId || null,
+    targetVideoId: rep.targetVideoId || null,
+    note,
+  });
+
+  logWorkerDiagnostic("/admin/moderation/action", "moderation_action", action, 200, {
+    reportId,
+    nextStatus,
+  });
+
+  return jsonResponse(200, {
+    ok: true,
+    reportId,
+    status: nextStatus,
+    action,
+    videoModerationHidden,
+    targetAccountStatus,
+    updatedAtMs: nowMs,
+  });
+}
+
+// =============================================================================
+// Smart App Updater Diagnostics & Owner Error Reporting
+// =============================================================================
+
+const UPDATE_ERROR_REPORTS_COLLECTION = "update_error_reports";
+const UPDATE_TELEMETRY_COLLECTION = "update_telemetry_counters";
+const UPDATE_TELEMETRY_SUMMARY_DOC = "summary";
+const UPDATE_REPORT_MAX_DESCRIPTION_LENGTH = 300;
+const UPDATE_REPORT_MAX_NOTE_LENGTH = 300;
+const UPDATE_REPORT_RATE_LIMIT_MAX_PER_HOUR = 10;
+const UPDATE_REPORT_RATE_LIMIT_WINDOW_MS = 60 * 60 * 1000;
+const UPDATE_EVENT_RATE_LIMIT_MAX_PER_HOUR = 30;
+const UPDATE_EVENT_TYPES = new Set(["attempt", "download_success"]);
+const UPDATE_ERROR_CATEGORIES = new Set([
+  "network",
+  "certificate_tls",
+  "timeout",
+  "server_http",
+  "storage",
+  "checksum_mismatch",
+  "invalid_apk",
+  "install_permission",
+  "installer_launch",
+  "unknown",
+]);
+const UPDATE_DOWNLOAD_STAGES = new Set([
+  "check_release",
+  "fetch_metadata",
+  "download_apk",
+  "verify_apk",
+  "permission",
+  "install",
+]);
+const UPDATE_REPORT_STATUSES = new Set(["new", "investigating", "resolved"]);
+const UPDATE_REPORT_ALLOWED_KEYS = new Set([
+  "appVersionName",
+  "appVersionCode",
+  "androidVersion",
+  "androidSdkInt",
+  "deviceManufacturer",
+  "deviceModel",
+  "errorCategory",
+  "downloadStage",
+  "targetVersionName",
+  "targetVersionCode",
+  "httpStatus",
+  "timestampMs",
+  "userDescription",
+]);
+
+const updateEventRateBuckets = new Map();
+
+function generateServerUpdateReportId(nowMs) {
+  const randomBytes = new Uint8Array(6);
+  crypto.getRandomValues(randomBytes);
+  const hex = Array.from(randomBytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+  return `uerr_${nowMs}_${hex}`;
+}
+
+function sanitizeShortText(value, maxLen) {
+  if (typeof value !== "string") return "";
+  return value.replace(/[\x00-\x1F\x7F]+/g, " ").replace(/\s+/g, " ").trim().slice(0, maxLen);
+}
+
+function normalizeUpdateReportStatus(raw) {
+  const normalized = String(raw || "").trim().toLowerCase();
+  return UPDATE_REPORT_STATUSES.has(normalized) ? normalized : "new";
+}
+
+function serializeUpdateReportDoc(doc) {
+  const reportId = readStringField(doc, "reportId") || extractDocIdFromName(doc?.name) || "";
+  const createdAtMs = readTimestampMs(doc, "createdAt") ?? 0;
+  const updatedAtMs = readTimestampMs(doc, "updatedAt") ?? createdAtMs;
+  const clientTimestampMs = readIntegerField(doc, "clientTimestampMs") ?? createdAtMs;
+  return {
+    reportId,
+    appVersionName: readStringField(doc, "appVersionName") || "unknown",
+    appVersionCode: readIntegerField(doc, "appVersionCode") ?? 0,
+    androidVersion: readStringField(doc, "androidVersion") || "unknown",
+    androidSdkInt: readIntegerField(doc, "androidSdkInt") ?? 0,
+    deviceManufacturer: readStringField(doc, "deviceManufacturer") || "unknown",
+    deviceModel: readStringField(doc, "deviceModel") || "unknown",
+    errorCategory: readStringField(doc, "errorCategory") || "unknown",
+    downloadStage: readStringField(doc, "downloadStage") || "check_release",
+    targetVersionName: readStringField(doc, "targetVersionName") || null,
+    targetVersionCode: readIntegerField(doc, "targetVersionCode"),
+    httpStatus: readIntegerField(doc, "httpStatus"),
+    userDescription: readStringField(doc, "userDescription") || "",
+    status: normalizeUpdateReportStatus(readStringField(doc, "status")),
+    ownerNote: readStringField(doc, "ownerNote") || "",
+    clientTimestampMs,
+    createdAtMs,
+    updatedAtMs,
+  };
+}
+
+function checkUpdateEventRateLimit(uid, nowMs) {
+  const windowStart = nowMs - UPDATE_REPORT_RATE_LIMIT_WINDOW_MS;
+  const existing = updateEventRateBuckets.get(uid) || [];
+  const recent = existing.filter((ts) => ts >= windowStart);
+  if (recent.length >= UPDATE_EVENT_RATE_LIMIT_MAX_PER_HOUR) {
+    updateEventRateBuckets.set(uid, recent);
+    return false;
+  }
+  recent.push(nowMs);
+  updateEventRateBuckets.set(uid, recent);
+  return true;
+}
+
+async function handleUpdateDiagnosticsEvent(request, env, projectId, databaseId, actor, fetchImpl, nowMs) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse(400, { error: "Malformed JSON body", code: "invalid_json" });
+  }
+
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return jsonResponse(400, { error: "Invalid request payload.", code: "invalid_payload" });
+  }
+
+  const accessToken = await getGoogleAccessToken(env, fetchImpl, nowMs);
+  const sessionCheck = await verifyCallerSession(
+    request,
+    projectId,
+    databaseId,
+    actor,
+    accessToken,
+    fetchImpl,
+    nowMs
+  );
+  if (sessionCheck.errorResponse) return sessionCheck.errorResponse;
+
+  const eventType = String(body.eventType || "").trim().toLowerCase();
+  if (!UPDATE_EVENT_TYPES.has(eventType)) {
+    return jsonResponse(400, { error: "Invalid update event type.", code: "invalid_event_type" });
+  }
+
+  if (!checkUpdateEventRateLimit(actor.uid, nowMs)) {
+    return jsonResponse(429, { error: "Update event rate limit exceeded.", code: "event_rate_limited" });
+  }
+
+  const docPath = `${UPDATE_TELEMETRY_COLLECTION}/${UPDATE_TELEMETRY_SUMMARY_DOC}`;
+  const existing = await firestoreGetDoc(projectId, databaseId, docPath, accessToken, fetchImpl).catch(() => null);
+  let totalAttempts = Math.max(0, readIntegerField(existing, "totalAttempts") ?? 0);
+  let successfulDownloads = Math.max(0, readIntegerField(existing, "successfulDownloads") ?? 0);
+
+  if (eventType === "attempt") {
+    totalAttempts += 1;
+  } else if (eventType === "download_success") {
+    successfulDownloads += 1;
+  }
+
+  const nowIso = new Date(nowMs).toISOString();
+  await firestorePatchDoc(
+    projectId,
+    databaseId,
+    docPath,
+    {
+      totalAttempts: { integerValue: String(totalAttempts) },
+      successfulDownloads: { integerValue: String(successfulDownloads) },
+      updatedAt: { timestampValue: nowIso },
+    },
+    ["totalAttempts", "successfulDownloads", "updatedAt"],
+    accessToken,
+    fetchImpl
+  );
+
+  return jsonResponse(200, {
+    ok: true,
+    eventType,
+    totalAttempts,
+    successfulDownloads,
+  });
+}
+
+async function handleUpdateDiagnosticsReport(request, env, projectId, databaseId, actor, fetchImpl, nowMs) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse(400, { error: "Malformed JSON body", code: "invalid_json" });
+  }
+
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return jsonResponse(400, { error: "Invalid report payload.", code: "invalid_payload" });
+  }
+
+  // Strictly reject unexpected fields so passwords, auth tokens, or private files cannot be accepted.
+  for (const key of Object.keys(body)) {
+    if (!UPDATE_REPORT_ALLOWED_KEYS.has(key)) {
+      return jsonResponse(400, { error: "Unexpected field in update report.", code: "unexpected_field" });
+    }
+  }
+
+  const accessToken = await getGoogleAccessToken(env, fetchImpl, nowMs);
+  const sessionCheck = await verifyCallerSession(
+    request,
+    projectId,
+    databaseId,
+    actor,
+    accessToken,
+    fetchImpl,
+    nowMs
+  );
+  if (sessionCheck.errorResponse) return sessionCheck.errorResponse;
+
+  const appVersionName = sanitizeShortText(body.appVersionName, 40);
+  const appVersionCode = Number(body.appVersionCode);
+  const androidVersion = sanitizeShortText(body.androidVersion, 32);
+  const androidSdkInt = Number(body.androidSdkInt);
+  const deviceManufacturer = sanitizeShortText(body.deviceManufacturer, 60);
+  const deviceModel = sanitizeShortText(body.deviceModel, 80);
+  const errorCategory = String(body.errorCategory || "").trim().toLowerCase();
+  const downloadStage = String(body.downloadStage || "").trim().toLowerCase();
+  const targetVersionName = body.targetVersionName ? sanitizeShortText(body.targetVersionName, 40) : null;
+  const targetVersionCodeRaw = body.targetVersionCode;
+  const targetVersionCode =
+    targetVersionCodeRaw !== undefined && targetVersionCodeRaw !== null && Number.isInteger(Number(targetVersionCodeRaw)) && Number(targetVersionCodeRaw) > 0
+      ? Number(targetVersionCodeRaw)
+      : null;
+  const httpStatusRaw = body.httpStatus;
+  const httpStatus =
+    httpStatusRaw !== undefined && httpStatusRaw !== null && Number.isInteger(Number(httpStatusRaw)) && Number(httpStatusRaw) >= 100 && Number(httpStatusRaw) <= 599
+      ? Number(httpStatusRaw)
+      : null;
+  const rawTimestampMs = Number(body.timestampMs);
+  const clientTimestampMs =
+    Number.isFinite(rawTimestampMs) && rawTimestampMs > 0
+      ? Math.min(Math.trunc(rawTimestampMs), nowMs + 24 * 60 * 60 * 1000)
+      : nowMs;
+  const userDescription = sanitizeShortText(body.userDescription, UPDATE_REPORT_MAX_DESCRIPTION_LENGTH);
+
+  if (!appVersionName || !Number.isInteger(appVersionCode) || appVersionCode <= 0) {
+    return jsonResponse(400, { error: "Valid app version information is required.", code: "invalid_app_version" });
+  }
+  if (!androidVersion || !Number.isInteger(androidSdkInt) || androidSdkInt < 21 || androidSdkInt > 100) {
+    return jsonResponse(400, { error: "Valid Android version information is required.", code: "invalid_android_version" });
+  }
+  if (!deviceManufacturer || !deviceModel) {
+    return jsonResponse(400, { error: "Valid device model information is required.", code: "invalid_device" });
+  }
+  if (!UPDATE_ERROR_CATEGORIES.has(errorCategory)) {
+    return jsonResponse(400, { error: "Invalid error category.", code: "invalid_error_category" });
+  }
+  if (!UPDATE_DOWNLOAD_STAGES.has(downloadStage)) {
+    return jsonResponse(400, { error: "Invalid download stage.", code: "invalid_download_stage" });
+  }
+
+  // Per-user hourly rate limit backed by stored reports.
+  const existingReports = await firestoreRunQuery(
+    projectId,
+    databaseId,
+    {
+      from: [{ collectionId: UPDATE_ERROR_REPORTS_COLLECTION }],
+      where: {
+        fieldFilter: {
+          field: { fieldPath: "reporterUserId" },
+          op: "EQUAL",
+          value: { stringValue: actor.uid },
+        },
+      },
+      limit: 50,
+    },
+    accessToken,
+    fetchImpl
+  ).catch(() => []);
+
+  const windowStartMs = nowMs - UPDATE_REPORT_RATE_LIMIT_WINDOW_MS;
+  let recentCount = 0;
+  for (const doc of existingReports) {
+    const createdAtMs = readTimestampMs(doc, "createdAt") ?? 0;
+    if (createdAtMs >= windowStartMs) {
+      recentCount += 1;
+    }
+  }
+  if (recentCount >= UPDATE_REPORT_RATE_LIMIT_MAX_PER_HOUR) {
+    return jsonResponse(429, {
+      error: "Report limit reached. Please wait before submitting another update report.",
+      code: "update_report_rate_limited",
+    });
+  }
+
+  const reportId = generateServerUpdateReportId(nowMs);
+  const nowIso = new Date(nowMs).toISOString();
+  const fields = {
+    reportId: { stringValue: reportId },
+    reporterUserId: { stringValue: actor.uid },
+    appVersionName: { stringValue: appVersionName },
+    appVersionCode: { integerValue: String(appVersionCode) },
+    androidVersion: { stringValue: androidVersion },
+    androidSdkInt: { integerValue: String(androidSdkInt) },
+    deviceManufacturer: { stringValue: deviceManufacturer },
+    deviceModel: { stringValue: deviceModel },
+    errorCategory: { stringValue: errorCategory },
+    downloadStage: { stringValue: downloadStage },
+    userDescription: { stringValue: userDescription },
+    status: { stringValue: "new" },
+    ownerNote: { stringValue: "" },
+    clientTimestampMs: { integerValue: String(clientTimestampMs) },
+    createdAt: { timestampValue: nowIso },
+    updatedAt: { timestampValue: nowIso },
+  };
+  if (targetVersionName) fields.targetVersionName = { stringValue: targetVersionName };
+  if (targetVersionCode !== null) fields.targetVersionCode = { integerValue: String(targetVersionCode) };
+  if (httpStatus !== null) fields.httpStatus = { integerValue: String(httpStatus) };
+
+  await firestoreCreateDocIfNotExists(
+    projectId,
+    databaseId,
+    `${UPDATE_ERROR_REPORTS_COLLECTION}/${reportId}`,
+    fields,
+    accessToken,
+    fetchImpl
+  );
+
+  logWorkerDiagnostic("/updates/diagnostics/report", "update_report_submit", errorCategory, 201, {
+    reportId,
+    downloadStage,
+    errorCategory,
+  });
+
+  return jsonResponse(201, {
+    ok: true,
+    reportId,
+    status: "new",
+    createdAtMs: nowMs,
+  });
+}
+
+async function handleAdminUpdateDiagnosticsList(request, env, projectId, databaseId, actor, fetchImpl, nowMs) {
+  let body = {};
+  try {
+    const text = await request.text();
+    if (text.trim()) body = JSON.parse(text);
+  } catch {
+    return jsonResponse(400, { error: "Malformed JSON body", code: "invalid_json" });
+  }
+
+  const ctx = await requireVerifiedSessionAndOwner(
+    request,
+    env,
+    projectId,
+    databaseId,
+    actor,
+    fetchImpl,
+    nowMs,
+    true
+  );
+  if (ctx.errorResponse) return ctx.errorResponse;
+
+  const requestedStatus = String(body?.status || "all").trim().toLowerCase();
+  const filter = requestedStatus === "all" || !UPDATE_REPORT_STATUSES.has(requestedStatus)
+    ? "all"
+    : requestedStatus;
+
+  const [reportDocs, summaryDoc] = await Promise.all([
+    firestoreListDocs(projectId, databaseId, UPDATE_ERROR_REPORTS_COLLECTION, ctx.accessToken, fetchImpl).catch(() => []),
+    firestoreGetDoc(
+      projectId,
+      databaseId,
+      `${UPDATE_TELEMETRY_COLLECTION}/${UPDATE_TELEMETRY_SUMMARY_DOC}`,
+      ctx.accessToken,
+      fetchImpl
+    ).catch(() => null),
+  ]);
+
+  const allReports = reportDocs
+    .map(serializeUpdateReportDoc)
+    .sort((a, b) => b.createdAtMs - a.createdAtMs);
+
+  const counts = {
+    new: 0,
+    investigating: 0,
+    resolved: 0,
+    total: allReports.length,
+  };
+  for (const rep of allReports) {
+    if (rep.status === "new") counts.new += 1;
+    else if (rep.status === "investigating") counts.investigating += 1;
+    else if (rep.status === "resolved") counts.resolved += 1;
+  }
+
+  const totalAttempts = Math.max(0, readIntegerField(summaryDoc, "totalAttempts") ?? 0);
+  const successfulDownloads = Math.max(0, readIntegerField(summaryDoc, "successfulDownloads") ?? 0);
+  const filteredReports = filter === "all"
+    ? allReports
+    : allReports.filter((rep) => rep.status === filter);
+
+  return jsonResponse(200, {
+    ok: true,
+    filter,
+    summary: {
+      totalAttempts,
+      successfulDownloads,
+      counts,
+    },
+    reports: filteredReports,
+  });
+}
+
+async function handleAdminUpdateDiagnosticsAction(request, env, projectId, databaseId, actor, fetchImpl, nowMs) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse(400, { error: "Malformed JSON body", code: "invalid_json" });
+  }
+
+  const ctx = await requireVerifiedSessionAndOwner(
+    request,
+    env,
+    projectId,
+    databaseId,
+    actor,
+    fetchImpl,
+    nowMs,
+    true
+  );
+  if (ctx.errorResponse) return ctx.errorResponse;
+
+  const reportId = typeof body?.reportId === "string" ? body.reportId.trim() : "";
+  const status = String(body?.status || "").trim().toLowerCase();
+  const note = sanitizeShortText(body?.note, UPDATE_REPORT_MAX_NOTE_LENGTH);
+
+  if (!ID_REGEX.test(reportId)) {
+    return jsonResponse(400, { error: "Invalid reportId.", code: "invalid_report_id" });
+  }
+  if (!UPDATE_REPORT_STATUSES.has(status)) {
+    return jsonResponse(400, { error: "Invalid report status.", code: "invalid_status" });
+  }
+
+  const reportPath = `${UPDATE_ERROR_REPORTS_COLLECTION}/${reportId}`;
+  const existing = await firestoreGetDoc(projectId, databaseId, reportPath, ctx.accessToken, fetchImpl);
+  if (!existing) {
+    return jsonResponse(404, { error: "Update report not found.", code: "report_not_found" });
+  }
+
+  const nowIso = new Date(nowMs).toISOString();
+  await firestorePatchDoc(
+    projectId,
+    databaseId,
+    reportPath,
+    {
+      status: { stringValue: status },
+      ownerNote: { stringValue: note },
+      updatedAt: { timestampValue: nowIso },
+      updatedByUid: { stringValue: actor.uid },
+    },
+    ["status", "ownerNote", "updatedAt", "updatedByUid"],
+    ctx.accessToken,
+    fetchImpl
+  );
+
+  await writeAdminAuditLog({
+    projectId,
+    databaseId,
+    accessToken: ctx.accessToken,
+    fetchImpl,
+    nowMs,
+    actorUid: actor.uid,
+    action: `update_report_${status}`,
+    reportId,
+    note,
+  });
+
+  return jsonResponse(200, {
+    ok: true,
+    reportId,
+    status,
+    ownerNote: note,
+    updatedAtMs: nowMs,
+  });
+}
+
 async function dispatchRequest(request, env, dependencies = {}) {
   const fetchImpl = dependencies.fetchImpl || fetch;
   const nowMs = dependencies.nowMs ? dependencies.nowMs() : Date.now();
@@ -3423,6 +5834,13 @@ async function dispatchRequest(request, env, dependencies = {}) {
 
   if (request.method === "GET" && url.pathname === "/health") {
     return jsonResponse(200, { ok: true, service: "vynoza-push-worker" });
+  }
+
+  if (
+    request.method === "GET" &&
+    (/^\/(?:v|video)\/[^/]+$/.test(url.pathname) || /^\/(?:u|user)\/[^/]+$/.test(url.pathname))
+  ) {
+    return handleShareLandingPage(url, env, fetchImpl, nowMs);
   }
 
   if (request.method !== "POST") {
@@ -3439,6 +5857,7 @@ async function dispatchRequest(request, env, dependencies = {}) {
     "/media/playback-url",
     "/discover/creators",
     "/discover/username",
+    "/reports/submit",
     "/music/admin/setup/status",
     "/music/admin/setup/login",
     "/music/admin/setup/complete",
@@ -3447,6 +5866,23 @@ async function dispatchRequest(request, env, dependencies = {}) {
     "/music/admin/tracks/list",
     "/music/admin/tracks/save",
     "/music/admin/delete",
+    "/admin/users/list",
+    "/admin/users/detail",
+    "/admin/users/restrict",
+    "/admin/users/restore",
+    "/admin/verified/list",
+    "/admin/verified/grant",
+    "/admin/verified/revoke",
+    "/admin/moderation/list",
+    "/admin/moderation/action",
+    "/updates/diagnostics/event",
+    "/updates/diagnostics/report",
+    "/admin/updates/diagnostics/list",
+    "/admin/updates/diagnostics/action",
+    "/messages/open",
+    "/messages/send",
+    "/messages/request/respond",
+    "/messages/receipt",
   ]);
   if (!allowedRoutes.has(url.pathname)) {
     return jsonResponse(404, { error: "Not found" });
@@ -3512,7 +5948,832 @@ async function dispatchRequest(request, env, dependencies = {}) {
   if (url.pathname === "/music/admin/delete") {
     return handleMusicAdminDelete(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
   }
+  if (url.pathname === "/admin/users/list") {
+    return handleAdminUsersList(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
+  }
+  if (url.pathname === "/admin/users/detail") {
+    return handleAdminUserDetail(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
+  }
+  if (url.pathname === "/admin/users/restrict") {
+    return handleAdminUserStatusMutation(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs, true);
+  }
+  if (url.pathname === "/admin/users/restore") {
+    return handleAdminUserStatusMutation(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs, false);
+  }
+  if (url.pathname === "/admin/verified/list") {
+    return handleAdminVerifiedList(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
+  }
+  if (url.pathname === "/admin/verified/grant") {
+    return handleAdminVerifiedGrant(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
+  }
+  if (url.pathname === "/admin/verified/revoke") {
+    return handleAdminVerifiedRevoke(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
+  }
+  if (url.pathname === "/reports/submit") {
+    return handleReportSubmit(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
+  }
+  if (url.pathname === "/admin/moderation/list") {
+    return handleAdminModerationList(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
+  }
+  if (url.pathname === "/admin/moderation/action") {
+    return handleAdminModerationAction(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
+  }
+  if (url.pathname === "/updates/diagnostics/event") {
+    return handleUpdateDiagnosticsEvent(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
+  }
+  if (url.pathname === "/updates/diagnostics/report") {
+    return handleUpdateDiagnosticsReport(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
+  }
+  if (url.pathname === "/admin/updates/diagnostics/list") {
+    return handleAdminUpdateDiagnosticsList(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
+  }
+  if (url.pathname === "/admin/updates/diagnostics/action") {
+    return handleAdminUpdateDiagnosticsAction(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
+  }
+  if (url.pathname === "/messages/open") {
+    return handleMessagesOpen(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
+  }
+  if (url.pathname === "/messages/send") {
+    return handleMessagesSend(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
+  }
+  if (url.pathname === "/messages/request/respond") {
+    return handleMessagesRequestRespond(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
+  }
+  if (url.pathname === "/messages/receipt") {
+    return handleMessagesReceipt(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
+  }
   return handleMediaDelete(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
+}
+
+const MESSAGE_PRIVACY_VALUES = new Set(["everyone", "following", "nobody"]);
+const MESSAGE_FOLDER_VALUES = new Set(["messages", "requests", "declined"]);
+const MESSAGE_REQUEST_ACTIONS = new Set(["accept", "decline", "block"]);
+const MESSAGE_RECEIPT_KINDS = new Set(["delivered", "read"]);
+const MESSAGE_MAX_LENGTH = 2000;
+const MESSAGE_RATE_WINDOW_MS = 60_000;
+const MESSAGE_DEFAULT_RATE_LIMIT = 20;
+
+async function resolveCanonicalConversationId(uidA, uidB) {
+  const sorted = [String(uidA || "").trim(), String(uidB || "").trim()].sort();
+  const raw = `dm_${sorted[0]}__${sorted[1]}`;
+  if (raw.length <= 120) return raw;
+  const digest = await sha256Hex(raw);
+  return `dm_${digest.slice(0, 40)}`;
+}
+
+function readStringMapField(doc, name) {
+  const fields = doc?.fields?.[name]?.mapValue?.fields;
+  if (!fields || typeof fields !== "object") return {};
+  const result = {};
+  for (const [k, v] of Object.entries(fields)) {
+    if (typeof v?.stringValue === "string") {
+      result[k] = v.stringValue;
+    }
+  }
+  return result;
+}
+
+function readIntMapField(doc, name) {
+  const fields = doc?.fields?.[name]?.mapValue?.fields;
+  if (!fields || typeof fields !== "object") return {};
+  const result = {};
+  for (const [k, v] of Object.entries(fields)) {
+    const raw = v?.integerValue;
+    if (raw !== undefined && raw !== null) {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed)) {
+        result[k] = Math.trunc(parsed);
+      }
+    }
+  }
+  return result;
+}
+
+function encodeStringMapField(obj) {
+  const fields = {};
+  for (const [k, v] of Object.entries(obj || {})) {
+    fields[k] = { stringValue: String(v) };
+  }
+  return { mapValue: { fields } };
+}
+
+function encodeIntMapField(obj) {
+  const fields = {};
+  for (const [k, v] of Object.entries(obj || {})) {
+    fields[k] = { integerValue: String(Math.max(0, Math.trunc(Number(v) || 0))) };
+  }
+  return { mapValue: { fields } };
+}
+
+function serializeConversationDoc(doc, fallbackConvId = "") {
+  if (!doc) return null;
+  const nameParts = typeof doc.name === "string" ? doc.name.split("/") : [];
+  const convId = readStringField(doc, "conversationId") || nameParts[nameParts.length - 1] || fallbackConvId;
+  return {
+    conversationId: convId,
+    participantIds: readStringArrayField(doc, "participantIds"),
+    initiatorId: readStringField(doc, "initiatorId") || "",
+    recipientId: readStringField(doc, "recipientId") || "",
+    folderByUser: readStringMapField(doc, "folderByUser"),
+    unreadCountByUser: readIntMapField(doc, "unreadCountByUser"),
+    lastDeliveredAtMsByUser: readIntMapField(doc, "lastDeliveredAtMsByUser"),
+    lastReadAtMsByUser: readIntMapField(doc, "lastReadAtMsByUser"),
+    lastMessageId: readStringField(doc, "lastMessageId"),
+    lastMessageText: readStringField(doc, "lastMessageText") || "",
+    lastMessageSenderId: readStringField(doc, "lastMessageSenderId") || "",
+    lastMessageAtMs: readIntegerField(doc, "lastMessageAtMs") ?? 0,
+  };
+}
+
+function checkMessageRateLimit(senderId, env, nowMs) {
+  const configured = Number(env?.MESSAGE_RATE_LIMIT_PER_MINUTE);
+  const maxPerMin =
+    Number.isFinite(configured) && configured > 0 ? Math.trunc(configured) : MESSAGE_DEFAULT_RATE_LIMIT;
+  const existing = messageRateLimitBySender.get(senderId) || [];
+  const recent = existing.filter((ts) => nowMs - ts < MESSAGE_RATE_WINDOW_MS);
+  if (recent.length >= maxPerMin) {
+    messageRateLimitBySender.set(senderId, recent);
+    return false;
+  }
+  recent.push(nowMs);
+  messageRateLimitBySender.set(senderId, recent);
+  return true;
+}
+
+async function evaluateDirectMessagingPolicy({
+  projectId,
+  databaseId,
+  senderId,
+  recipientId,
+  existingConvDoc,
+  accessToken,
+  fetchImpl,
+}) {
+  if (!ID_REGEX.test(senderId) || !ID_REGEX.test(recipientId) || senderId === recipientId) {
+    return {
+      allowed: false,
+      blocked: false,
+      status: 400,
+      code: "invalid_messaging_target",
+      error: "Invalid messaging recipient.",
+    };
+  }
+
+  const [
+    recipientBlockedSender,
+    senderBlockedRecipient,
+    recipientPublicDoc,
+    senderPublicDoc,
+    recipientFollowingSenderDoc,
+  ] = await Promise.all([
+    firestoreGetDoc(projectId, databaseId, `users/${recipientId}/blocked/${senderId}`, accessToken, fetchImpl),
+    firestoreGetDoc(projectId, databaseId, `users/${senderId}/blocked/${recipientId}`, accessToken, fetchImpl),
+    firestoreGetDoc(projectId, databaseId, `users_public/${recipientId}`, accessToken, fetchImpl),
+    firestoreGetDoc(projectId, databaseId, `users_public/${senderId}`, accessToken, fetchImpl),
+    firestoreGetDoc(projectId, databaseId, `users/${recipientId}/following/${senderId}`, accessToken, fetchImpl),
+  ]);
+
+  if (recipientBlockedSender || senderBlockedRecipient) {
+    return {
+      allowed: false,
+      blocked: true,
+      status: 403,
+      code: "user_blocked",
+      error: "Messaging is unavailable because a block is active between these accounts.",
+    };
+  }
+
+  if (!recipientPublicDoc) {
+    return {
+      allowed: false,
+      blocked: false,
+      status: 404,
+      code: "recipient_not_found",
+      error: "Recipient profile could not be found.",
+    };
+  }
+
+  const recipientStatus = (readStringField(recipientPublicDoc, "accountStatus") || "active").toLowerCase();
+  if (recipientStatus === "restricted") {
+    return {
+      allowed: false,
+      blocked: false,
+      status: 403,
+      code: "recipient_restricted",
+      error: "This account is currently unavailable for messaging.",
+    };
+  }
+
+  const recipientUsername = readStringField(recipientPublicDoc, "username") || "creator";
+  const rawPrivacy = (readStringField(recipientPublicDoc, "messagePrivacy") || "everyone").toLowerCase();
+  const messagePrivacy = MESSAGE_PRIVACY_VALUES.has(rawPrivacy) ? rawPrivacy : "everyone";
+  const recipientFollowsSender = Boolean(recipientFollowingSenderDoc);
+  const existingFolders = readStringMapField(existingConvDoc, "folderByUser");
+  const existingRecipientFolder = MESSAGE_FOLDER_VALUES.has(existingFolders[recipientId])
+    ? existingFolders[recipientId]
+    : null;
+
+  if (existingRecipientFolder === "declined") {
+    return {
+      allowed: false,
+      blocked: false,
+      status: 403,
+      code: "message_request_declined",
+      error: `@${recipientUsername} declined this message request.`,
+      recipientPublicDoc,
+      senderPublicDoc,
+      recipientFolder: "declined",
+    };
+  }
+
+  if (messagePrivacy === "nobody") {
+    return {
+      allowed: false,
+      blocked: false,
+      status: 403,
+      code: "recipient_messages_nobody",
+      error: `@${recipientUsername} does not accept private messages.`,
+      recipientPublicDoc,
+      senderPublicDoc,
+      recipientFolder: existingRecipientFolder || "requests",
+    };
+  }
+
+  if (messagePrivacy === "following" && !recipientFollowsSender) {
+    return {
+      allowed: false,
+      blocked: false,
+      status: 403,
+      code: "recipient_messages_following_only",
+      error: `Only people @${recipientUsername} follows can send them messages.`,
+      recipientPublicDoc,
+      senderPublicDoc,
+      recipientFolder: existingRecipientFolder || "requests",
+    };
+  }
+
+  const recipientFolder =
+    existingRecipientFolder === "messages"
+      ? "messages"
+      : recipientFollowsSender
+      ? "messages"
+      : "requests";
+
+  return {
+    allowed: true,
+    blocked: false,
+    recipientPublicDoc,
+    senderPublicDoc,
+    recipientFollowsSender,
+    recipientFolder,
+    senderFolder: "messages",
+  };
+}
+
+async function handleMessagesOpen(request, env, projectId, databaseId, actor, fetchImpl, nowMs) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse(400, { error: "Malformed JSON body", code: "invalid_json" });
+  }
+  const targetUserId = typeof body?.targetUserId === "string" ? body.targetUserId.trim() : "";
+  if (!ID_REGEX.test(targetUserId) || targetUserId === actor.uid) {
+    return jsonResponse(400, { error: "Invalid targetUserId", code: "invalid_target_user" });
+  }
+
+  const accessToken = await getGoogleAccessToken(env, fetchImpl, nowMs);
+  const sessionCheck = await verifyCallerSession(
+    request,
+    projectId,
+    databaseId,
+    actor,
+    accessToken,
+    fetchImpl,
+    nowMs
+  );
+  if (sessionCheck.errorResponse) return sessionCheck.errorResponse;
+
+  const conversationId = await resolveCanonicalConversationId(actor.uid, targetUserId);
+  const convPath = `conversations/${conversationId}`;
+  const existingConvDoc = await firestoreGetDoc(projectId, databaseId, convPath, accessToken, fetchImpl);
+  const policy = await evaluateDirectMessagingPolicy({
+    projectId,
+    databaseId,
+    senderId: actor.uid,
+    recipientId: targetUserId,
+    existingConvDoc,
+    accessToken,
+    fetchImpl,
+  });
+
+  if (policy.blocked || (!existingConvDoc && !policy.allowed)) {
+    return jsonResponse(policy.status || 403, {
+      error: policy.error || "Messaging is unavailable.",
+      code: policy.code || "messaging_forbidden",
+    });
+  }
+
+  let convDoc = existingConvDoc;
+  if (!convDoc) {
+    const sortedParticipants = [actor.uid, targetUserId].sort();
+    const nowIso = new Date(nowMs).toISOString();
+    const fields = {
+      conversationId: { stringValue: conversationId },
+      participantIds: {
+        arrayValue: {
+          values: sortedParticipants.map((uid) => ({ stringValue: uid })),
+        },
+      },
+      initiatorId: { stringValue: actor.uid },
+      recipientId: { stringValue: targetUserId },
+      folderByUser: encodeStringMapField({
+        [actor.uid]: "messages",
+        [targetUserId]: policy.recipientFolder,
+      }),
+      unreadCountByUser: encodeIntMapField({
+        [actor.uid]: 0,
+        [targetUserId]: 0,
+      }),
+      lastDeliveredAtMsByUser: encodeIntMapField({
+        [actor.uid]: nowMs,
+        [targetUserId]: 0,
+      }),
+      lastReadAtMsByUser: encodeIntMapField({
+        [actor.uid]: nowMs,
+        [targetUserId]: 0,
+      }),
+      lastMessageText: { stringValue: "" },
+      lastMessageSenderId: { stringValue: "" },
+      lastMessageAtMs: { integerValue: "0" },
+      createdAt: { timestampValue: nowIso },
+      updatedAt: { timestampValue: nowIso },
+    };
+    const created = await firestoreCreateDocIfNotExists(
+      projectId,
+      databaseId,
+      convPath,
+      fields,
+      accessToken,
+      fetchImpl
+    );
+    convDoc = created.created
+      ? created.doc || { name: convPath, fields }
+      : await firestoreGetDoc(projectId, databaseId, convPath, accessToken, fetchImpl);
+  }
+
+  return jsonResponse(200, {
+    ok: true,
+    conversation: serializeConversationDoc(convDoc, conversationId),
+    canSend: Boolean(policy.allowed),
+    restrictionCode: policy.allowed ? null : policy.code,
+    restrictionMessage: policy.allowed ? null : policy.error,
+  });
+}
+
+async function handleMessagesSend(request, env, projectId, databaseId, actor, fetchImpl, nowMs) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse(400, { error: "Malformed JSON body", code: "invalid_json" });
+  }
+
+  const recipientId = typeof body?.recipientId === "string" ? body.recipientId.trim() : "";
+  const rawText = typeof body?.text === "string" ? body.text.trim() : "";
+  const requestedConvId = typeof body?.conversationId === "string" ? body.conversationId.trim() : "";
+  const requestedMessageId = typeof body?.messageId === "string" ? body.messageId.trim() : "";
+
+  if (!ID_REGEX.test(recipientId) || recipientId === actor.uid) {
+    return jsonResponse(400, { error: "Invalid recipientId", code: "invalid_recipient" });
+  }
+  if (!rawText || rawText.length > MESSAGE_MAX_LENGTH) {
+    return jsonResponse(400, {
+      error: `Message must be between 1 and ${MESSAGE_MAX_LENGTH} characters.`,
+      code: "invalid_message_text",
+    });
+  }
+
+  const accessToken = await getGoogleAccessToken(env, fetchImpl, nowMs);
+  const sessionCheck = await verifyCallerSession(
+    request,
+    projectId,
+    databaseId,
+    actor,
+    accessToken,
+    fetchImpl,
+    nowMs
+  );
+  if (sessionCheck.errorResponse) return sessionCheck.errorResponse;
+
+  if (!checkMessageRateLimit(actor.uid, env, nowMs)) {
+    return jsonResponse(429, {
+      error: "You are sending messages too fast. Please wait a moment and try again.",
+      code: "message_rate_limited",
+    });
+  }
+
+  const conversationId = await resolveCanonicalConversationId(actor.uid, recipientId);
+  if (requestedConvId && requestedConvId !== conversationId) {
+    return jsonResponse(403, {
+      error: "Conversation ID does not match participants.",
+      code: "conversation_mismatch",
+    });
+  }
+
+  const convPath = `conversations/${conversationId}`;
+  const existingConvDoc = await firestoreGetDoc(projectId, databaseId, convPath, accessToken, fetchImpl);
+  const policy = await evaluateDirectMessagingPolicy({
+    projectId,
+    databaseId,
+    senderId: actor.uid,
+    recipientId,
+    existingConvDoc,
+    accessToken,
+    fetchImpl,
+  });
+
+  if (!policy.allowed) {
+    return jsonResponse(policy.status || 403, {
+      error: policy.error || "Message not permitted.",
+      code: policy.code || "message_forbidden",
+    });
+  }
+
+  const messageId =
+    requestedMessageId && ID_REGEX.test(requestedMessageId)
+      ? requestedMessageId
+      : `msg_${nowMs}_${crypto.randomUUID().replace(/-/g, "").slice(0, 10)}`;
+  const nowIso = new Date(nowMs).toISOString();
+  const msgPath = `${convPath}/messages/${messageId}`;
+  const msgFields = {
+    messageId: { stringValue: messageId },
+    conversationId: { stringValue: conversationId },
+    senderId: { stringValue: actor.uid },
+    recipientId: { stringValue: recipientId },
+    text: { stringValue: rawText },
+    status: { stringValue: "sent" },
+    createdAtMs: { integerValue: String(nowMs) },
+    createdAt: { timestampValue: nowIso },
+  };
+  await firestoreCreateDocIfNotExists(projectId, databaseId, msgPath, msgFields, accessToken, fetchImpl);
+
+  const sortedParticipants = [actor.uid, recipientId].sort();
+  const existingFolders = readStringMapField(existingConvDoc, "folderByUser");
+  const existingUnread = readIntMapField(existingConvDoc, "unreadCountByUser");
+  const existingDelivered = readIntMapField(existingConvDoc, "lastDeliveredAtMsByUser");
+  const existingRead = readIntMapField(existingConvDoc, "lastReadAtMsByUser");
+
+  const nextFolders = {
+    ...existingFolders,
+    [actor.uid]: "messages",
+    [recipientId]: policy.recipientFolder,
+  };
+  const nextUnread = {
+    ...existingUnread,
+    [actor.uid]: 0,
+    [recipientId]: Math.max(0, Number(existingUnread[recipientId] || 0)) + 1,
+  };
+  const nextDelivered = {
+    [actor.uid]: Math.max(Number(existingDelivered[actor.uid] || 0), nowMs),
+    [recipientId]: Number(existingDelivered[recipientId] || 0),
+  };
+  const nextRead = {
+    [actor.uid]: Math.max(Number(existingRead[actor.uid] || 0), nowMs),
+    [recipientId]: Number(existingRead[recipientId] || 0),
+  };
+
+  const convFields = {
+    conversationId: { stringValue: conversationId },
+    participantIds: {
+      arrayValue: {
+        values: sortedParticipants.map((uid) => ({ stringValue: uid })),
+      },
+    },
+    initiatorId: { stringValue: readStringField(existingConvDoc, "initiatorId") || actor.uid },
+    recipientId: { stringValue: readStringField(existingConvDoc, "recipientId") || recipientId },
+    folderByUser: encodeStringMapField(nextFolders),
+    unreadCountByUser: encodeIntMapField(nextUnread),
+    lastDeliveredAtMsByUser: encodeIntMapField(nextDelivered),
+    lastReadAtMsByUser: encodeIntMapField(nextRead),
+    lastMessageId: { stringValue: messageId },
+    lastMessageText: { stringValue: rawText },
+    lastMessageSenderId: { stringValue: actor.uid },
+    lastMessageAtMs: { integerValue: String(nowMs) },
+    lastMessageAt: { timestampValue: nowIso },
+    createdAt: { timestampValue: existingConvDoc?.fields?.createdAt?.timestampValue || nowIso },
+    updatedAt: { timestampValue: nowIso },
+  };
+  await firestorePatchDoc(
+    projectId,
+    databaseId,
+    convPath,
+    convFields,
+    Object.keys(convFields),
+    accessToken,
+    fetchImpl
+  );
+
+  // Dispatch push notification safely if allowed, not declined, not already read, and not deduplicated
+  let pushSent = 0;
+  let pushSkipped = null;
+  const recipientLastReadAtMs = Number(existingRead[recipientId] || 0);
+  if (policy.recipientFolder === "declined") {
+    pushSkipped = "request_declined";
+  } else if (recipientLastReadAtMs >= nowMs) {
+    pushSkipped = "already_read";
+  } else {
+    const prefDoc = await firestoreGetDoc(
+      projectId,
+      databaseId,
+      `users/${recipientId}/preferences/notifications`,
+      accessToken,
+      fetchImpl
+    );
+    if (!isPreferenceAllowed(prefDoc, "message")) {
+      pushSkipped = "recipient_preferences_disabled";
+    } else {
+      const eventKey = `message:${recipientId}:${actor.uid}:${messageId}`;
+      let deduplicated = dispatchedMessagePushKeys.has(eventKey);
+      if (!deduplicated && env.DB) {
+        const existingEvent = await env.DB.prepare(
+          "SELECT event_key FROM dispatched_events WHERE event_key = ?"
+        )
+          .bind(eventKey)
+          .first();
+        if (existingEvent) {
+          deduplicated = true;
+        } else {
+          const insertResult = await env.DB.prepare(
+            "INSERT OR IGNORE INTO dispatched_events (event_key, event_type, actor_id, recipient_id, target_id, created_at_ms) VALUES (?, ?, ?, ?, ?, ?)"
+          )
+            .bind(eventKey, "message", actor.uid, recipientId, conversationId, nowMs)
+            .run();
+          if (insertResult?.meta?.changes === 0) {
+            deduplicated = true;
+          }
+        }
+      }
+      if (deduplicated) {
+        pushSkipped = "deduplicated";
+      } else {
+        dispatchedMessagePushKeys.add(eventKey);
+        const senderUsername = readStringField(policy.senderPublicDoc, "username") || "vynoza_creator";
+        const senderDisplayName = readStringField(policy.senderPublicDoc, "displayName") || `@${senderUsername}`;
+        const title =
+          policy.recipientFolder === "requests"
+            ? `Message request from @${senderUsername}`
+            : senderDisplayName;
+        const delivery = await dispatchFcmToUserDevices({
+          projectId,
+          databaseId,
+          recipientId,
+          dataPayload: {
+            type: "message",
+            recipientId,
+            actorId: actor.uid,
+            actorUsername: senderUsername,
+            conversationId,
+            messageId,
+            notificationId: `msg_${messageId}`,
+            folder: policy.recipientFolder,
+            title,
+            body: rawText.slice(0, 180),
+          },
+          accessToken,
+          fetchImpl,
+        });
+        pushSent = delivery.sentCount;
+        if (delivery.noDevices) {
+          pushSkipped = "no_registered_devices";
+        }
+      }
+    }
+  }
+
+  return jsonResponse(201, {
+    ok: true,
+    conversationId,
+    message: {
+      messageId,
+      conversationId,
+      senderId: actor.uid,
+      recipientId,
+      text: rawText,
+      status: "sent",
+      createdAtMs: nowMs,
+    },
+    recipientFolder: policy.recipientFolder,
+    push: {
+      sent: pushSent,
+      skipped: pushSkipped,
+    },
+  });
+}
+
+async function handleMessagesRequestRespond(request, env, projectId, databaseId, actor, fetchImpl, nowMs) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse(400, { error: "Malformed JSON body", code: "invalid_json" });
+  }
+
+  const conversationId = typeof body?.conversationId === "string" ? body.conversationId.trim() : "";
+  const action = typeof body?.action === "string" ? body.action.trim().toLowerCase() : "";
+  if (!ID_REGEX.test(conversationId) || !MESSAGE_REQUEST_ACTIONS.has(action)) {
+    return jsonResponse(400, { error: "Invalid conversationId or action", code: "invalid_request_action" });
+  }
+
+  const accessToken = await getGoogleAccessToken(env, fetchImpl, nowMs);
+  const sessionCheck = await verifyCallerSession(
+    request,
+    projectId,
+    databaseId,
+    actor,
+    accessToken,
+    fetchImpl,
+    nowMs
+  );
+  if (sessionCheck.errorResponse) return sessionCheck.errorResponse;
+
+  const convPath = `conversations/${conversationId}`;
+  const convDoc = await firestoreGetDoc(projectId, databaseId, convPath, accessToken, fetchImpl);
+  if (!convDoc) {
+    return jsonResponse(404, { error: "Conversation not found", code: "conversation_not_found" });
+  }
+
+  const participants = readStringArrayField(convDoc, "participantIds");
+  if (!participants.includes(actor.uid)) {
+    return jsonResponse(403, { error: "Not a participant of this conversation", code: "not_participant" });
+  }
+  const otherUid = participants.find((uid) => uid !== actor.uid) || "";
+
+  const nowIso = new Date(nowMs).toISOString();
+  const nextFolders = { ...readStringMapField(convDoc, "folderByUser") };
+  const nextUnread = { ...readIntMapField(convDoc, "unreadCountByUser") };
+  nextFolders[actor.uid] = action === "accept" ? "messages" : "declined";
+  if (action !== "accept") {
+    nextUnread[actor.uid] = 0;
+  }
+
+  await firestorePatchDoc(
+    projectId,
+    databaseId,
+    convPath,
+    {
+      folderByUser: encodeStringMapField(nextFolders),
+      unreadCountByUser: encodeIntMapField(nextUnread),
+      updatedAt: { timestampValue: nowIso },
+    },
+    ["folderByUser", "unreadCountByUser", "updatedAt"],
+    accessToken,
+    fetchImpl
+  );
+
+  if (action === "block" && otherUid) {
+    const otherProfile = await firestoreGetDoc(
+      projectId,
+      databaseId,
+      `users_public/${otherUid}`,
+      accessToken,
+      fetchImpl
+    );
+    const otherUsername = readStringField(otherProfile, "username") || "vynoza_user";
+    const otherDisplayName = readStringField(otherProfile, "displayName") || otherUsername;
+    const blockFields = {
+      blockedUserId: { stringValue: otherUid },
+      blockedUsername: { stringValue: otherUsername },
+      blockedDisplayName: { stringValue: otherDisplayName },
+      createdAt: { timestampValue: nowIso },
+    };
+    const avatarUrl = readStringField(otherProfile, "avatarUrl");
+    if (avatarUrl) blockFields.blockedAvatarUrl = { stringValue: avatarUrl };
+
+    await firestorePatchDoc(
+      projectId,
+      databaseId,
+      `users/${actor.uid}/blocked/${otherUid}`,
+      blockFields,
+      Object.keys(blockFields),
+      accessToken,
+      fetchImpl
+    );
+
+    await Promise.all([
+      firestoreDeleteDoc(projectId, databaseId, `users/${actor.uid}/following/${otherUid}`, accessToken, fetchImpl),
+      firestoreDeleteDoc(projectId, databaseId, `users/${otherUid}/followers/${actor.uid}`, accessToken, fetchImpl),
+      firestoreDeleteDoc(projectId, databaseId, `users/${otherUid}/following/${actor.uid}`, accessToken, fetchImpl),
+      firestoreDeleteDoc(projectId, databaseId, `users/${actor.uid}/followers/${otherUid}`, accessToken, fetchImpl),
+    ]);
+  }
+
+  return jsonResponse(200, {
+    ok: true,
+    conversationId,
+    action,
+    folder: nextFolders[actor.uid],
+  });
+}
+
+async function handleMessagesReceipt(request, env, projectId, databaseId, actor, fetchImpl, nowMs) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse(400, { error: "Malformed JSON body", code: "invalid_json" });
+  }
+
+  const conversationId = typeof body?.conversationId === "string" ? body.conversationId.trim() : "";
+  const kind = typeof body?.kind === "string" ? body.kind.trim().toLowerCase() : "";
+  const messageId = typeof body?.messageId === "string" ? body.messageId.trim() : "";
+  if (!ID_REGEX.test(conversationId) || !MESSAGE_RECEIPT_KINDS.has(kind)) {
+    return jsonResponse(400, { error: "Invalid receipt payload", code: "invalid_receipt" });
+  }
+
+  const accessToken = await getGoogleAccessToken(env, fetchImpl, nowMs);
+  const sessionCheck = await verifyCallerSession(
+    request,
+    projectId,
+    databaseId,
+    actor,
+    accessToken,
+    fetchImpl,
+    nowMs
+  );
+  if (sessionCheck.errorResponse) return sessionCheck.errorResponse;
+
+  const convPath = `conversations/${conversationId}`;
+  const convDoc = await firestoreGetDoc(projectId, databaseId, convPath, accessToken, fetchImpl);
+  if (!convDoc) {
+    return jsonResponse(404, { error: "Conversation not found", code: "conversation_not_found" });
+  }
+  const participants = readStringArrayField(convDoc, "participantIds");
+  if (!participants.includes(actor.uid)) {
+    return jsonResponse(403, { error: "Not a participant of this conversation", code: "not_participant" });
+  }
+
+  const nowIso = new Date(nowMs).toISOString();
+  const nextDelivered = { ...readIntMapField(convDoc, "lastDeliveredAtMsByUser") };
+  const nextRead = { ...readIntMapField(convDoc, "lastReadAtMsByUser") };
+  const nextUnread = { ...readIntMapField(convDoc, "unreadCountByUser") };
+
+  const requestedUpToMs =
+    typeof body?.upToMs === "number" && Number.isFinite(body.upToMs) && body.upToMs > 0
+      ? Math.min(Math.trunc(body.upToMs), nowMs + 60_000)
+      : nowMs;
+
+  nextDelivered[actor.uid] = Math.max(Number(nextDelivered[actor.uid] || 0), requestedUpToMs);
+  const updateFields = {
+    lastDeliveredAtMsByUser: encodeIntMapField(nextDelivered),
+    updatedAt: { timestampValue: nowIso },
+  };
+  const mask = ["lastDeliveredAtMsByUser", "updatedAt"];
+
+  if (kind === "read") {
+    nextRead[actor.uid] = Math.max(Number(nextRead[actor.uid] || 0), requestedUpToMs);
+    nextUnread[actor.uid] = 0;
+    updateFields.lastReadAtMsByUser = encodeIntMapField(nextRead);
+    updateFields.unreadCountByUser = encodeIntMapField(nextUnread);
+    mask.push("lastReadAtMsByUser", "unreadCountByUser");
+  }
+
+  await firestorePatchDoc(projectId, databaseId, convPath, updateFields, mask, accessToken, fetchImpl);
+
+  if (messageId && ID_REGEX.test(messageId)) {
+    const msgPath = `${convPath}/messages/${messageId}`;
+    const msgDoc = await firestoreGetDoc(projectId, databaseId, msgPath, accessToken, fetchImpl);
+    if (msgDoc && readStringField(msgDoc, "recipientId") === actor.uid) {
+      const msgFields =
+        kind === "read"
+          ? {
+              status: { stringValue: "read" },
+              deliveredAt: { timestampValue: msgDoc.fields?.deliveredAt?.timestampValue || nowIso },
+              readAt: { timestampValue: nowIso },
+            }
+          : {
+              status: { stringValue: readStringField(msgDoc, "status") === "read" ? "read" : "delivered" },
+              deliveredAt: { timestampValue: msgDoc.fields?.deliveredAt?.timestampValue || nowIso },
+            };
+      await firestorePatchDoc(
+        projectId,
+        databaseId,
+        msgPath,
+        msgFields,
+        Object.keys(msgFields),
+        accessToken,
+        fetchImpl
+      );
+    }
+  }
+
+  return jsonResponse(200, {
+    ok: true,
+    conversationId,
+    kind,
+    deliveredAtMs: nextDelivered[actor.uid],
+    readAtMs: nextRead[actor.uid] || 0,
+  });
 }
 
 export default {

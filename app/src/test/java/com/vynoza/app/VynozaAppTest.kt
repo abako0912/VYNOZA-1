@@ -53,6 +53,7 @@ import com.vynoza.app.ui.components.buildVideoShareText
 import com.vynoza.app.ui.components.formatCompactCount
 import com.vynoza.app.ui.components.resolveCloudinaryThumbnailUrl
 import com.vynoza.app.ui.components.resolveShareableProfileUrl
+import com.vynoza.app.ui.components.resolveShareWorkerOrigin
 import com.vynoza.app.ui.components.resolveShareableVideoUrl
 import android.os.Looper
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
@@ -1181,7 +1182,12 @@ class VynozaAppTest {
 
     composeTestRule.setContent {
       VynozaTheme {
-        HomeScreen(viewModel = homeVm, onNavigateToCreate = {}, isScreenVisible = false)
+        HomeScreen(
+          viewModel = homeVm,
+          onNavigateToCreate = {},
+          isScreenVisible = false,
+          targetVideoId = "vid_other_01",
+        )
       }
     }
     composeTestRule.waitForIdle()
@@ -1361,15 +1367,20 @@ class VynozaAppTest {
       )
 
     // Unit checks on share helpers & deep link parser
-    assertEquals(realVideoUrl, resolveShareableVideoUrl(videoWithUrl))
-    assertEquals("vynoza://video/vid_share_deeplink", resolveShareableVideoUrl(videoWithoutUrl))
+    val expectedVideoShareUrl =
+      resolveShareWorkerOrigin()?.let { "$it/v/vid_share_01" } ?: "vynoza://video/vid_share_01"
+    val expectedDraftShareUrl =
+      resolveShareWorkerOrigin()?.let { "$it/v/vid_share_deeplink" } ?: "vynoza://video/vid_share_deeplink"
+    assertEquals(expectedVideoShareUrl, resolveShareableVideoUrl(videoWithUrl))
+    assertFalse(resolveShareableVideoUrl(videoWithUrl)!!.contains("cloudinary"))
+    assertEquals(expectedDraftShareUrl, resolveShareableVideoUrl(videoWithoutUrl))
     assertNull(resolveShareableVideoUrl(VideoPost(id = "", playbackUrl = null)))
 
     val shareText = buildVideoShareText(videoWithUrl)
     assertNotNull(shareText)
     assertTrue(shareText!!.contains("@bob_v"))
     assertTrue(shareText.contains("Night walk in Tokyo"))
-    assertTrue(shareText.contains(realVideoUrl))
+    assertTrue(shareText.contains(expectedVideoShareUrl))
 
     val sendIntent = buildVideoShareSendIntent(videoWithUrl)
     assertNotNull(sendIntent)
@@ -1414,7 +1425,8 @@ class VynozaAppTest {
     val launchedText = wrappedSend.getStringExtra(Intent.EXTRA_TEXT)
     assertNotNull(launchedText)
     assertTrue(launchedText!!.contains("@bob_v"))
-    assertTrue(launchedText.contains(realVideoUrl))
+    assertTrue(launchedText.contains(expectedVideoShareUrl))
+    assertFalse(launchedText.contains("cloudinary"))
   }
 
   @Test
@@ -1680,8 +1692,10 @@ class VynozaAppTest {
 
     // Profile share & deep link parser checks
     val bobProfile = profiles.getValue(creatorBobId)
-    assertEquals("vynoza://user/user_bob", resolveShareableProfileUrl(bobProfile))
-    assertTrue(buildProfileShareText(bobProfile)!!.contains("vynoza://user/user_bob"))
+    val expectedProfileShareUrl =
+      resolveShareWorkerOrigin()?.let { "$it/u/user_bob" } ?: "vynoza://user/user_bob"
+    assertEquals(expectedProfileShareUrl, resolveShareableProfileUrl(bobProfile))
+    assertTrue(buildProfileShareText(bobProfile)!!.contains(expectedProfileShareUrl))
     assertEquals(
       creatorBobId,
       MainActivity.extractUserIdFromIntent(
@@ -1734,7 +1748,7 @@ class VynozaAppTest {
     assertEquals(Intent.ACTION_CHOOSER, launchedShare!!.action)
     @Suppress("DEPRECATION")
     val wrappedSend = launchedShare.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
-    assertTrue(wrappedSend!!.getStringExtra(Intent.EXTRA_TEXT)!!.contains("vynoza://user/user_bob"))
+    assertTrue(wrappedSend!!.getStringExtra(Intent.EXTRA_TEXT)!!.contains(expectedProfileShareUrl))
 
     // 3. Pagination: first page loads 24 items, Load More fetches all 28
     composeTestRule.onNodeWithTag("public_profile_grid").performScrollToNode(hasTestTag("public_profile_video_tile_vid_bob_page_1"))
