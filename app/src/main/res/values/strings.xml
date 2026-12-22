@@ -17,7 +17,8 @@
     <string name="auth_reset_password_cta">Send Reset Link</string>
     <string name="auth_forgot_password">Forgot password?</string>
     <string name="auth_back_to_sign_in">Back to Sign In</string>
-    <string name="auth_security_note">Protected by Firebase Email/Password Authentication &amp; Zero-Trust Cloud Firestore. Anonymous access is disabled.</string>
+    <string name="auth_security_title">Your Security Matters</string>
+    <string name="auth_security_note">Protected by secure authentication and data access controls. Your account and personal information are protected.</string>
 
     <!-- Home -->
     <string name="home_tab_drama">Drama</string>
@@ -540,5 +541,39 @@
     <string name="auth_prompt_message">Sign in or create a free VYNOZA account to like videos, follow creators, post content, and message others.</string>
     <string name="auth_prompt_signin">Sign In / Register</string>
     <string name="auth_prompt_cancel">Not now</string>
+
+    <!-- Video Actions, Stories, Reposts, Offline Cache & Creator Downloads -->
+    <string name="video_actions_sheet_title">Video Options</string>
+    <string name="video_action_repost">Repost</string>
+    <string name="video_action_reposted">Reposted</string>
+    <string name="video_action_share">Share</string>
+    <string name="video_action_copy_link">Copy link</string>
+    <string name="video_action_download">Download</string>
+    <string name="video_action_downloads_disabled_badge">Downloads disabled by creator</string>
+    <string name="video_action_add_to_story">Add to Story</string>
+    <string name="video_action_save">Save video</string>
+    <string name="video_action_saved">Saved</string>
+    <string name="video_action_not_interested">Not interested</string>
+    <string name="video_action_report">Report</string>
+    <string name="video_link_copied">Link copied to clipboard</string>
+    <string name="video_link_unavailable">Link cannot be copied for private videos</string>
+    <string name="video_download_creator_disabled">Downloads are disabled by this creator.</string>
+    <string name="video_repost_added">Reposted to your profile</string>
+    <string name="video_repost_removed">Removed from your reposts</string>
+    <string name="video_story_added">Added to your Story for 24 hours</string>
+    <string name="video_story_unavailable">Only shareable public or own videos can be added to a Story.</string>
+    <string name="video_not_interested_feedback">Got it — we\'ll show fewer videos like this.</string>
+    <string name="video_not_interested_undo">Undo</string>
+    <string name="video_offline_cached_badge">Cached offline</string>
+    <string name="video_offline_uncached_error">You appear to be offline and this video is not cached yet.</string>
+    <string name="profile_tab_reposts">Reposts</string>
+    <string name="profile_empty_reposts_title">No reposted videos yet</string>
+    <string name="profile_empty_reposts_subtitle">Long-press any video and tap Repost to feature it here.</string>
+    <string name="profile_player_back_cd">Back to profile grid</string>
+    <string name="privacy_allow_downloads_title">Allow video downloads</string>
+    <string name="privacy_allow_downloads_subtitle">Let viewers download your public and permitted videos. Turn off to prevent downloads through VYNOZA.</string>
+    <string name="settings_storage_cache_limit_title">Offline video cache limit</string>
+    <string name="settings_storage_video_cache_label">Cached Video Playback Data</string>
+    <string name="stories_section_label">Stories</string>
 </resources>
 

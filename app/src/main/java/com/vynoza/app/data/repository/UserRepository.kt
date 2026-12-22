@@ -105,6 +105,11 @@ interface VynozaUserSource {
     messagePrivacy: MessagePrivacy,
   ): Result<Unit> = Result.success(Unit)
 
+  suspend fun updateAllowVideoDownloads(
+    userId: String,
+    allowVideoDownloads: Boolean,
+  ): Result<Unit> = Result.success(Unit)
+
   suspend fun touchPresence(userId: String) {}
 
   suspend fun blockUser(currentUserId: String, target: UserPublicProfile): Result<Unit> =
@@ -124,6 +129,18 @@ interface VynozaUserSource {
     target: UserPublicProfile,
   ): Result<Unit>
 
+  suspend fun checkUsernameAvailability(
+    username: String,
+    currentUserId: String? = null,
+  ): Result<UsernameAvailabilityResult> =
+    Result.success(
+      UsernameAvailabilityResult(
+        status = UsernameAvailabilityStatus.AVAILABLE,
+        normalizedUsername = UserRepository.normalizeUsername(username),
+        message = "Available",
+      )
+    )
+
   suspend fun unfollowCreator(currentUserId: String, targetUserId: String): Result<Unit>
 
   private companion object {
@@ -132,6 +149,21 @@ interface VynozaUserSource {
     val EMPTY_VERIFIED_OWNER_UID: StateFlow<String?> =
       MutableStateFlow(null)
   }
+}
+
+enum class UsernameAvailabilityStatus {
+  AVAILABLE,
+  TAKEN,
+  INVALID_FORMAT,
+}
+
+data class UsernameAvailabilityResult(
+  val status: UsernameAvailabilityStatus,
+  val normalizedUsername: String,
+  val isOwnUsername: Boolean = false,
+  val message: String? = null,
+) {
+  val isAvailable: Boolean get() = status == UsernameAvailabilityStatus.AVAILABLE
 }
 
 class UsernameAlreadyTakenException(
@@ -340,11 +372,67 @@ class UserRepository(
     }
   }
 
+  override suspend fun checkUsernameAvailability(
+    username: String,
+    currentUserId: String?,
+  ): Result<UsernameAvailabilityResult> {
+    return try {
+      val normalized = normalizeUsername(username)
+      if (normalized.length !in 3..30 || !USERNAME_REGEX.matches(normalized)) {
+        return Result.success(
+          UsernameAvailabilityResult(
+            status = UsernameAvailabilityStatus.INVALID_FORMAT,
+            normalizedUsername = normalized,
+            message = "3-30 lowercase letters, numbers, underscores, or dots",
+          )
+        )
+      }
+      val doc = db.collection("usernames").document(normalized).get().await()
+      if (!doc.exists()) {
+        Result.success(
+          UsernameAvailabilityResult(
+            status = UsernameAvailabilityStatus.AVAILABLE,
+            normalizedUsername = normalized,
+            message = "Available",
+          )
+        )
+      } else {
+        val ownerUid = doc.getString("userId")
+        val effectiveUid = currentUserId ?: currentUserIdProvider()
+        val isOwn = !effectiveUid.isNullOrBlank() && ownerUid == effectiveUid
+        if (isOwn) {
+          Result.success(
+            UsernameAvailabilityResult(
+              status = UsernameAvailabilityStatus.AVAILABLE,
+              normalizedUsername = normalized,
+              isOwnUsername = true,
+              message = "Your current username",
+            )
+          )
+        } else {
+          Result.success(
+            UsernameAvailabilityResult(
+              status = UsernameAvailabilityStatus.TAKEN,
+              normalizedUsername = normalized,
+              message = "Already taken",
+            )
+          )
+        }
+      }
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.GET, "usernames/${normalizeUsername(username)}")
+      Result.failure(e)
+    }
+  }
+
   suspend fun ensureUserInitialized(
     userId: String,
     email: String?,
     displayName: String?,
     avatarUrl: String?,
+    preferredUsername: String? = null,
   ): Result<Unit> {
     return try {
       val uid = requireUserId()
@@ -382,16 +470,13 @@ class UserRepository(
       if (!publicSnap.exists()) {
         val cleanDisplayName =
           displayName?.trim()?.takeIf { it.isNotEmpty() }?.take(50) ?: "Vynoza Creator"
-        val baseUsername = deriveValidUsername(displayName, uid)
-        var initialized = false
-        for (attempt in 0..3) {
-          val candidateUsername =
-            if (attempt == 0) baseUsername
-            else {
-              val suffix = "${uid.lowercase().replace(Regex("[^a-z0-9]"), "").take(4)}$attempt"
-              "${baseUsername.take((30 - suffix.length - 1).coerceAtLeast(3))}_$suffix"
-            }
-          val usernameRef = db.collection("usernames").document(candidateUsername)
+
+        val normalizedPreferred = preferredUsername?.let(::normalizeUsername)?.takeIf { it.isNotBlank() }
+        if (normalizedPreferred != null) {
+          require(normalizedPreferred.length in 3..30 && USERNAME_REGEX.matches(normalizedPreferred)) {
+            "Username must be 3-30 lowercase letters, numbers, underscores, or dots."
+          }
+          val usernameRef = db.collection("usernames").document(normalizedPreferred)
           val claimed =
             runCatching {
               db.runTransaction { tx ->
@@ -404,7 +489,7 @@ class UserRepository(
                 val publicPayload =
                   mapOf(
                     "userId" to uid,
-                    "username" to candidateUsername,
+                    "username" to normalizedPreferred,
                     "displayName" to cleanDisplayName,
                     "bio" to "",
                     "avatarUrl" to avatarUrl?.trim()?.takeIf { it.isNotEmpty() && it.length <= 500 },
@@ -412,6 +497,7 @@ class UserRepository(
                     "privateAccount" to false,
                     "showFollowersList" to true,
                     "showFollowingList" to true,
+                    "allowVideoDownloads" to true,
                     "followersCount" to 0L,
                     "followingCount" to 0L,
                     "videosCount" to 0L,
@@ -424,7 +510,7 @@ class UserRepository(
                     usernameRef,
                     mapOf(
                       "userId" to uid,
-                      "username" to candidateUsername,
+                      "username" to normalizedPreferred,
                       "updatedAt" to FieldValue.serverTimestamp(),
                     ),
                   )
@@ -432,17 +518,74 @@ class UserRepository(
                 true
               }.await()
             }
-          if (claimed.isSuccess) {
-            initialized = true
-            break
+          if (claimed.isFailure) {
+            val err = claimed.exceptionOrNull()
+            throw err ?: IllegalStateException("Could not reserve username: $normalizedPreferred")
           }
-          val err = claimed.exceptionOrNull()
-          if (err !is UsernameAlreadyTakenException && attempt == 3) {
-            throw err ?: IllegalStateException("Failed to initialize user profile.")
+        } else {
+          val baseUsername = deriveValidUsername(displayName, uid)
+          var initialized = false
+          for (attempt in 0..3) {
+            val candidateUsername =
+              if (attempt == 0) baseUsername
+              else {
+                val suffix = "${uid.lowercase().replace(Regex("[^a-z0-9]"), "").take(4)}$attempt"
+                "${baseUsername.take((30 - suffix.length - 1).coerceAtLeast(3))}_$suffix"
+              }
+            val usernameRef = db.collection("usernames").document(candidateUsername)
+            val claimed =
+              runCatching {
+                db.runTransaction { tx ->
+                  val existingPublic = tx.get(publicRef)
+                  if (existingPublic.exists()) return@runTransaction true
+                  val existingReservation = tx.get(usernameRef)
+                  if (existingReservation.exists() && existingReservation.getString("userId") != uid) {
+                    throw UsernameAlreadyTakenException()
+                  }
+                  val publicPayload =
+                    mapOf(
+                      "userId" to uid,
+                      "username" to candidateUsername,
+                      "displayName" to cleanDisplayName,
+                      "bio" to "",
+                      "avatarUrl" to avatarUrl?.trim()?.takeIf { it.isNotEmpty() && it.length <= 500 },
+                      "discoverable" to true,
+                      "privateAccount" to false,
+                      "showFollowersList" to true,
+                      "showFollowingList" to true,
+                      "allowVideoDownloads" to true,
+                      "followersCount" to 0L,
+                      "followingCount" to 0L,
+                      "videosCount" to 0L,
+                      "createdAt" to FieldValue.serverTimestamp(),
+                      "updatedAt" to FieldValue.serverTimestamp(),
+                    ).filterValues { it != null }
+                  tx.set(publicRef, publicPayload)
+                  if (!existingReservation.exists()) {
+                    tx.set(
+                      usernameRef,
+                      mapOf(
+                        "userId" to uid,
+                        "username" to candidateUsername,
+                        "updatedAt" to FieldValue.serverTimestamp(),
+                      ),
+                    )
+                  }
+                  true
+                }.await()
+              }
+            if (claimed.isSuccess) {
+              initialized = true
+              break
+            }
+            val err = claimed.exceptionOrNull()
+            if (err !is UsernameAlreadyTakenException && attempt == 3) {
+              throw err ?: IllegalStateException("Failed to initialize user profile.")
+            }
           }
-        }
-        if (!initialized) {
-          throw IllegalStateException("Could not reserve a unique username for this account.")
+          if (!initialized) {
+            throw IllegalStateException("Could not reserve a unique username for this account.")
+          }
         }
       }
       Result.success(Unit)
@@ -647,6 +790,7 @@ class UserRepository(
               avatarUrl = obj.optString("avatarUrl", "").takeIf { it.isNotBlank() },
               discoverable = isDiscoverable,
               privateAccount = isPrivate,
+              allowVideoDownloads = obj.optBoolean("allowVideoDownloads", true),
               verifiedOwner = obj.optBoolean("verifiedOwner", false),
               followersCount = obj.optLong("followersCount", 0L),
               followingCount = obj.optLong("followingCount", 0L),
@@ -1114,6 +1258,35 @@ class UserRepository(
         .await()
       profileCache[uid]?.profile?.let { cached ->
         cacheProfiles(listOf(cached.copy(messagePrivacy = messagePrivacy.wireValue)))
+      }
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.UPDATE, path)
+      Result.failure(e)
+    }
+  }
+
+  override suspend fun updateAllowVideoDownloads(
+    userId: String,
+    allowVideoDownloads: Boolean,
+  ): Result<Unit> {
+    val path = "users_public/$userId"
+    return try {
+      val uid = requireUserId()
+      check(uid == userId) { "Cannot update another user's download privacy setting." }
+      db.collection("users_public")
+        .document(uid)
+        .update(
+          mapOf(
+            "allowVideoDownloads" to allowVideoDownloads,
+            "updatedAt" to FieldValue.serverTimestamp(),
+          )
+        )
+        .await()
+      profileCache[uid]?.profile?.let { cached ->
+        cacheProfiles(listOf(cached.copy(allowVideoDownloads = allowVideoDownloads)))
       }
       Result.success(Unit)
     } catch (e: CancellationException) {

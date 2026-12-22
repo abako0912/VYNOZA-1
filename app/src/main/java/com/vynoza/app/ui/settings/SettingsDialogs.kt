@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -58,6 +59,7 @@ import androidx.compose.ui.unit.dp
 import com.vynoza.app.BuildConfig
 import com.vynoza.app.R
 import com.vynoza.app.data.preferences.VynozaAppPreferences
+import com.vynoza.app.data.preferences.VynozaPreferencesSource
 import com.vynoza.app.data.update.GitHubAppUpdateRepository
 import com.vynoza.app.ui.theme.VynozaBorderSubtle
 import com.vynoza.app.ui.theme.VynozaError
@@ -244,6 +246,8 @@ internal fun DataStorageDialog(
   summary: SettingsStorageSummary,
   isClearingCache: Boolean,
   statusMessage: String?,
+  cacheLimitMb: Int = VynozaPreferencesSource.DEFAULT_VIDEO_CACHE_LIMIT_MB,
+  onSelectCacheLimitMb: (Int) -> Unit = {},
   onClearCache: () -> Unit,
   onClearRecentMusic: () -> Unit,
   onDismiss: () -> Unit,
@@ -266,7 +270,11 @@ internal fun DataStorageDialog(
         verticalArrangement = Arrangement.spacedBy(10.dp),
       ) {
         InfoDetailRow(
-          label = "Temporary Studio & Update Cache",
+          label = stringResource(R.string.settings_storage_video_cache_label),
+          value = "${SettingsViewModel.formatStorageBytes(summary.videoCacheBytes)} / $cacheLimitMb MB limit",
+        )
+        InfoDetailRow(
+          label = "Total Temporary & Studio Cache",
           value = SettingsViewModel.formatStorageBytes(summary.cacheBytes),
         )
         InfoDetailRow(
@@ -277,6 +285,58 @@ internal fun DataStorageDialog(
           label = "Recently Played Music History",
           value = "${summary.recentTracksCount} tracks",
         )
+
+        Surface(
+          shape = RoundedCornerShape(14.dp),
+          color = VynozaSurfaceDeep,
+          border = BorderStroke(1.dp, VynozaBorderSubtle),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Text(
+              text = stringResource(R.string.settings_storage_cache_limit_title),
+              style = MaterialTheme.typography.labelLarge,
+              color = VynozaLavenderSoft,
+            )
+            val rows = VynozaPreferencesSource.VIDEO_CACHE_LIMIT_PRESETS_MB.chunked(2)
+            rows.forEach { rowPresets ->
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                rowPresets.forEach { presetMb ->
+                  val selected = cacheLimitMb == presetMb
+                  Surface(
+                    onClick = { onSelectCacheLimitMb(presetMb) },
+                    shape = RoundedCornerShape(12.dp),
+                    color = if (selected) VynozaVioletContainer else VynozaSurfaceElevated,
+                    border = BorderStroke(1.dp, if (selected) VynozaPurplePrimary else VynozaBorderSubtle),
+                    modifier =
+                      Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .testTag("settings_cache_limit_$presetMb"),
+                  ) {
+                    Box(
+                      contentAlignment = Alignment.Center,
+                      modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
+                    ) {
+                      Text(
+                        text = if (presetMb >= 1000) "1 GB ($presetMb MB)" else "$presetMb MB",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (selected) VynozaLavenderSoft else MaterialTheme.colorScheme.onSurface,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                      )
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
 
         Button(
           onClick = onClearCache,

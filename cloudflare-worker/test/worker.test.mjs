@@ -6280,6 +6280,338 @@ test("Admin Verified Accounts Manager: owner-only grant/revoke, owner protection
   assert.equal(afterRevokeHtml.includes('class="verified-badge"'), false);
 });
 
+test("Worker enforces creator allowVideoDownloads in /media/playback-url and exposes field in public profile serialization", async () => {
+  resetWorkerCachesForTest();
+  const nowMs = Date.now();
+  const nowSec = Math.floor(nowMs / 1000);
+  const projectId = "vynoza-dl-test";
+  const databaseId = "(default)";
+  const creatorUid = "creator_dl_owner";
+  const viewerUid = "viewer_dl_user";
+  const docBase = `projects/${projectId}/databases/${databaseId}/documents`;
+
+  const { privateKey: fbPriv, publicKey: fbPub } = await crypto.subtle.generateKey(
+    { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
+    true,
+    ["sign", "verify"]
+  );
+  const fbJwk = await crypto.subtle.exportKey("jwk", fbPub);
+  const { privateKey: saPriv } = await crypto.subtle.generateKey(
+    { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
+    true,
+    ["sign", "verify"]
+  );
+  const saPkcs8 = await crypto.subtle.exportKey("pkcs8", saPriv);
+  const saPem = `-----BEGIN PRIVATE KEY-----\n${Buffer.from(saPkcs8).toString("base64")}\n-----END PRIVATE KEY-----`;
+
+  const signJwt = async (uid) => {
+    const header = { alg: "RS256", kid: "kid-dl-1", typ: "JWT" };
+    const payload = {
+      iss: `https://securetoken.google.com/${projectId}`,
+      aud: projectId,
+      sub: uid,
+      user_id: uid,
+      iat: nowSec - 30,
+      exp: nowSec + 3600,
+      auth_time: nowSec - 10,
+      firebase: { sign_in_provider: "google.com" },
+    };
+    const enc = (obj) => Buffer.from(JSON.stringify(obj)).toString("base64url");
+    const signingInput = `${enc(header)}.${enc(payload)}`;
+    const sig = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", fbPriv, new TextEncoder().encode(signingInput));
+    return `${signingInput}.${Buffer.from(sig).toString("base64url")}`;
+  };
+
+  const creatorJwt = await signJwt(creatorUid);
+  const viewerJwt = await signJwt(viewerUid);
+
+  const env = {
+    FIREBASE_PROJECT_ID: projectId,
+    FIRESTORE_DATABASE_ID: databaseId,
+    FIREBASE_SERVICE_ACCOUNT_EMAIL: "worker-sa@test.iam.gserviceaccount.com",
+    FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY: saPem,
+    CLOUDINARY_CLOUD_NAME: "vynoza-cloud",
+    CLOUDINARY_API_KEY: "test_key",
+    CLOUDINARY_API_SECRET: "test_secret_123",
+  };
+
+  const authTimeSec = nowSec - 10;
+  const docs = new Map([
+    [
+      `users/${creatorUid}/sessions/inst_creator_dl`,
+      {
+        name: `${docBase}/users/${creatorUid}/sessions/inst_creator_dl`,
+        fields: {
+          userId: { stringValue: creatorUid },
+          installationId: { stringValue: "inst_creator_dl" },
+          revoked: { booleanValue: false },
+          expiresAt: { timestampValue: new Date(nowMs + 86_400_000).toISOString() },
+          authTimeSec: { integerValue: String(authTimeSec) },
+        },
+      },
+    ],
+    [
+      `users/${viewerUid}/sessions/inst_viewer_dl`,
+      {
+        name: `${docBase}/users/${viewerUid}/sessions/inst_viewer_dl`,
+        fields: {
+          userId: { stringValue: viewerUid },
+          installationId: { stringValue: "inst_viewer_dl" },
+          revoked: { booleanValue: false },
+          expiresAt: { timestampValue: new Date(nowMs + 86_400_000).toISOString() },
+          authTimeSec: { integerValue: String(authTimeSec) },
+        },
+      },
+    ],
+    [
+      `users_public/${creatorUid}`,
+      {
+        name: `${docBase}/users_public/${creatorUid}`,
+        fields: {
+          userId: { stringValue: creatorUid },
+          username: { stringValue: "dl_creator" },
+          displayName: { stringValue: "DL Creator" },
+          discoverable: { booleanValue: true },
+          privateAccount: { booleanValue: false },
+          allowVideoDownloads: { booleanValue: false },
+        },
+      },
+    ],
+    [
+      `videos/vid_dl_blocked`,
+      {
+        name: `${docBase}/videos/vid_dl_blocked`,
+        fields: {
+          authorId: { stringValue: creatorUid },
+          visibility: { stringValue: "public" },
+          deliveryType: { stringValue: "authenticated" },
+          storagePath: { stringValue: "vynoza/videos/dl_clip" },
+        },
+      },
+    ],
+    [
+      `videos/vid_legacy_dl_blocked`,
+      {
+        name: `${docBase}/videos/vid_legacy_dl_blocked`,
+        fields: {
+          authorId: { stringValue: creatorUid },
+          visibility: { stringValue: "public" },
+          deliveryType: { stringValue: "upload" },
+          playbackUrl: { stringValue: "https://res.cloudinary.com/vynoza-cloud/video/upload/v1/vynoza/videos/legacy.mp4" },
+        },
+      },
+    ],
+  ]);
+
+  const mockFetch = async (url, init = {}) => {
+    const target = String(url);
+    const method = (init.method || "GET").toUpperCase();
+    if (target.includes("securetoken@system.gserviceaccount.com")) {
+      return new Response(JSON.stringify({ keys: [{ ...fbJwk, kid: "kid-dl-1", alg: "RS256", use: "sig" }] }), { status: 200 });
+    }
+    if (target.includes("oauth2.googleapis.com/token")) {
+      return new Response(JSON.stringify({ access_token: "sa_dl", expires_in: 3600 }), { status: 200 });
+    }
+    if (target.endsWith("/documents:runQuery") && method === "POST") {
+      return new Response(JSON.stringify([{ document: docs.get(`users_public/${creatorUid}`) }]), { status: 200 });
+    }
+    const prefix = `https://firestore.googleapis.com/v1/${docBase}/`;
+    if (target.startsWith(prefix)) {
+      const [relPath, queryStr = ""] = target.slice(prefix.length).split("?");
+      const decodedPath = decodeURIComponent(relPath);
+      if (queryStr.includes("pageSize=")) {
+        const items = [];
+        for (const [p, d] of docs.entries()) {
+          if (p.startsWith(`${decodedPath}/`)) items.push(d);
+        }
+        return new Response(JSON.stringify({ documents: items }), { status: 200 });
+      }
+      const doc = docs.get(decodedPath);
+      return doc
+        ? new Response(JSON.stringify(doc), { status: 200 })
+        : new Response(JSON.stringify({ error: { status: "NOT_FOUND" } }), { status: 404 });
+    }
+    return new Response(JSON.stringify({ error: `Unexpected ${target}` }), { status: 500 });
+  };
+
+  const callMedia = (jwt, instId, body) =>
+    handleRequest(
+      new Request("https://worker.test/media/playback-url", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${jwt}`,
+          "x-vynoza-installation-id": instId,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify(body),
+      }),
+      env,
+      { fetchImpl: mockFetch, nowMs: () => nowMs }
+    );
+
+  // Playback succeeds with downloadAllowed: false
+  const playRes = await callMedia(viewerJwt, "inst_viewer_dl", { videoId: "vid_dl_blocked", purpose: "playback" });
+  assert.equal(playRes.status, 200);
+  const playJson = await playRes.json();
+  assert.equal(playJson.downloadAllowed, false);
+
+  // Download purpose for viewer is rejected with 403 downloads_disabled
+  const dlViewerRes = await callMedia(viewerJwt, "inst_viewer_dl", { videoId: "vid_dl_blocked", purpose: "download" });
+  assert.equal(dlViewerRes.status, 403);
+  assert.equal((await dlViewerRes.json()).code, "downloads_disabled");
+
+  // Author can still download their own video
+  const dlOwnerRes = await callMedia(creatorJwt, "inst_creator_dl", { videoId: "vid_dl_blocked", purpose: "download" });
+  assert.equal(dlOwnerRes.status, 200);
+  assert.equal((await dlOwnerRes.json()).downloadAllowed, true);
+
+  // Legacy upload video: playback succeeds without breaking public link, viewer download is rejected with 403, author download succeeds
+  const legacyPlayRes = await callMedia(viewerJwt, "inst_viewer_dl", { videoId: "vid_legacy_dl_blocked", purpose: "playback" });
+  assert.equal(legacyPlayRes.status, 200);
+  const legacyPlayJson = await legacyPlayRes.json();
+  assert.equal(legacyPlayJson.deliveryType, "upload");
+  assert.equal(legacyPlayJson.downloadAllowed, false);
+
+  const legacyDlViewerRes = await callMedia(viewerJwt, "inst_viewer_dl", { videoId: "vid_legacy_dl_blocked", purpose: "download" });
+  assert.equal(legacyDlViewerRes.status, 403);
+  assert.equal((await legacyDlViewerRes.json()).code, "downloads_disabled");
+
+  const legacyDlOwnerRes = await callMedia(creatorJwt, "inst_creator_dl", { videoId: "vid_legacy_dl_blocked", purpose: "download" });
+  assert.equal(legacyDlOwnerRes.status, 200);
+  assert.equal((await legacyDlOwnerRes.json()).downloadAllowed, true);
+
+  // Discover creators returns allowVideoDownloads: false accurately
+  const discoverRes = await handleRequest(
+    new Request("https://worker.test/discover/creators", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${viewerJwt}`,
+        "x-vynoza-installation-id": "inst_viewer_dl",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({}),
+    }),
+    env,
+    { fetchImpl: mockFetch, nowMs: () => nowMs }
+  );
+  assert.equal(discoverRes.status, 200);
+  const discoverJson = await discoverRes.json();
+  assert.equal(discoverJson.creators[0].allowVideoDownloads, false);
+});
+
+test("Case-insensitive username check endpoint enforces normalization, reports availability accurately, and validates formats", async () => {
+  resetWorkerCachesForTest();
+  const { saPem } = await generateRsaTestFixtures();
+  const d1 = createInMemoryD1();
+  const env = {
+    FIREBASE_PROJECT_ID: PROJECT_ID,
+    FIRESTORE_DATABASE_ID: DATABASE_ID,
+    FIREBASE_SERVICE_ACCOUNT_EMAIL: "firebase-adminsdk@test.iam.gserviceaccount.com",
+    FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY: saPem,
+    DB: d1,
+  };
+
+  const docBase = `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents`;
+  const docs = new Map([
+    [
+      `usernames/vynoza`,
+      {
+        name: `${docBase}/usernames/vynoza`,
+        fields: {
+          userId: { stringValue: "user_owner_1" },
+          username: { stringValue: "vynoza" },
+        },
+      },
+    ],
+  ]);
+
+  const mockFetch = async (url, init = {}) => {
+    const target = String(url);
+    if (target.includes("oauth2.googleapis.com/token")) {
+      return new Response(JSON.stringify({ access_token: "sa_token", expires_in: 3600 }), { status: 200 });
+    }
+    const prefix = `https://firestore.googleapis.com/v1/${docBase}/`;
+    if (target.startsWith(prefix)) {
+      const [relPath] = target.slice(prefix.length).split("?");
+      if (docs.has(relPath)) {
+        return new Response(JSON.stringify(docs.get(relPath)), { status: 200 });
+      }
+      return new Response(JSON.stringify({ error: { code: 404, message: "Not found" } }), { status: 404 });
+    }
+    return new Response(JSON.stringify({ error: "not mocked" }), { status: 404 });
+  };
+
+  // 1. GET with lowercase taken username: "vynoza"
+  const getTaken = await handleRequest(
+    new Request("https://worker.test/username/check?username=vynoza", { method: "GET" }),
+    env,
+    { fetchImpl: mockFetch }
+  );
+  assert.equal(getTaken.status, 200);
+  const getTakenJson = await getTaken.json();
+  assert.equal(getTakenJson.available, false);
+  assert.equal(getTakenJson.normalizedUsername, "vynoza");
+
+  // 2. GET with uppercase variation: "VYNOZA" -> normalizes to "vynoza", hits usernames/vynoza, taken!
+  const getUpper = await handleRequest(
+    new Request("https://worker.test/username/check?username=VYNOZA", { method: "GET" }),
+    env,
+    { fetchImpl: mockFetch }
+  );
+  assert.equal(getUpper.status, 200);
+  const getUpperJson = await getUpper.json();
+  assert.equal(getUpperJson.available, false);
+  assert.equal(getUpperJson.normalizedUsername, "vynoza");
+
+  // 3. POST with mixed case & @ prefix: "@VyNoZa" -> normalizes to "vynoza", taken!
+  const postMixed = await handleRequest(
+    new Request("https://worker.test/username/check", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ username: "  @VyNoZa  " }),
+    }),
+    env,
+    { fetchImpl: mockFetch }
+  );
+  assert.equal(postMixed.status, 200);
+  const postMixedJson = await postMixed.json();
+  assert.equal(postMixedJson.available, false);
+  assert.equal(postMixedJson.normalizedUsername, "vynoza");
+
+  // 4. Available username with mixed-case: "New_Creator_99" -> normalizes to "new_creator_99", available!
+  const getAvail = await handleRequest(
+    new Request("https://worker.test/username/check?username=New_Creator_99", { method: "GET" }),
+    env,
+    { fetchImpl: mockFetch }
+  );
+  assert.equal(getAvail.status, 200);
+  const getAvailJson = await getAvail.json();
+  assert.equal(getAvailJson.available, true);
+  assert.equal(getAvailJson.normalizedUsername, "new_creator_99");
+
+  // 5. Invalid usernames (too short, too long, invalid characters)
+  const tooShort = await handleRequest(
+    new Request("https://worker.test/username/check?username=ab", { method: "GET" }),
+    env,
+    { fetchImpl: mockFetch }
+  );
+  assert.equal(tooShort.status, 400);
+  const tooShortJson = await tooShort.json();
+  assert.equal(tooShortJson.available, false);
+
+  const invalidChars = await handleRequest(
+    new Request("https://worker.test/username/check", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ username: "hello!world" }),
+    }),
+    env,
+    { fetchImpl: mockFetch }
+  );
+  assert.equal(invalidChars.status, 400);
+});
+
+
 
 
 

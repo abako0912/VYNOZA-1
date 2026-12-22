@@ -16,9 +16,11 @@ import com.vynoza.app.R
 import com.vynoza.app.core.error.OperationType
 import com.vynoza.app.core.error.handleFirestoreError
 import com.vynoza.app.core.model.PostVisibility
+import com.vynoza.app.core.model.StoryPost
 import com.vynoza.app.core.model.UserPublicProfile
 import com.vynoza.app.core.model.VideoComment
 import com.vynoza.app.core.model.VideoPost
+import java.util.Date
 import com.vynoza.app.data.preferences.VynozaPreferencesProvider
 import com.vynoza.app.data.service.CloudinaryMediaStorageService
 import com.vynoza.app.data.service.MediaStorageService
@@ -96,6 +98,25 @@ interface VynozaVideoSource {
     expectedCurrentlySaved: Boolean? = null,
   ): Result<Boolean>
 
+  fun observeRepostedVideoIds(userId: String): Flow<List<String>> = flowOf(emptyList())
+
+  suspend fun toggleVideoRepost(
+    userId: String,
+    video: VideoPost,
+    expectedCurrentlyReposted: Boolean? = null,
+  ): Result<Boolean> = Result.success(false)
+
+  fun observeActiveStories(
+    viewerUserId: String? = null,
+    followedUserIds: Set<String> = emptySet(),
+  ): Flow<List<StoryPost>> = flowOf(emptyList())
+
+  suspend fun publishVideoStory(
+    userId: String,
+    video: VideoPost,
+    caption: String = video.caption,
+  ): Result<String> = Result.success("")
+
   suspend fun getVideoById(videoId: String): Result<VideoPost?>
 
   suspend fun updateVideoPost(
@@ -116,6 +137,7 @@ interface VynozaVideoSource {
 
   suspend fun resolveVideoPlaybackMedia(
     video: VideoPost,
+    purpose: String = "playback",
   ): Result<com.vynoza.app.data.service.ProtectedPlaybackMedia> {
     val url =
       video.playbackUrl?.trim()?.takeIf { it.isNotBlank() }
@@ -1299,6 +1321,267 @@ class VideoRepository(
     }
   }
 
+  override fun observeRepostedVideoIds(userId: String): Flow<List<String>> = flow {
+    if (userId.isBlank() || !VALID_ID_REGEX.matches(userId)) {
+      emit(emptyList())
+      return@flow
+    }
+    val uid = auth.currentUser?.uid
+    val path = "users/$userId/reposts"
+    emitAll(
+      db.collection("users")
+        .document(userId)
+        .collection("reposts")
+        .snapshots()
+        .map { snapshot ->
+          snapshot.documents
+            .sortedByDescending { doc ->
+              doc.getTimestamp(
+                "createdAt",
+                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+              ) ?: Timestamp(0, 0)
+            }
+            .map { doc ->
+              doc.getString("videoId")?.takeIf { it.isNotBlank() } ?: doc.id
+            }
+            .distinct()
+        }
+        .catch { error ->
+          val firestoreError =
+            generateSequence(error) { it.cause }
+              .filterIsInstance<FirebaseFirestoreException>()
+              .firstOrNull()
+          if (firestoreError == null && error is CancellationException) {
+            currentCoroutineContext().ensureActive()
+          }
+          if (firestoreError?.code != FirebaseFirestoreException.Code.PERMISSION_DENIED) {
+            val exceptionToLog = firestoreError ?: (error as? Exception)
+            if (exceptionToLog != null && uid != null && auth.currentUser?.uid == uid) {
+              handleFirestoreError(exceptionToLog, OperationType.LIST, path)
+            }
+          }
+          emit(emptyList())
+        }
+    )
+  }
+
+  override suspend fun toggleVideoRepost(
+    userId: String,
+    video: VideoPost,
+    expectedCurrentlyReposted: Boolean?,
+  ): Result<Boolean> {
+    val videoId = video.id
+    val path = "users/$userId/reposts/$videoId"
+    return try {
+      val uid = requireUserId()
+      check(uid == userId) { "Authenticated user mismatch while updating reposts." }
+      require(videoId.length in 1..128 && VALID_ID_REGEX.matches(videoId)) {
+        "Invalid video ID."
+      }
+      val repostRef = db.collection("users").document(uid).collection("reposts").document(videoId)
+      val videoRef = db.collection("videos").document(videoId)
+
+      val nowReposted =
+        db.runTransaction { tx ->
+          val repostSnap = tx.get(repostRef)
+          val videoSnap = tx.get(videoRef)
+          val currentlyReposted = repostSnap.exists()
+          val desiredReposted = expectedCurrentlyReposted?.let { !it } ?: !currentlyReposted
+          if (desiredReposted == currentlyReposted) {
+            return@runTransaction desiredReposted
+          }
+          if (desiredReposted) {
+            check(videoSnap.exists()) { "Video post was not found." }
+            val authorId =
+              videoSnap.getString("authorId")?.takeIf { it.isNotBlank() } ?: video.authorId
+            check(authorId.isNotBlank()) { "Video author information is missing." }
+            tx.set(
+              repostRef,
+              mapOf(
+                "videoId" to videoId,
+                "userId" to uid,
+                "authorId" to authorId,
+                "createdAt" to FieldValue.serverTimestamp(),
+              ),
+            )
+          } else {
+            tx.delete(repostRef)
+          }
+          desiredReposted
+        }.await()
+
+      Result.success(nowReposted)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.WRITE, path)
+      Result.failure(e)
+    }
+  }
+
+  override fun observeActiveStories(
+    viewerUserId: String?,
+    followedUserIds: Set<String>,
+  ): Flow<List<StoryPost>> = flow {
+    val uid = auth.currentUser?.uid
+    val discoverAuthorsFlow: Flow<List<String>> =
+      if (uid == null || viewerUserId.isNullOrBlank()) {
+        db.collection("users_public")
+          .whereEqualTo("discoverable", true)
+          .whereEqualTo("privateAccount", false)
+          .limit(12L)
+          .snapshots()
+          .map { snap ->
+            snap.documents.mapNotNull { doc ->
+              doc.getString("userId")?.takeIf { it.isNotBlank() } ?: doc.id
+            }.distinct()
+          }
+          .catch { error ->
+            val firestoreError =
+              generateSequence(error) { it.cause }
+                .filterIsInstance<FirebaseFirestoreException>()
+                .firstOrNull()
+            if (firestoreError == null && error is CancellationException) {
+              currentCoroutineContext().ensureActive()
+            }
+            emit(emptyList())
+          }
+      } else {
+        flow {
+          val workerIds =
+            withTimeoutOrNull(WORKER_DISCOVERY_TIMEOUT_MILLIS) {
+              fetchWorkerDiscoverCreatorIds(uid)
+            }.orEmpty()
+          emit((listOf(uid) + followedUserIds + workerIds).filter { it.isNotBlank() }.distinct().take(18))
+        }.catch { error ->
+          if (error is CancellationException) throw error
+          emit((listOfNotNull(uid) + followedUserIds).distinct())
+        }
+      }
+
+    emitAll(
+      discoverAuthorsFlow.flatMapLatest { authorIds ->
+        if (authorIds.isEmpty()) {
+          flowOf(emptyList())
+        } else {
+          val nowThreshold = Timestamp(Date(System.currentTimeMillis() + 5_000L))
+          val perAuthorFlows =
+            authorIds.map { authorId ->
+              val storyQuery =
+                if (uid != null && authorId == uid) {
+                  db.collection("users")
+                    .document(authorId)
+                    .collection("stories")
+                    .limit(10L)
+                } else {
+                  db.collection("users")
+                    .document(authorId)
+                    .collection("stories")
+                    .whereGreaterThan("expiresAt", nowThreshold)
+                    .limit(8L)
+                }
+              storyQuery
+                .snapshots()
+                .map { snapshot ->
+                  val nowMillis = System.currentTimeMillis()
+                  snapshot
+                    .toObjects(
+                      StoryPost::class.java,
+                      DocumentSnapshot.ServerTimestampBehavior.ESTIMATE,
+                    )
+                    .filter { story ->
+                      val expMillis = story.expiresAt?.toDate()?.time ?: 0L
+                      !story.moderationHidden && expMillis > nowMillis
+                    }
+                }
+                .catch { error ->
+                  val firestoreError =
+                    generateSequence(error) { it.cause }
+                      .filterIsInstance<FirebaseFirestoreException>()
+                      .firstOrNull()
+                  if (firestoreError == null && error is CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                  }
+                  emit(emptyList())
+                }
+            }
+          combine(perAuthorFlows) { lists ->
+            lists
+              .asSequence()
+              .flatMap { it.asSequence() }
+              .distinctBy { it.id }
+              .sortedByDescending { it.createdAt ?: Timestamp(0, 0) }
+              .take(24)
+              .toList()
+          }
+        }
+      }
+    )
+  }
+
+  override suspend fun publishVideoStory(
+    userId: String,
+    video: VideoPost,
+    caption: String,
+  ): Result<String> {
+    val storyId = "st_${UUID.randomUUID().toString().replace("-", "").take(24)}"
+    val path = "users/$userId/stories/$storyId"
+    return try {
+      val uid = requireUserId()
+      check(uid == userId) { "Authenticated user mismatch while creating story." }
+      if (video.visibility == PostVisibility.ONLY_ME.wireValue && video.authorId != uid) {
+        return Result.failure(IllegalStateException("Private videos cannot be shared to your Story."))
+      }
+      val profileSnap = db.collection("users_public").document(uid).get().await()
+      check(profileSnap.exists()) { "Creator profile is not initialized yet." }
+      val username =
+        profileSnap.getString("username")?.takeIf { it.length in 3..30 }
+          ?: UserRepository.deriveValidUsername(auth.currentUser?.displayName, uid)
+      val isPrivateAccount = profileSnap.getBoolean("privateAccount") == true
+      val storyVisibility =
+        if (isPrivateAccount) PostVisibility.FOLLOWERS.wireValue else PostVisibility.EVERYONE.wireValue
+      val cleanCaption = caption.trim().take(200)
+      val cleanDeliveryType = if (video.deliveryType == "authenticated") "authenticated" else "upload"
+      val nowMs = System.currentTimeMillis()
+      val expiresAt = Timestamp(Date(nowMs + 24L * 60L * 60L * 1000L))
+
+      val payload =
+        buildMap<String, Any> {
+          put("authorId", uid)
+          put("authorUsername", username)
+          if (video.id.isNotBlank() && VALID_ID_REGEX.matches(video.id)) {
+            put("sourceVideoId", video.id)
+          }
+          put("caption", cleanCaption)
+          put("visibility", storyVisibility)
+          put("deliveryType", cleanDeliveryType)
+          video.storagePath?.trim()?.takeIf { it.isNotEmpty() && it.length <= 500 }?.let {
+            put("storagePath", it)
+          }
+          if (cleanDeliveryType != "authenticated") {
+            video.playbackUrl?.trim()?.takeIf { it.isNotEmpty() && it.length <= 500 }?.let {
+              put("playbackUrl", it)
+            }
+          }
+          put("createdAt", FieldValue.serverTimestamp())
+          put("expiresAt", expiresAt)
+        }
+
+      db.collection("users")
+        .document(uid)
+        .collection("stories")
+        .document(storyId)
+        .set(payload)
+        .await()
+      Result.success(storyId)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.CREATE, path)
+      Result.failure(e)
+    }
+  }
+
   override suspend fun getVideoById(videoId: String): Result<VideoPost?> {
     val path = "videos/$videoId"
     return try {
@@ -1453,42 +1736,107 @@ class VideoRepository(
 
   override suspend fun resolveVideoPlaybackMedia(
     video: VideoPost,
+    purpose: String,
   ): Result<com.vynoza.app.data.service.ProtectedPlaybackMedia> {
-    val uid = auth.currentUser?.uid.orEmpty()
+    val uid = currentUserIdProvider()?.trim().orEmpty()
+    val cleanPurpose = if (purpose == "download") "download" else "playback"
     val directUrl = video.playbackUrl?.trim()?.takeIf { it.isNotBlank() }
-    if (directUrl != null && video.deliveryType != "authenticated") {
+
+    // Preserve fast zero-hop playback for legacy public "upload" videos and public links.
+    if (cleanPurpose == "playback" && directUrl != null && video.deliveryType != "authenticated") {
       return Result.success(
         com.vynoza.app.data.service.ProtectedPlaybackMedia(
           playbackUrl = directUrl,
           thumbnailUrl = null,
           deliveryType = video.deliveryType,
+          downloadAllowed = true,
         )
       )
     }
+
+    // Creators can always download their own legacy upload videos.
+    if (cleanPurpose == "download" &&
+      uid.isNotBlank() &&
+      video.authorId == uid &&
+      directUrl != null &&
+      video.deliveryType != "authenticated"
+    ) {
+      return Result.success(
+        com.vynoza.app.data.service.ProtectedPlaybackMedia(
+          playbackUrl = directUrl,
+          thumbnailUrl = null,
+          deliveryType = video.deliveryType,
+          downloadAllowed = true,
+        )
+      )
+    }
+
+    val configuredWorkerUrl = PushDispatchClient.resolveConfiguredWorkerUrl(workerBaseUrl)
+    if (cleanPurpose == "download" &&
+      video.deliveryType != "authenticated" &&
+      (uid.isBlank() || configuredWorkerUrl == null)
+    ) {
+      val creatorAllows = fetchAuthorAllowVideoDownloads(video.authorId)
+      if (!creatorAllows) {
+        return Result.failure(IllegalStateException("Downloads are disabled by this creator."))
+      }
+      return if (directUrl != null) {
+        Result.success(
+          com.vynoza.app.data.service.ProtectedPlaybackMedia(
+            playbackUrl = directUrl,
+            thumbnailUrl = null,
+            deliveryType = video.deliveryType,
+            downloadAllowed = true,
+          )
+        )
+      } else {
+        Result.failure(IllegalStateException("Video playback URL unavailable."))
+      }
+    }
+
     if (uid.isBlank() || video.id.isBlank()) {
       return Result.failure(IllegalStateException("Video playback URL unavailable."))
     }
-    val cacheKey = "$uid:${video.id}:${video.deliveryType}"
-    playbackMediaCache[cacheKey]?.let { return Result.success(it) }
+
+    val cacheKey = "$uid:${video.id}:${video.deliveryType}:$cleanPurpose"
+    if (cleanPurpose == "playback") {
+      playbackMediaCache[cacheKey]?.let { return Result.success(it) }
+    }
 
     return try {
-      val idToken = auth.currentUser?.getIdToken(false)?.await()?.token?.trim().orEmpty()
+      val idToken = idTokenProvider()?.trim().orEmpty()
       val installationId = runCatching { installationIdProvider() }.getOrNull()
       val result =
         mediaStorageService.resolveProtectedPlaybackMedia(
-          workerBaseUrl = BuildConfig.VYNOZA_PUSH_WORKER_URL,
+          workerBaseUrl = configuredWorkerUrl ?: workerBaseUrl,
           firebaseIdToken = idToken,
           videoId = video.id,
           installationId = installationId,
+          purpose = cleanPurpose,
         )
       result.onSuccess { media ->
-        playbackMediaCache[cacheKey] = media
+        if (cleanPurpose == "playback") {
+          playbackMediaCache[cacheKey] = media
+        }
       }
       result
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
       Result.failure(e)
+    }
+  }
+
+  private suspend fun fetchAuthorAllowVideoDownloads(authorId: String): Boolean {
+    val cleanAuthorId = authorId.trim()
+    if (cleanAuthorId.isEmpty()) return true
+    return try {
+      val snap = db.collection("users_public").document(cleanAuthorId).get().await()
+      snap.getBoolean("allowVideoDownloads") ?: true
+    } catch (e: CancellationException) {
+      throw e
+    } catch (_: Exception) {
+      true
     }
   }
 

@@ -87,6 +87,7 @@ internal fun PrivacyVisibilityDialog(
   showFollowersList: Boolean = true,
   showFollowingList: Boolean = true,
   messagePrivacy: MessagePrivacy = MessagePrivacy.EVERYONE,
+  allowVideoDownloads: Boolean = true,
   blockedCount: Int,
   isBusy: Boolean,
   statusMessage: String?,
@@ -94,6 +95,7 @@ internal fun PrivacyVisibilityDialog(
   onToggleShowFollowersList: (Boolean) -> Unit = {},
   onToggleShowFollowingList: (Boolean) -> Unit = {},
   onSelectMessagePrivacy: (MessagePrivacy) -> Unit = {},
+  onToggleAllowVideoDownloads: (Boolean) -> Unit = {},
   onOpenBlockedAccounts: () -> Unit,
   onDismiss: () -> Unit,
 ) {
@@ -289,6 +291,43 @@ internal fun PrivacyVisibilityDialog(
                 }
               }
             }
+          }
+        }
+
+        Surface(
+          shape = RoundedCornerShape(14.dp),
+          color = VynozaSurfaceDeep,
+          border = BorderStroke(1.dp, VynozaBorderSubtle),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+              Text(
+                text = stringResource(R.string.privacy_allow_downloads_title),
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+              )
+              Text(
+                text = stringResource(R.string.privacy_allow_downloads_subtitle),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+            Switch(
+              checked = allowVideoDownloads,
+              enabled = !isBusy,
+              onCheckedChange = onToggleAllowVideoDownloads,
+              colors = SwitchDefaults.colors(
+                checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                checkedTrackColor = VynozaPurplePrimary,
+                uncheckedBorderColor = VynozaBorderSubtle,
+              ),
+              modifier = Modifier.testTag("privacy_allow_video_downloads_switch"),
+            )
           }
         }
 

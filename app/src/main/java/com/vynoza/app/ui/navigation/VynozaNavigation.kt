@@ -230,7 +230,7 @@ fun VynozaAppRoot(
       viewModel(
         key = "auth_vm",
         factory = viewModelFactory {
-          initializer { AuthViewModel(authService) }
+          initializer { AuthViewModel(authService, userRepository) }
         },
       )
     LaunchedEffect(authPrefs.pendingPrefillEmail) {
@@ -270,11 +270,13 @@ fun VynozaAppRoot(
           LaunchedEffect(user.uid) {
             val resolvedDisplayName =
               user.displayName?.takeIf { it.isNotBlank() } ?: authService.consumePendingDisplayName()
+            val resolvedUsername = authService.consumePendingUsername()
             userRepository.ensureUserInitialized(
               userId = user.uid,
               email = user.email,
               displayName = resolvedDisplayName,
               avatarUrl = user.photoUrl?.toString(),
+              preferredUsername = resolvedUsername,
             )
           }
         }
@@ -634,11 +636,16 @@ internal fun VynozaMainShell(
     runCatching { resolvedPreferencesSource.setLastActiveUserId(currentUserId) }
   }
 
+  LaunchedEffect(appPreferences.videoCacheLimitMb) {
+    com.vynoza.app.data.media.VynozaVideoCache.setCacheLimitMb(appContext, appPreferences.videoCacheLimitMb)
+  }
+
   LaunchedEffect(appContext) {
     VynozaNotificationChannels.ensureChannelsCreated(appContext)
   }
 
   fun performCleanSignOut() {
+    com.vynoza.app.data.media.VynozaVideoCache.cancelAllPrefetches()
     userSource.setServerVerifiedOwnerUid(null)
     userSource.invalidateProfileCache()
     if (pushSyncSource == null) {
@@ -1065,6 +1072,7 @@ internal fun VynozaMainShell(
                         currentUserId = currentUserId,
                         pushSyncSource = pushSyncSource,
                         isGuest = isGuest,
+                        preferencesSource = resolvedPreferencesSource,
                       )
                     }
                   },
@@ -1244,7 +1252,14 @@ internal fun VynozaMainShell(
                   viewModel(
                     key = "profile_$currentUserId",
                     factory = viewModelFactory {
-                      initializer { ProfileViewModel(userSource, videoSource, currentUserId) }
+                      initializer {
+                        ProfileViewModel(
+                          userRepository = userSource,
+                          videoRepository = videoSource,
+                          currentUserId = currentUserId,
+                          preferencesSource = resolvedPreferencesSource,
+                        )
+                      }
                     },
                   )
                 ProfileScreen(
@@ -1271,6 +1286,7 @@ internal fun VynozaMainShell(
                   currentAppVersionCode = appUpdateVm.currentVersionCode,
                   onCheckForUpdates = { appUpdateVm.checkForUpdates(appContext, force = true) },
                   onOpenUpdateDialog = appUpdateVm::openUpdateDialog,
+                  moderationSource = moderationRepository,
                   isGuest = false,
                   onSignInClick = onSignInAsGuest,
                 )
@@ -1312,7 +1328,14 @@ internal fun VynozaMainShell(
                 viewModel(
                   key = "profile_$currentUserId",
                   factory = viewModelFactory {
-                    initializer { ProfileViewModel(userSource, videoSource, currentUserId) }
+                    initializer {
+                      ProfileViewModel(
+                        userRepository = userSource,
+                        videoRepository = videoSource,
+                        currentUserId = currentUserId,
+                        preferencesSource = resolvedPreferencesSource,
+                      )
+                    }
                   },
                 )
               val settingsVm: SettingsViewModel =
@@ -1610,6 +1633,7 @@ internal fun VynozaMainShell(
                         currentUserId = currentUserId,
                         messagingRepository = if (isGuest) null else messagingRepository,
                         isGuest = isGuest,
+                        preferencesSource = resolvedPreferencesSource,
                       )
                     }
                   },

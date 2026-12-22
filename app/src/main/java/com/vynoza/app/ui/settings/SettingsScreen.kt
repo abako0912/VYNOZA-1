@@ -346,6 +346,7 @@ fun SettingsScreen(
               activeDialog = SettingsDialogType.NONE
             }
           },
+          onCheckAvailability = profileViewModel::checkUsernameAvailability,
         )
       }
     }
@@ -359,6 +360,7 @@ fun SettingsScreen(
         showFollowersList = currentProfile?.showFollowersList ?: true,
         showFollowingList = currentProfile?.showFollowingList ?: true,
         messagePrivacy = MessagePrivacy.fromWire(currentProfile?.messagePrivacy),
+        allowVideoDownloads = currentProfile?.allowVideoDownloads ?: true,
         blockedCount = blockedUsers.size,
         isBusy = isPrivacyBusy,
         statusMessage = privacyActionMessage,
@@ -366,6 +368,7 @@ fun SettingsScreen(
         onToggleShowFollowersList = settingsViewModel::setShowFollowersList,
         onToggleShowFollowingList = settingsViewModel::setShowFollowingList,
         onSelectMessagePrivacy = settingsViewModel::setMessagePrivacy,
+        onToggleAllowVideoDownloads = settingsViewModel::setAllowVideoDownloads,
         onOpenBlockedAccounts = { activeSubScreen = SettingsSubScreen.BLOCKED_ACCOUNTS },
         onDismiss = {
           settingsViewModel.clearPrivacyMessage()
@@ -397,6 +400,10 @@ fun SettingsScreen(
         summary = storageSummary,
         isClearingCache = isClearingCache,
         statusMessage = storageActionMessage,
+        cacheLimitMb = preferences.videoCacheLimitMb,
+        onSelectCacheLimitMb = { limitMb ->
+          settingsViewModel.setVideoCacheLimitMb(context, limitMb)
+        },
         onClearCache = {
           settingsViewModel.clearTemporaryCache(context, preserveUpdatesCache = preserveUpdatesCache)
         },
@@ -624,17 +631,22 @@ fun SettingsScreen(
           }
         }
 
-        // 3. Security & Permissions
-        item(key = "section_security_permissions") {
+        // 3. Security & Permissions (individual LazyColumn items so tall groups remain cleanly scrollable)
+        item(key = "section_security_permissions_heading") {
           SettingsSectionHeading(stringResource(R.string.settings_group_security_permissions))
-          SettingsMenuGroup {
+        }
+        item(key = "settings_item_privacy_security") {
+          SettingsMenuGroupRow(isFirst = true, isLast = false, showTopDivider = false) {
             SettingsMenuRow(
               icon = Icons.Outlined.Security,
               title = stringResource(R.string.settings_privacy_title),
               onClick = { activeDialog = SettingsDialogType.PRIVACY_SECURITY },
               testTag = "settings_item_privacy_security",
             )
-            SettingsRowDivider()
+          }
+        }
+        item(key = "settings_item_privacy_visibility") {
+          SettingsMenuGroupRow(isFirst = false, isLast = false, showTopDivider = true) {
             SettingsMenuRow(
               icon = Icons.Outlined.Visibility,
               title = stringResource(R.string.settings_visibility_privacy_title),
@@ -642,7 +654,31 @@ fun SettingsScreen(
               onClick = { activeDialog = SettingsDialogType.PRIVACY_VISIBILITY },
               testTag = "settings_item_privacy_visibility",
             )
-            SettingsRowDivider()
+          }
+        }
+        item(key = "settings_item_allow_video_downloads") {
+          SettingsMenuGroupRow(isFirst = false, isLast = false, showTopDivider = true) {
+            SettingsMenuRow(
+              icon = Icons.Outlined.Download,
+              title = stringResource(R.string.privacy_allow_downloads_title),
+              subtitle = stringResource(R.string.privacy_allow_downloads_subtitle),
+              enabled = !isPrivacyBusy && currentProfile != null,
+              trailingText =
+                if (currentProfile?.allowVideoDownloads != false) {
+                  stringResource(R.string.settings_video_download_on)
+                } else {
+                  stringResource(R.string.settings_video_download_off)
+                },
+              onClick = {
+                val current = currentProfile?.allowVideoDownloads ?: true
+                settingsViewModel.setAllowVideoDownloads(!current)
+              },
+              testTag = "settings_item_allow_video_downloads",
+            )
+          }
+        }
+        item(key = "settings_item_blocked_accounts") {
+          SettingsMenuGroupRow(isFirst = false, isLast = false, showTopDivider = true) {
             SettingsMenuRow(
               icon = Icons.Outlined.Block,
               title = stringResource(R.string.settings_blocked_accounts_title),
@@ -650,7 +686,10 @@ fun SettingsScreen(
               onClick = { activeSubScreen = SettingsSubScreen.BLOCKED_ACCOUNTS },
               testTag = "settings_item_blocked_accounts",
             )
-            SettingsRowDivider()
+          }
+        }
+        item(key = "settings_item_manage_devices") {
+          SettingsMenuGroupRow(isFirst = false, isLast = false, showTopDivider = true) {
             SettingsMenuRow(
               icon = Icons.Outlined.Devices,
               title = stringResource(R.string.settings_manage_devices_title),
@@ -658,7 +697,10 @@ fun SettingsScreen(
               onClick = { activeSubScreen = SettingsSubScreen.MANAGE_DEVICES },
               testTag = "settings_item_manage_devices",
             )
-            SettingsRowDivider()
+          }
+        }
+        item(key = "settings_item_security_alerts") {
+          SettingsMenuGroupRow(isFirst = false, isLast = false, showTopDivider = true) {
             SettingsMenuRow(
               icon = Icons.Outlined.Shield,
               title = stringResource(R.string.settings_security_alerts_title),
@@ -666,7 +708,11 @@ fun SettingsScreen(
               onClick = { activeSubScreen = SettingsSubScreen.SECURITY_ALERTS },
               testTag = "settings_item_security_alerts",
             )
-            SettingsRowDivider()
+          }
+        }
+        item(key = "settings_item_app_permissions") {
+          val isLastSecurityRow = Build.VERSION.SDK_INT < Build.VERSION_CODES.O
+          SettingsMenuGroupRow(isFirst = false, isLast = isLastSecurityRow, showTopDivider = true) {
             SettingsMenuRow(
               icon = Icons.Outlined.Lock,
               title = stringResource(R.string.settings_app_permissions_title),
@@ -685,8 +731,11 @@ fun SettingsScreen(
               },
               testTag = "settings_item_app_permissions",
             )
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-              SettingsRowDivider()
+          }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+          item(key = "settings_item_install_sources") {
+            SettingsMenuGroupRow(isFirst = false, isLast = true, showTopDivider = true) {
               SettingsMenuRow(
                 icon = Icons.Outlined.VerifiedUser,
                 title = stringResource(R.string.settings_install_sources_title),
@@ -904,6 +953,36 @@ private fun SettingsMenuGroup(content: @Composable ColumnScope.() -> Unit) {
       modifier = Modifier.fillMaxWidth(),
       content = content,
     )
+  }
+}
+
+@Composable
+private fun SettingsMenuGroupRow(
+  isFirst: Boolean,
+  isLast: Boolean,
+  showTopDivider: Boolean,
+  content: @Composable ColumnScope.() -> Unit,
+) {
+  val shape =
+    RoundedCornerShape(
+      topStart = if (isFirst) 16.dp else 0.dp,
+      topEnd = if (isFirst) 16.dp else 0.dp,
+      bottomStart = if (isLast) 16.dp else 0.dp,
+      bottomEnd = if (isLast) 16.dp else 0.dp,
+    )
+  Surface(
+    shape = shape,
+    color = VynozaSurfaceElevated,
+    shadowElevation = 0.dp,
+    tonalElevation = 0.dp,
+    modifier = Modifier.fillMaxWidth(),
+  ) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+      if (showTopDivider) {
+        SettingsRowDivider()
+      }
+      content()
+    }
   }
 }
 

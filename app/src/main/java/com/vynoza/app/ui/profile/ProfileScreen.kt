@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -30,6 +31,7 @@ import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material.icons.rounded.Videocam
@@ -50,6 +52,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -74,13 +77,19 @@ import com.vynoza.app.core.model.UiState
 import com.vynoza.app.core.model.UserPublicProfile
 import com.vynoza.app.core.model.VideoPost
 import com.vynoza.app.core.update.AppUpdateUiState
+import com.vynoza.app.data.media.VideoDownloadHelper
+import com.vynoza.app.data.media.VideoDownloadResult
+import com.vynoza.app.data.moderation.ModerationSource
+import com.vynoza.app.data.moderation.ReportTargetType
+import com.vynoza.app.data.service.ProtectedPlaybackMedia
 import com.vynoza.app.ui.components.CommentsBottomSheet
+import com.vynoza.app.ui.components.ProfileVideoPagerOverlay
+import com.vynoza.app.ui.components.ReportContentDialog
 import com.vynoza.app.ui.components.VynozaCreatorAvatar
 import com.vynoza.app.ui.components.VynozaVerifiedBadge
 import com.vynoza.app.ui.components.VynozaEmptyStateCard
 import com.vynoza.app.ui.components.VynozaErrorCard
 import com.vynoza.app.ui.components.VynozaStatPill
-import com.vynoza.app.ui.components.VynozaVideoPlayerDialog
 import com.vynoza.app.ui.components.VynozaVideoThumbnailTile
 import com.vynoza.app.ui.components.launchVideoShareSheet
 import com.vynoza.app.ui.theme.VynozaBorderSubtle
@@ -91,8 +100,16 @@ import com.vynoza.app.ui.theme.VynozaRoseAccent
 import com.vynoza.app.ui.theme.VynozaSurfaceDeep
 import com.vynoza.app.ui.theme.VynozaSurfaceElevated
 import com.vynoza.app.ui.theme.VynozaVioletContainer
+import com.vynoza.app.data.repository.UserRepository
+import com.vynoza.app.data.repository.UsernameAvailabilityResult
+import com.vynoza.app.data.repository.UsernameAvailabilityStatus
+import com.vynoza.app.ui.auth.UsernameAvailabilityState
+import com.vynoza.app.ui.theme.VynozaSuccess
 import com.vynoza.app.ui.theme.VynozaWarning
 import com.vynoza.app.ui.update.ProfileAppUpdateCard
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 @Composable
 fun ProfileScreen(
@@ -109,6 +126,7 @@ fun ProfileScreen(
   onOpenUpdateDialog: () -> Unit = {},
   isGuest: Boolean = false,
   onSignInClick: () -> Unit = {},
+  moderationSource: ModerationSource? = null,
   modifier: Modifier = Modifier,
 ) {
   if (isGuest) {
@@ -117,18 +135,81 @@ fun ProfileScreen(
   }
 
   val context = LocalContext.current
+  val scope = rememberCoroutineScope()
+  val gridState = rememberLazyGridState()
   val profileState by viewModel.profileState.collectAsStateWithLifecycle()
   val selectedTab by viewModel.selectedTab.collectAsStateWithLifecycle()
   val editStatus by viewModel.editStatus.collectAsStateWithLifecycle()
   val likingVideoIds by viewModel.likingVideoIds.collectAsStateWithLifecycle()
   val savingVideoIds by viewModel.savingVideoIds.collectAsStateWithLifecycle()
+  val repostingVideoIds by viewModel.repostingVideoIds.collectAsStateWithLifecycle()
+  val publishingStoryVideoIds by viewModel.publishingStoryVideoIds.collectAsStateWithLifecycle()
   val actionError by viewModel.actionError.collectAsStateWithLifecycle()
   val commentsState by viewModel.commentsState.collectAsStateWithLifecycle()
   var showEditDialog by remember { mutableStateOf(false) }
   var selectedVideoId by remember { mutableStateOf<String?>(null) }
+  var selectedVideoTab by remember { mutableStateOf<ProfileContentTab?>(null) }
+  var downloadingVideoIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+  var statusBanner by remember { mutableStateOf<String?>(null) }
+  var reportTargetVideo by remember { mutableStateOf<VideoPost?>(null) }
+  var isSubmittingReport by remember { mutableStateOf(false) }
+  var reportError by remember { mutableStateOf<String?>(null) }
+
+  val shareUnavailableMsg = stringResource(R.string.share_unavailable)
+  val downloadStartedMsg = stringResource(R.string.home_download_started)
+  val downloadCreatorDisabledMsg = stringResource(R.string.video_download_creator_disabled)
+  val repostAddedMsg = stringResource(R.string.video_repost_added)
+  val repostRemovedMsg = stringResource(R.string.video_repost_removed)
+  val storyAddedMsg = stringResource(R.string.video_story_added)
+  val reportSubmittedMsg = stringResource(R.string.report_submitted_message)
+  val notInterestedMsg = stringResource(R.string.video_not_interested_feedback)
+
+  LaunchedEffect(statusBanner) {
+    if (statusBanner != null) {
+      delay(3_200L)
+      statusBanner = null
+    }
+  }
 
   LaunchedEffect(Unit) {
     viewModel.refreshStaleAuthorProfiles()
+  }
+
+  reportTargetVideo?.let { targetVideo ->
+    if (moderationSource != null) {
+      ReportContentDialog(
+        targetType = ReportTargetType.VIDEO,
+        targetLabel = "@${targetVideo.authorUsername}'s video",
+        isSubmitting = isSubmittingReport,
+        errorMessage = reportError,
+        onSubmit = { reason, details ->
+          isSubmittingReport = true
+          reportError = null
+          scope.launch {
+            moderationSource.submitReport(
+              targetType = ReportTargetType.VIDEO,
+              targetUserId = targetVideo.authorId,
+              targetVideoId = targetVideo.id,
+              reason = reason,
+              details = details,
+            ).onSuccess {
+              isSubmittingReport = false
+              reportTargetVideo = null
+              statusBanner = reportSubmittedMsg
+            }.onFailure { err ->
+              isSubmittingReport = false
+              reportError = err.localizedMessage ?: "Unable to submit report."
+            }
+          }
+        },
+        onDismiss = {
+          if (!isSubmittingReport) {
+            reportTargetVideo = null
+            reportError = null
+          }
+        },
+      )
+    }
   }
 
   Column(
@@ -199,11 +280,36 @@ fun ProfileScreen(
         val profile = state.data.profile
         val videos = state.data.videos
         val savedVideos = state.data.savedVideos
+        val repostedVideos = state.data.repostedVideos
         val likedVideoIds = state.data.likedVideoIds
         val savedVideoIds = state.data.savedVideoIds
+        val repostedVideoIds = state.data.repostedVideoIds
         val creatorProfiles = state.data.creatorProfiles
-        val allAvailableVideos = videos + savedVideos
-        val selectedVideo = allAvailableVideos.firstOrNull { it.id == selectedVideoId }
+        val allAvailableVideos = (videos + savedVideos + repostedVideos).distinctBy { it.id }
+        val activePagerList =
+          when (selectedVideoTab) {
+            ProfileContentTab.VIDEOS -> videos
+            ProfileContentTab.SAVED -> savedVideos
+            ProfileContentTab.REPOSTS -> repostedVideos
+            null -> emptyList()
+          }
+        val activeSelectedId = selectedVideoId?.takeIf { id -> activePagerList.any { it.id == id } }
+
+        if (statusBanner != null) {
+          Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = VynozaSurfaceElevated,
+            border = BorderStroke(1.dp, VynozaPurplePrimary.copy(alpha = 0.55f)),
+            modifier = Modifier.fillMaxWidth().widthIn(max = 640.dp).padding(bottom = 10.dp),
+          ) {
+            Text(
+              text = statusBanner!!,
+              style = MaterialTheme.typography.bodySmall,
+              color = VynozaLavenderSoft,
+              modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            )
+          }
+        }
 
         if (actionError != null) {
           Surface(
@@ -252,6 +358,123 @@ fun ProfileScreen(
                 showEditDialog = false
               }
             },
+            onCheckAvailability = viewModel::checkUsernameAvailability,
+          )
+        }
+
+        if (activeSelectedId != null) {
+          ProfileVideoPagerOverlay(
+            videos = activePagerList,
+            initialVideoId = activeSelectedId,
+            actorUserId = viewModel.actorUserId,
+            creatorProfiles = creatorProfiles,
+            fallbackCreatorProfile = profile,
+            likedVideoIds = likedVideoIds,
+            likingVideoIds = likingVideoIds,
+            savedVideoIds = savedVideoIds,
+            savingVideoIds = savingVideoIds,
+            repostedVideoIds = repostedVideoIds,
+            repostingVideoIds = repostingVideoIds,
+            downloadingVideoIds = downloadingVideoIds,
+            publishingStoryVideoIds = publishingStoryVideoIds,
+            isGuest = false,
+            hasOpenChildOverlay = commentsState.activeVideoId != null || reportTargetVideo != null,
+            onDismiss = {
+              selectedVideoId = null
+              selectedVideoTab = null
+            },
+            onToggleLike = { post, currentlyLiked ->
+              viewModel.toggleLike(
+                video = post,
+                currentlyLiked = currentlyLiked,
+                currentUsername = profile?.username,
+              )
+            },
+            onOpenComments = { post -> viewModel.openComments(post.id) },
+            onToggleSave = { post, currentlySaved ->
+              viewModel.toggleSave(video = post, currentlySaved = currentlySaved)
+            },
+            onShare = { post ->
+              if (!launchVideoShareSheet(context, post)) {
+                statusBanner = shareUnavailableMsg
+              }
+            },
+            onToggleRepost = { post, currentlyReposted ->
+              viewModel.toggleRepost(post, currentlyReposted = currentlyReposted) { nowReposted ->
+                statusBanner = if (nowReposted) repostAddedMsg else repostRemovedMsg
+              }
+            },
+            onDownload = { post, creatorAllowsDownload ->
+              val isOwnVideo = post.authorId == viewModel.actorUserId
+              if (!isOwnVideo && !creatorAllowsDownload) {
+                statusBanner = downloadCreatorDisabledMsg
+              } else if (post.id !in downloadingVideoIds) {
+                downloadingVideoIds = downloadingVideoIds + post.id
+                statusBanner = downloadStartedMsg
+                scope.launch {
+                  val authorizedResult =
+                    if (post.deliveryType == "authenticated" || post.playbackUrl.isNullOrBlank() || !isOwnVideo) {
+                      viewModel.resolveVideoDownloadMedia(post)
+                    } else {
+                      Result.success(
+                        ProtectedPlaybackMedia(
+                          playbackUrl = post.playbackUrl.orEmpty(),
+                          deliveryType = post.deliveryType,
+                          downloadAllowed = creatorAllowsDownload || isOwnVideo,
+                        )
+                      )
+                    }
+                  val dlResult =
+                    authorizedResult.fold(
+                      onSuccess = { media ->
+                        VideoDownloadHelper.downloadVideoToDevice(
+                          context = context,
+                          post = post,
+                          resolvedPlaybackUrl = media.playbackUrl,
+                          creatorAllowsDownload = isOwnVideo || (creatorAllowsDownload && media.downloadAllowed),
+                        )
+                      },
+                      onFailure = { err ->
+                        VideoDownloadResult.Error(err.localizedMessage ?: downloadCreatorDisabledMsg)
+                      },
+                    )
+                  downloadingVideoIds = downloadingVideoIds - post.id
+                  statusBanner =
+                    when (dlResult) {
+                      is VideoDownloadResult.Success ->
+                        context.getString(R.string.home_download_success, dlResult.locationLabel)
+                      is VideoDownloadResult.Error ->
+                        context.getString(R.string.home_download_failed, dlResult.message)
+                    }
+                }
+              }
+            },
+            onAddToStory = { post ->
+              viewModel.addToStory(post) {
+                statusBanner = storyAddedMsg
+              }
+            },
+            onNotInterested = { post ->
+              viewModel.markNotInterested(post.id)
+              statusBanner = notInterestedMsg
+            },
+            onReport =
+              if (moderationSource != null) {
+                { post ->
+                  if (post.authorId != viewModel.actorUserId) {
+                    reportError = null
+                    reportTargetVideo = post
+                  }
+                }
+              } else null,
+            onOpenCreatorProfile = { authorId ->
+              if (authorId.isNotBlank() && authorId != viewModel.actorUserId) {
+                selectedVideoId = null
+                selectedVideoTab = null
+                onOpenCreatorProfile(authorId)
+              }
+            },
+            onResolvePlaybackMedia = viewModel::resolveVideoPlaybackMedia,
           )
         }
 
@@ -274,6 +497,7 @@ fun ProfileScreen(
               if (authorId.isNotBlank() && authorId != viewModel.actorUserId) {
                 viewModel.closeComments()
                 selectedVideoId = null
+                selectedVideoTab = null
                 onOpenCreatorProfile(authorId)
               }
             },
@@ -282,42 +506,8 @@ fun ProfileScreen(
           )
         }
 
-        if (selectedVideo != null && commentsState.activeVideoId == null) {
-          val isLiked = selectedVideo.id in likedVideoIds
-          val isSaved = selectedVideo.id in savedVideoIds
-          val selectedCreatorProfile =
-            creatorProfiles[selectedVideo.authorId]
-              ?: if (selectedVideo.authorId == viewModel.actorUserId) profile else null
-          VynozaVideoPlayerDialog(
-            post = selectedVideo,
-            onDismiss = { selectedVideoId = null },
-            isLiked = isLiked,
-            isLikeInFlight = selectedVideo.id in likingVideoIds,
-            onToggleLike = {
-              viewModel.toggleLike(
-                video = selectedVideo,
-                currentlyLiked = isLiked,
-                currentUsername = profile?.username,
-              )
-            },
-            onOpenComments = { viewModel.openComments(selectedVideo.id) },
-            isSaved = isSaved,
-            isSaveInFlight = selectedVideo.id in savingVideoIds,
-            onToggleSave = { viewModel.toggleSave(video = selectedVideo, currentlySaved = isSaved) },
-            onShare = { launchVideoShareSheet(context, selectedVideo) },
-            onOpenCreatorProfile = { authorId ->
-              if (authorId.isNotBlank() && authorId != viewModel.actorUserId) {
-                onOpenCreatorProfile(authorId)
-              }
-            },
-            creatorAvatarUrl = selectedCreatorProfile?.avatarUrl,
-            creatorDisplayName = selectedCreatorProfile?.displayName ?: selectedVideo.authorUsername,
-            creatorVerified = selectedCreatorProfile?.verifiedOwner == true,
-            onResolvePlaybackMedia = viewModel::resolveVideoPlaybackMedia,
-          )
-        }
-
         LazyVerticalGrid(
+          state = gridState,
           columns = GridCells.Fixed(3),
           modifier = Modifier.fillMaxSize().widthIn(max = 640.dp).testTag("profile_grid"),
           contentPadding = PaddingValues(bottom = 24.dp),
@@ -342,6 +532,7 @@ fun ProfileScreen(
               selectedTab = selectedTab,
               videosCount = videos.size,
               savedCount = savedVideos.size,
+              repostsCount = repostedVideos.size,
               onSelectTab = viewModel::selectTab,
             )
           }
@@ -365,6 +556,7 @@ fun ProfileScreen(
                     isLiked = video.id in likedVideoIds,
                     onClick = {
                       if (video.canAttemptPlayback()) {
+                        selectedVideoTab = ProfileContentTab.VIDEOS
                         selectedVideoId = video.id
                       }
                     },
@@ -408,9 +600,48 @@ fun ProfileScreen(
                     },
                     onClick = {
                       if (video.canAttemptPlayback()) {
+                        selectedVideoTab = ProfileContentTab.SAVED
                         selectedVideoId = video.id
                       }
                     },
+                  )
+                }
+              }
+            }
+
+            ProfileContentTab.REPOSTS -> {
+              if (repostedVideos.isEmpty()) {
+                item(span = { GridItemSpan(maxLineSpan) }) {
+                  Box(modifier = Modifier.padding(top = 12.dp)) {
+                    VynozaEmptyStateCard(
+                      icon = Icons.Rounded.Repeat,
+                      title = stringResource(R.string.profile_empty_reposts_title),
+                      subtitle = stringResource(R.string.profile_empty_reposts_subtitle),
+                    )
+                  }
+                }
+              } else {
+                items(repostedVideos, key = { "repost_${it.id}" }) { video ->
+                  val repostCreatorProfile =
+                    creatorProfiles[video.authorId]
+                      ?: if (video.authorId == viewModel.actorUserId) profile else null
+                  VynozaVideoThumbnailTile(
+                    video = video,
+                    isLiked = video.id in likedVideoIds,
+                    onClick = {
+                      if (video.canAttemptPlayback()) {
+                        selectedVideoTab = ProfileContentTab.REPOSTS
+                        selectedVideoId = video.id
+                      }
+                    },
+                    tileTag = "profile_repost_tile_${video.id}",
+                    creatorAvatarUrl = repostCreatorProfile?.avatarUrl,
+                    creatorDisplayName = repostCreatorProfile?.displayName ?: video.authorUsername,
+                    creatorUsername = repostCreatorProfile?.username?.ifBlank { video.authorUsername } ?: video.authorUsername,
+                    creatorVerified = repostCreatorProfile?.verifiedOwner == true,
+                    showCreatorBadge = true,
+                    avatarTag = "profile_repost_avatar_${video.id}",
+                    onResolvePlaybackMedia = viewModel::resolveVideoPlaybackMedia,
                   )
                 }
               }
@@ -597,6 +828,7 @@ private fun ProfileContentTabRow(
   selectedTab: ProfileContentTab,
   videosCount: Int,
   savedCount: Int,
+  repostsCount: Int,
   onSelectTab: (ProfileContentTab) -> Unit,
 ) {
   Surface(
@@ -620,6 +852,12 @@ private fun ProfileContentTabRow(
         selected = selectedTab == ProfileContentTab.SAVED,
         onClick = { onSelectTab(ProfileContentTab.SAVED) },
         modifier = Modifier.weight(1f).testTag("profile_tab_saved"),
+      )
+      ProfileContentTabItem(
+        label = "${stringResource(R.string.profile_tab_reposts)} ($repostsCount)",
+        selected = selectedTab == ProfileContentTab.REPOSTS,
+        onClick = { onSelectTab(ProfileContentTab.REPOSTS) },
+        modifier = Modifier.weight(1f).testTag("profile_tab_reposts"),
       )
     }
   }
@@ -772,10 +1010,59 @@ internal fun EditProfileDialog(
   editStatus: EditProfileStatus,
   onDismiss: () -> Unit,
   onSave: (displayName: String, username: String, bio: String) -> Unit,
+  onCheckAvailability: (suspend (String) -> UsernameAvailabilityResult)? = null,
 ) {
   var displayName by remember(profile) { mutableStateOf(profile.displayName) }
   var username by remember(profile) { mutableStateOf(profile.username) }
   var bio by remember(profile) { mutableStateOf(profile.bio) }
+  val normalizedInitial = remember(profile.username) {
+    UserRepository.normalizeUsername(profile.username)
+  }
+  var availabilityState by remember(profile) {
+    mutableStateOf<UsernameAvailabilityState>(UsernameAvailabilityState.Idle)
+  }
+
+  val coroutineScope = rememberCoroutineScope()
+  var checkJob by remember { mutableStateOf<Job?>(null) }
+
+  fun handleUsernameChange(newVal: String) {
+    val clean = newVal.take(30)
+    username = clean
+    val normalized = UserRepository.normalizeUsername(clean)
+    if (normalized == normalizedInitial) {
+      checkJob?.cancel()
+      availabilityState = UsernameAvailabilityState.Available(normalized, "Your current username")
+      return
+    }
+    if (normalized.length !in 3..30 || !Regex("^[a-z0-9_.]+$").matches(normalized)) {
+      checkJob?.cancel()
+      availabilityState =
+        UsernameAvailabilityState.Invalid("3-30 lowercase letters, numbers, underscores, or dots")
+      return
+    }
+    availabilityState = UsernameAvailabilityState.Checking
+    checkJob?.cancel()
+    checkJob =
+      coroutineScope.launch {
+        delay(300)
+        val result = onCheckAvailability?.invoke(normalized)
+        val state =
+          when (result?.status) {
+            UsernameAvailabilityStatus.AVAILABLE ->
+              UsernameAvailabilityState.Available(normalized, result.message ?: "Available")
+            UsernameAvailabilityStatus.TAKEN ->
+              UsernameAvailabilityState.Taken(normalized, result.message ?: "Already taken")
+            UsernameAvailabilityStatus.INVALID_FORMAT ->
+              UsernameAvailabilityState.Invalid(
+                result.message ?: "3-30 lowercase letters, numbers, underscores, or dots"
+              )
+            null -> UsernameAvailabilityState.Available(normalized, "Available")
+          }
+        if (UserRepository.normalizeUsername(username) == normalized) {
+          availabilityState = state
+        }
+      }
+  }
 
   AlertDialog(
     onDismissRequest = { if (!editStatus.isSaving) onDismiss() },
@@ -790,13 +1077,51 @@ internal fun EditProfileDialog(
           singleLine = true,
           modifier = Modifier.fillMaxWidth().testTag("edit_display_name_input"),
         )
-        OutlinedTextField(
-          value = username,
-          onValueChange = { username = it.lowercase().take(30) },
-          label = { Text("Username") },
-          singleLine = true,
-          modifier = Modifier.fillMaxWidth().testTag("edit_username_input"),
-        )
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+          OutlinedTextField(
+            value = username,
+            onValueChange = ::handleUsernameChange,
+            label = { Text("Username") },
+            prefix = { Text("@", color = VynozaLavenderSoft) },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth().testTag("edit_username_input"),
+          )
+          when (val avail = availabilityState) {
+            is UsernameAvailabilityState.Available -> {
+              Text(
+                text = avail.message,
+                style = MaterialTheme.typography.bodySmall,
+                color = VynozaSuccess,
+                modifier = Modifier.padding(start = 8.dp).testTag("edit_username_feedback"),
+              )
+            }
+            is UsernameAvailabilityState.Taken -> {
+              Text(
+                text = "Already taken",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.padding(start = 8.dp).testTag("edit_username_feedback"),
+              )
+            }
+            is UsernameAvailabilityState.Invalid -> {
+              Text(
+                text = avail.message,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 8.dp).testTag("edit_username_feedback"),
+              )
+            }
+            is UsernameAvailabilityState.Checking -> {
+              Text(
+                text = "Checking availability...",
+                style = MaterialTheme.typography.bodySmall,
+                color = VynozaLavenderSoft,
+                modifier = Modifier.padding(start = 8.dp).testTag("edit_username_feedback"),
+              )
+            }
+            UsernameAvailabilityState.Idle -> Unit
+          }
+        }
         OutlinedTextField(
           value = bio,
           onValueChange = { bio = it.take(200) },
@@ -814,9 +1139,13 @@ internal fun EditProfileDialog(
       }
     },
     confirmButton = {
+      val isUsernameValid =
+        availabilityState !is UsernameAvailabilityState.Taken &&
+        availabilityState !is UsernameAvailabilityState.Invalid &&
+        availabilityState !is UsernameAvailabilityState.Checking
       Button(
-        onClick = { onSave(displayName, username, bio) },
-        enabled = !editStatus.isSaving,
+        onClick = { onSave(displayName, UserRepository.normalizeUsername(username), bio) },
+        enabled = !editStatus.isSaving && isUsernameValid,
         colors = ButtonDefaults.buttonColors(containerColor = VynozaPurplePrimary),
         modifier = Modifier.testTag("save_profile_button"),
       ) {

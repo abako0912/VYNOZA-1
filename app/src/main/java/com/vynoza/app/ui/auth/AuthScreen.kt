@@ -25,6 +25,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AlternateEmail
+import androidx.compose.material.icons.rounded.Cancel
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Person
@@ -232,6 +235,93 @@ fun AuthScreen(
               colors = vynozaFieldColors(),
               modifier = Modifier.fillMaxWidth().testTag("auth_display_name_input"),
             )
+
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+              OutlinedTextField(
+                value = uiState.username,
+                onValueChange = viewModel::onUsernameChanged,
+                label = { Text("Username") },
+                prefix = { Text("@", color = VynozaLavenderSoft) },
+                singleLine = true,
+                leadingIcon = {
+                  Icon(
+                    Icons.Rounded.AlternateEmail,
+                    contentDescription = null,
+                    tint = VynozaLavenderSoft,
+                  )
+                },
+                trailingIcon = {
+                  when (uiState.usernameAvailability) {
+                    is UsernameAvailabilityState.Checking -> {
+                      CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = VynozaPurplePrimary,
+                      )
+                    }
+                    is UsernameAvailabilityState.Available -> {
+                      Icon(
+                        Icons.Rounded.CheckCircle,
+                        contentDescription = "Available",
+                        tint = VynozaSuccess,
+                      )
+                    }
+                    is UsernameAvailabilityState.Taken -> {
+                      Icon(
+                        Icons.Rounded.Cancel,
+                        contentDescription = "Already taken",
+                        tint = MaterialTheme.colorScheme.error,
+                      )
+                    }
+                    else -> null
+                  }
+                },
+                keyboardOptions =
+                  KeyboardOptions(
+                    keyboardType = KeyboardType.Ascii,
+                    imeAction = ImeAction.Next,
+                  ),
+                shape = RoundedCornerShape(14.dp),
+                colors = vynozaFieldColors(),
+                modifier = Modifier.fillMaxWidth().testTag("auth_username_input"),
+              )
+
+              when (val avail = uiState.usernameAvailability) {
+                is UsernameAvailabilityState.Available -> {
+                  Text(
+                    text = "Available",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = VynozaSuccess,
+                    modifier = Modifier.padding(start = 12.dp).testTag("auth_username_feedback"),
+                  )
+                }
+                is UsernameAvailabilityState.Taken -> {
+                  Text(
+                    text = "Already taken",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(start = 12.dp).testTag("auth_username_feedback"),
+                  )
+                }
+                is UsernameAvailabilityState.Invalid -> {
+                  Text(
+                    text = avail.message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 12.dp).testTag("auth_username_feedback"),
+                  )
+                }
+                is UsernameAvailabilityState.Checking -> {
+                  Text(
+                    text = "Checking availability...",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = VynozaLavenderSoft,
+                    modifier = Modifier.padding(start = 12.dp).testTag("auth_username_feedback"),
+                  )
+                }
+                UsernameAvailabilityState.Idle -> Unit
+              }
+            }
           }
 
           OutlinedTextField(
@@ -431,11 +521,21 @@ fun AuthScreen(
               modifier = Modifier.size(18.dp),
             )
           }
-          Text(
-            text = stringResource(R.string.auth_security_note),
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-          )
+          Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+          ) {
+            Text(
+              text = stringResource(R.string.auth_security_title),
+              style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+              color = VynozaLavenderSoft,
+            )
+            Text(
+              text = stringResource(R.string.auth_security_note),
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
         }
       }
     }

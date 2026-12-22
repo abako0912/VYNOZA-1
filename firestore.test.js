@@ -197,22 +197,27 @@ test("Public profile (/users_public/{uid}): creation, partial update, Discover q
     })
   );
 
-  // Valid creation matching Kotlin UserPublicProfileRepository payload
-  await assertSucceeds(
-    aliceDb.collection("users_public").doc(ALICE_UID).set({
-      userId: ALICE_UID,
-      username: "alice_v",
-      displayName: "Alice Vynoza",
-      bio: "Short video creator",
-      discoverable: true,
-      privateAccount: false,
-      followersCount: 0,
-      followingCount: 0,
-      videosCount: 0,
-      createdAt: now,
-      updatedAt: now,
-    })
-  );
+  // Valid creation matching Kotlin UserPublicProfileRepository atomic profile + username transaction
+  const createProfileBatch = aliceDb.batch();
+  createProfileBatch.set(aliceDb.collection("users_public").doc(ALICE_UID), {
+    userId: ALICE_UID,
+    username: "alice_v",
+    displayName: "Alice Vynoza",
+    bio: "Short video creator",
+    discoverable: true,
+    privateAccount: false,
+    followersCount: 0,
+    followingCount: 0,
+    videosCount: 0,
+    createdAt: now,
+    updatedAt: now,
+  });
+  createProfileBatch.set(aliceDb.collection("usernames").doc("alice_v"), {
+    userId: ALICE_UID,
+    username: "alice_v",
+    updatedAt: now,
+  });
+  await assertSucceeds(createProfileBatch.commit());
 
   // Partial update by owner succeeds
   await assertSucceeds(
@@ -3093,4 +3098,309 @@ test("v1.0.17 regression: guest and signed-in Profile, Home/Community/Following,
     daveDb.collection("videos").where("authorId", "==", CARA_UID).where("visibility", "==", "public").get()
   );
 });
+
+test("Reposts, 24-hour stories, and creator allowVideoDownloads enforce privacy, blocks, and ownership", async () => {
+  const ALICE_UID = "alice_v19";
+  const BOB_UID = "bob_v19";
+  const CARA_UID = "cara_priv19";
+  const DAVE_UID = "dave_blk19";
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    const db = ctx.firestore();
+    const now = new Date(Date.now() - 2000);
+    await db.collection("users_public").doc(ALICE_UID).set({
+      userId: ALICE_UID,
+      username: "alice19",
+      displayName: "Alice 19",
+      bio: "",
+      discoverable: true,
+      privateAccount: false,
+      allowVideoDownloads: true,
+      followersCount: 0,
+      followingCount: 0,
+      videosCount: 1,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.collection("users_public").doc(BOB_UID).set({
+      userId: BOB_UID,
+      username: "bob19",
+      displayName: "Bob 19",
+      bio: "",
+      discoverable: true,
+      privateAccount: false,
+      allowVideoDownloads: false,
+      followersCount: 0,
+      followingCount: 1,
+      videosCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.collection("users_public").doc(CARA_UID).set({
+      userId: CARA_UID,
+      username: "cara19",
+      displayName: "Cara 19",
+      bio: "",
+      discoverable: true,
+      privateAccount: true,
+      allowVideoDownloads: false,
+      followersCount: 1,
+      followingCount: 0,
+      videosCount: 1,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.collection("users").doc(CARA_UID).collection("followers").doc(BOB_UID).set({
+      followerId: BOB_UID,
+      targetUserId: CARA_UID,
+      followerUsername: "bob19",
+      createdAt: now,
+    });
+    await db.collection("users").doc(ALICE_UID).collection("blocked").doc(DAVE_UID).set({
+      blockedUserId: DAVE_UID,
+      blockedUsername: "dave19",
+      blockedDisplayName: "Dave",
+      createdAt: now,
+    });
+    await db.collection("videos").doc("v19_alice_pub").set({
+      authorId: ALICE_UID,
+      authorUsername: "alice19",
+      caption: "Public clip",
+      visibility: "public",
+      status: "ready",
+      likesCount: 0,
+      commentsCount: 0,
+      sharesCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.collection("videos").doc("v19_cara_priv").set({
+      authorId: CARA_UID,
+      authorUsername: "cara19",
+      caption: "Cara private clip",
+      visibility: "private",
+      status: "ready",
+      likesCount: 0,
+      commentsCount: 0,
+      sharesCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.collection("users").doc(ALICE_UID).collection("stories").doc("story_expired").set({
+      authorId: ALICE_UID,
+      authorUsername: "alice19",
+      sourceVideoId: "v19_alice_pub",
+      caption: "Expired story",
+      visibility: "public",
+      moderationHidden: false,
+      createdAt: new Date(Date.now() - 100_000_000),
+      expiresAt: new Date(Date.now() - 5000),
+    });
+  });
+
+  const guestDb = testEnv.unauthenticatedContext().firestore();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const daveDb = testEnv.authenticatedContext(DAVE_UID).firestore();
+
+  // Owner updates allowVideoDownloads cleanly; third-party cannot
+  await assertSucceeds(aliceDb.collection("users_public").doc(ALICE_UID).update({ allowVideoDownloads: false }));
+  await assertFails(bobDb.collection("users_public").doc(ALICE_UID).update({ allowVideoDownloads: true }));
+
+  // Owner reposts visible public video; cannot repost private invisible video or write into another user's reposts
+  const repostTs = new Date(Date.now() - 1000);
+  await assertSucceeds(
+    bobDb.collection("users").doc(BOB_UID).collection("reposts").doc("v19_alice_pub").set({
+      videoId: "v19_alice_pub",
+      userId: BOB_UID,
+      authorId: ALICE_UID,
+      createdAt: repostTs,
+    })
+  );
+  await assertFails(
+    bobDb.collection("users").doc(BOB_UID).collection("reposts").doc("v19_cara_priv").set({
+      videoId: "v19_cara_priv",
+      userId: BOB_UID,
+      authorId: CARA_UID,
+      createdAt: repostTs,
+    })
+  );
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("reposts").doc("v19_alice_pub").set({
+      videoId: "v19_alice_pub",
+      userId: ALICE_UID,
+      authorId: ALICE_UID,
+      createdAt: repostTs,
+    })
+  );
+  await assertSucceeds(guestDb.collection("users").doc(BOB_UID).collection("reposts").get());
+
+  // 24-hour story creation, active query, expiry enforcement, and block enforcement
+  const storyCreatedAt = new Date(Date.now() - 1000);
+  const storyExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("stories").doc("story_active").set({
+      authorId: ALICE_UID,
+      authorUsername: "alice19",
+      sourceVideoId: "v19_alice_pub",
+      caption: "Fresh 24h story",
+      visibility: "public",
+      moderationHidden: false,
+      createdAt: storyCreatedAt,
+      expiresAt: storyExpiresAt,
+    })
+  );
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("stories").doc("spoof_story").set({
+      authorId: ALICE_UID,
+      authorUsername: "alice19",
+      sourceVideoId: "v19_alice_pub",
+      caption: "Spoof",
+      visibility: "public",
+      moderationHidden: false,
+      createdAt: storyCreatedAt,
+      expiresAt: storyExpiresAt,
+    })
+  );
+
+  // Guest/Bob can read active story with single-field expiresAt > now, cannot read expired story
+  await assertSucceeds(bobDb.collection("users").doc(ALICE_UID).collection("stories").doc("story_active").get());
+  await assertSucceeds(guestDb.collection("users").doc(ALICE_UID).collection("stories").doc("story_active").get());
+  await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("stories").doc("story_expired").get());
+  await assertFails(daveDb.collection("users").doc(ALICE_UID).collection("stories").doc("story_active").get());
+});
+
+test("Case-insensitive unique username reservation enforces lowercase atomic keys, unauthenticated availability check, race protection, and rejects uppercase/duplicate reservations", async () => {
+  const guestDb = testEnv.unauthenticatedContext().firestore();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const now = new Date();
+
+  // 1. Unauthenticated guest can check username availability via single get() with lowercase key
+  await assertSucceeds(guestDb.collection("usernames").doc("vynoza").get());
+  await assertSucceeds(guestDb.collection("usernames").doc("some_available_user").get());
+
+  // 2. Unauthenticated guest CANNOT list or scan /usernames collection
+  await assertFails(guestDb.collection("usernames").get());
+
+  // 3. Direct attempt to create uppercase reservation /usernames/VYNOZA fails validation
+  const invalidUpperBatch = aliceDb.batch();
+  invalidUpperBatch.set(aliceDb.collection("users_public").doc(ALICE_UID), {
+    userId: ALICE_UID,
+    username: "VYNOZA",
+    displayName: "Alice",
+    bio: "",
+    discoverable: true,
+    privateAccount: false,
+    showFollowersList: true,
+    showFollowingList: true,
+    allowVideoDownloads: true,
+    followersCount: 0,
+    followingCount: 0,
+    videosCount: 0,
+    createdAt: now,
+    updatedAt: now,
+  });
+  invalidUpperBatch.set(aliceDb.collection("usernames").doc("VYNOZA"), {
+    userId: ALICE_UID,
+    username: "VYNOZA",
+    updatedAt: now,
+  });
+  await assertFails(invalidUpperBatch.commit());
+
+  // 4. Normalized lowercase reservation /usernames/vynoza created atomically with users_public succeeds
+  const aliceBatch = aliceDb.batch();
+  aliceBatch.set(aliceDb.collection("users_public").doc(ALICE_UID), {
+    userId: ALICE_UID,
+    username: "vynoza",
+    displayName: "Alice",
+    bio: "",
+    discoverable: true,
+    privateAccount: false,
+    showFollowersList: true,
+    showFollowingList: true,
+    allowVideoDownloads: true,
+    followersCount: 0,
+    followingCount: 0,
+    videosCount: 0,
+    createdAt: now,
+    updatedAt: now,
+  });
+  aliceBatch.set(aliceDb.collection("usernames").doc("vynoza"), {
+    userId: ALICE_UID,
+    username: "vynoza",
+    updatedAt: now,
+  });
+  await assertSucceeds(aliceBatch.commit());
+
+  // 5. Bob attempts to claim the same normalized username /usernames/vynoza (collision) -> fails
+  const bobCollisionBatch = bobDb.batch();
+  bobCollisionBatch.set(bobDb.collection("users_public").doc(BOB_UID), {
+    userId: BOB_UID,
+    username: "vynoza",
+    displayName: "Bob",
+    bio: "",
+    discoverable: true,
+    privateAccount: false,
+    showFollowersList: true,
+    showFollowingList: true,
+    allowVideoDownloads: true,
+    followersCount: 0,
+    followingCount: 0,
+    videosCount: 0,
+    createdAt: now,
+    updatedAt: now,
+  });
+  bobCollisionBatch.set(bobDb.collection("usernames").doc("vynoza"), {
+    userId: BOB_UID,
+    username: "vynoza",
+    updatedAt: now,
+  });
+  await assertFails(bobCollisionBatch.commit());
+
+  // 6. Bob cannot delete or overwrite Alice's username reservation
+  await assertFails(bobDb.collection("usernames").doc("vynoza").delete());
+
+  // 7. Alice changes her username from "vynoza" to "alice_star":
+  // Releases old reservation and claims new one in an atomic batch
+  const aliceChangeBatch = aliceDb.batch();
+  aliceChangeBatch.update(aliceDb.collection("users_public").doc(ALICE_UID), {
+    username: "alice_star",
+    updatedAt: now,
+  });
+  aliceChangeBatch.set(aliceDb.collection("usernames").doc("alice_star"), {
+    userId: ALICE_UID,
+    username: "alice_star",
+    updatedAt: now,
+  });
+  aliceChangeBatch.delete(aliceDb.collection("usernames").doc("vynoza"));
+  await assertSucceeds(aliceChangeBatch.commit());
+
+  // 8. Now that "vynoza" is released, Bob can claim it
+  const bobClaimBatch = bobDb.batch();
+  bobClaimBatch.set(bobDb.collection("users_public").doc(BOB_UID), {
+    userId: BOB_UID,
+    username: "vynoza",
+    displayName: "Bob",
+    bio: "",
+    discoverable: true,
+    privateAccount: false,
+    showFollowersList: true,
+    showFollowingList: true,
+    allowVideoDownloads: true,
+    followersCount: 0,
+    followingCount: 0,
+    videosCount: 0,
+    createdAt: now,
+    updatedAt: now,
+  });
+  bobClaimBatch.set(bobDb.collection("usernames").doc("vynoza"), {
+    userId: BOB_UID,
+    username: "vynoza",
+    updatedAt: now,
+  });
+  await assertSucceeds(bobClaimBatch.commit());
+});
+
+
 

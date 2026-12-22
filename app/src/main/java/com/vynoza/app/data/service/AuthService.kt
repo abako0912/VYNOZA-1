@@ -42,9 +42,16 @@ interface VynozaAuthService {
     password: String,
     displayName: String,
   ): AuthOperationResult
+  suspend fun createAccountWithEmailAndPassword(
+    email: String,
+    password: String,
+    displayName: String,
+    username: String?,
+  ): AuthOperationResult = createAccountWithEmailAndPassword(email, password, displayName)
   suspend fun sendPasswordResetEmail(email: String): AuthOperationResult
   fun signOut()
   fun consumePendingDisplayName(): String? = null
+  fun consumePendingUsername(): String? = null
 
   suspend fun reauthenticateWithPassword(password: String): AuthOperationResult =
     AuthOperationResult.Error("Password re-authentication is not available.")
@@ -85,6 +92,7 @@ class FirebaseVynozaAuthService(
 ) : VynozaAuthService {
 
   @Volatile private var pendingDisplayName: String? = null
+  @Volatile private var pendingUsername: String? = null
 
   override val currentUser: FirebaseUser?
     get() = auth.currentUser
@@ -109,6 +117,7 @@ class FirebaseVynozaAuthService(
   ): AuthOperationResult {
     return try {
       pendingDisplayName = null
+      pendingUsername = null
       auth.signInWithEmailAndPassword(email.trim(), password).await()
       AuthOperationResult.Success
     } catch (e: CancellationException) {
@@ -123,10 +132,19 @@ class FirebaseVynozaAuthService(
     email: String,
     password: String,
     displayName: String,
+  ): AuthOperationResult = createAccountWithEmailAndPassword(email, password, displayName, null)
+
+  override suspend fun createAccountWithEmailAndPassword(
+    email: String,
+    password: String,
+    displayName: String,
+    username: String?,
   ): AuthOperationResult {
     val cleanName = displayName.trim()
+    val cleanUsername = username?.trim()?.removePrefix("@")?.lowercase()
     return try {
       pendingDisplayName = cleanName.takeIf { it.isNotEmpty() }
+      pendingUsername = cleanUsername.takeIf { !it.isNullOrBlank() }
       val result = auth.createUserWithEmailAndPassword(email.trim(), password).await()
       val user = result.user
       if (user != null && cleanName.isNotEmpty()) {
@@ -136,9 +154,11 @@ class FirebaseVynozaAuthService(
       AuthOperationResult.Success
     } catch (e: CancellationException) {
       pendingDisplayName = null
+      pendingUsername = null
       throw e
     } catch (e: Exception) {
       pendingDisplayName = null
+      pendingUsername = null
       Log.w(TAG, "Account creation failed", e)
       AuthOperationResult.Error(mapFirebaseAuthError(e, "Account creation failed"))
     }
@@ -312,12 +332,19 @@ class FirebaseVynozaAuthService(
 
   override fun signOut() {
     pendingDisplayName = null
+    pendingUsername = null
     auth.signOut()
   }
 
   override fun consumePendingDisplayName(): String? {
     val value = pendingDisplayName
     pendingDisplayName = null
+    return value
+  }
+
+  override fun consumePendingUsername(): String? {
+    val value = pendingUsername
+    pendingUsername = null
     return value
   }
 

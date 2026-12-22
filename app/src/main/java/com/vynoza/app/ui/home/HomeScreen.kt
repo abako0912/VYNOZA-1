@@ -20,10 +20,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
@@ -33,6 +37,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.Group
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material.icons.rounded.Videocam
@@ -43,8 +48,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -62,22 +69,32 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vynoza.app.R
+import com.vynoza.app.core.model.StoryPost
 import com.vynoza.app.core.model.UiState
 import com.vynoza.app.core.model.UserPublicProfile
 import com.vynoza.app.core.model.VideoPost
 import com.vynoza.app.data.media.VideoDownloadHelper
 import com.vynoza.app.data.media.VideoDownloadResult
+import com.vynoza.app.data.media.VynozaVideoCache
 import com.vynoza.app.data.service.ProtectedPlaybackMedia
 import com.vynoza.app.ui.components.CommentsBottomSheet
+import com.vynoza.app.ui.components.VideoActionsBottomSheet
+import com.vynoza.app.ui.components.VynozaCreatorAvatar
 import com.vynoza.app.ui.components.VynozaEmptyStateCard
 import com.vynoza.app.ui.components.VynozaErrorCard
+import com.vynoza.app.ui.components.VynozaPlayerPool
 import com.vynoza.app.ui.components.VynozaVerifiedBadge
 import com.vynoza.app.ui.components.VynozaVideoPlayer
+import com.vynoza.app.ui.components.copyVideoLinkToClipboard
 import com.vynoza.app.ui.components.launchVideoShareSheet
+import com.vynoza.app.ui.components.resolveCloudinaryThumbnailUrl
 import com.vynoza.app.ui.theme.VynozaBorderSubtle
 import com.vynoza.app.ui.theme.VynozaLavenderSoft
 import com.vynoza.app.ui.theme.VynozaObsidian
@@ -114,19 +131,50 @@ fun HomeScreen(
   val shuffleEpoch by viewModel.shuffleEpoch.collectAsStateWithLifecycle()
   val likingVideoIds by viewModel.likingVideoIds.collectAsStateWithLifecycle()
   val savingVideoIds by viewModel.savingVideoIds.collectAsStateWithLifecycle()
+  val repostingVideoIds by viewModel.repostingVideoIds.collectAsStateWithLifecycle()
+  val publishingStoryVideoIds by viewModel.publishingStoryVideoIds.collectAsStateWithLifecycle()
   val followingUserIds by viewModel.followingUserIds.collectAsStateWithLifecycle()
   val actionError by viewModel.actionError.collectAsStateWithLifecycle()
   val commentsState by viewModel.commentsState.collectAsStateWithLifecycle()
   val shareUnavailableMsg = stringResource(R.string.share_unavailable)
-  val downloadDisabledMsg = stringResource(R.string.home_download_disabled)
+  val downloadCreatorDisabledMsg = stringResource(R.string.video_download_creator_disabled)
   val downloadStartedMsg = stringResource(R.string.home_download_started)
   val reportSubmittedMsg = stringResource(R.string.report_submitted_message)
+  val linkCopiedMsg = stringResource(R.string.video_link_copied)
+  val linkUnavailableMsg = stringResource(R.string.video_link_unavailable)
+  val repostAddedMsg = stringResource(R.string.video_repost_added)
+  val repostRemovedMsg = stringResource(R.string.video_repost_removed)
+  val storyAddedMsg = stringResource(R.string.video_story_added)
+  val notInterestedMsg = stringResource(R.string.video_not_interested_feedback)
 
   var downloadStatusBanner by remember { mutableStateOf<String?>(null) }
+  var notInterestedUndoVideoId by remember { mutableStateOf<String?>(null) }
   var downloadingVideoIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+  var activeActionsVideo by remember { mutableStateOf<VideoPost?>(null) }
+  var activeStory by remember { mutableStateOf<StoryPost?>(null) }
   var reportTargetVideo by remember { mutableStateOf<VideoPost?>(null) }
   var isSubmittingReport by remember { mutableStateOf(false) }
   var reportError by remember { mutableStateOf<String?>(null) }
+
+  val playerPool = remember { VynozaPlayerPool(context) }
+  DisposableEffect(playerPool) {
+    onDispose {
+      playerPool.releaseAll()
+    }
+  }
+
+  val isModalPaused =
+    !isScreenVisible ||
+      activeActionsVideo != null ||
+      activeStory != null ||
+      commentsState.activeVideoId != null ||
+      reportTargetVideo != null
+
+  LaunchedEffect(isModalPaused) {
+    if (isModalPaused) {
+      playerPool.pauseAll()
+    }
+  }
 
   reportTargetVideo?.let { targetVideo ->
     if (moderationSource != null) {
@@ -167,8 +215,9 @@ fun HomeScreen(
 
   LaunchedEffect(downloadStatusBanner) {
     if (downloadStatusBanner != null) {
-      delay(3_200L)
+      delay(3_600L)
       downloadStatusBanner = null
+      notInterestedUndoVideoId = null
     }
   }
 
@@ -184,14 +233,43 @@ fun HomeScreen(
     }
   }
 
-  val startVideoDownload: (VideoPost, String?) -> Unit = { post, resolvedUrl ->
-    if (!videoDownloadEnabled) {
-      downloadStatusBanner = downloadDisabledMsg
+  val startVideoDownload: (VideoPost, String?, Boolean) -> Unit = { post, resolvedUrl, creatorAllowsDownload ->
+    val isOwnVideo = post.authorId == viewModel.actorUserId
+    if (!isOwnVideo && !creatorAllowsDownload) {
+      downloadStatusBanner = downloadCreatorDisabledMsg
     } else if (post.id !in downloadingVideoIds) {
       downloadingVideoIds = downloadingVideoIds + post.id
       downloadStatusBanner = downloadStartedMsg
       scope.launch {
-        val result = VideoDownloadHelper.downloadVideoToDevice(context, post, resolvedUrl)
+        val authorizedResult =
+          if (post.deliveryType == "authenticated" || resolvedUrl.isNullOrBlank() || !isOwnVideo) {
+            viewModel.resolveVideoDownloadMedia(post)
+          } else {
+            Result.success(
+              ProtectedPlaybackMedia(
+                playbackUrl = resolvedUrl,
+                deliveryType = post.deliveryType,
+                downloadAllowed = creatorAllowsDownload || isOwnVideo,
+              )
+            )
+          }
+        val result =
+          authorizedResult.fold(
+            onSuccess = { media ->
+              val serverAllows = isOwnVideo || (creatorAllowsDownload && media.downloadAllowed)
+              VideoDownloadHelper.downloadVideoToDevice(
+                context = context,
+                post = post,
+                resolvedPlaybackUrl = media.playbackUrl,
+                creatorAllowsDownload = serverAllows,
+              )
+            },
+            onFailure = { err ->
+              VideoDownloadResult.Error(
+                err.localizedMessage ?: downloadCreatorDisabledMsg,
+              )
+            },
+          )
         downloadingVideoIds = downloadingVideoIds - post.id
         downloadStatusBanner =
           when (result) {
@@ -209,6 +287,105 @@ fun HomeScreen(
     successFeedData?.videos?.firstOrNull {
       it.id == commentsState.activeVideoId
     }
+
+  activeStory?.let { story ->
+    val storyAuthorProfile =
+      successFeedData?.creatorProfiles?.get(story.authorId)
+        ?: if (story.authorId == viewModel.actorUserId) successFeedData?.currentUserProfile else null
+    HomeStoryViewerDialog(
+      story = story,
+      authorProfile = storyAuthorProfile,
+      onOpenCreatorProfile = {
+        activeStory = null
+        if (story.authorId.isNotBlank()) {
+          onOpenCreatorProfile(story.authorId)
+        }
+      },
+      onDismiss = { activeStory = null },
+    )
+  }
+
+  activeActionsVideo?.let { menuVideo ->
+    val isOwnVideo = menuVideo.authorId == viewModel.actorUserId
+    val creatorProfile =
+      successFeedData?.creatorProfiles?.get(menuVideo.authorId)
+        ?: if (isOwnVideo) successFeedData?.currentUserProfile else null
+    val creatorAllowsDownload = isOwnVideo || (creatorProfile?.allowVideoDownloads ?: true)
+    val isReposted = menuVideo.id in (successFeedData?.repostedVideoIds ?: emptySet())
+    val isSaved = menuVideo.id in (successFeedData?.savedVideoIds ?: emptySet())
+    VideoActionsBottomSheet(
+      post = menuVideo,
+      creatorDisplayName = creatorProfile?.displayName ?: menuVideo.authorUsername,
+      creatorUsername = creatorProfile?.username?.ifBlank { menuVideo.authorUsername } ?: menuVideo.authorUsername,
+      creatorAvatarUrl = creatorProfile?.avatarUrl,
+      creatorVerified = creatorProfile?.verifiedOwner == true,
+      isOwnVideo = isOwnVideo,
+      creatorAllowsDownload = creatorAllowsDownload,
+      isCachedOffline = VynozaVideoCache.isVideoCached(context, menuVideo.id),
+      isReposted = isReposted,
+      isRepostInFlight = menuVideo.id in repostingVideoIds,
+      isSaved = isSaved,
+      isSaveInFlight = menuVideo.id in savingVideoIds,
+      isDownloading = menuVideo.id in downloadingVideoIds,
+      isAddingToStory = menuVideo.id in publishingStoryVideoIds,
+      onToggleRepost = {
+        if (isGuest) {
+          onRequireAuth()
+        } else {
+          viewModel.toggleRepost(menuVideo, currentlyReposted = isReposted) { nowReposted ->
+            downloadStatusBanner = if (nowReposted) repostAddedMsg else repostRemovedMsg
+          }
+        }
+      },
+      onShare = {
+        if (!launchVideoShareSheet(context, menuVideo)) {
+          viewModel.showActionError(shareUnavailableMsg)
+        }
+      },
+      onCopyLink = {
+        val copied = copyVideoLinkToClipboard(context, menuVideo, isOwnVideo = isOwnVideo)
+        downloadStatusBanner = if (copied) linkCopiedMsg else linkUnavailableMsg
+      },
+      onDownload = {
+        startVideoDownload(menuVideo, menuVideo.playbackUrl, creatorAllowsDownload)
+      },
+      onAddToStory = {
+        if (isGuest) {
+          onRequireAuth()
+        } else {
+          viewModel.addToStory(
+            video = menuVideo,
+            actorUsername = successFeedData?.currentUsername,
+            onSuccess = { downloadStatusBanner = storyAddedMsg },
+          )
+        }
+      },
+      onToggleSave = {
+        if (isGuest) {
+          onRequireAuth()
+        } else {
+          viewModel.toggleSave(video = menuVideo, currentlySaved = isSaved)
+        }
+      },
+      onNotInterested = {
+        notInterestedUndoVideoId = menuVideo.id
+        downloadStatusBanner = notInterestedMsg
+        viewModel.markNotInterested(menuVideo.id)
+      },
+      onReport =
+        if (moderationSource != null && !isOwnVideo) {
+          {
+            if (isGuest) {
+              onRequireAuth()
+            } else {
+              reportError = null
+              reportTargetVideo = menuVideo
+            }
+          }
+        } else null,
+      onDismiss = { activeActionsVideo = null },
+    )
+  }
 
   if (commentsState.activeVideoId != null) {
     CommentsBottomSheet(
@@ -329,6 +506,30 @@ fun HomeScreen(
             }
           }
 
+          // Bounded 1-ahead preload + player prewarm for fast TikTok-like swipe startup
+          LaunchedEffect(pagerState.currentPage, videos, isModalPaused) {
+            if (isModalPaused) return@LaunchedEffect
+            val nextPost = videos.getOrNull(pagerState.currentPage + 1) ?: return@LaunchedEffect
+            val directNext =
+              nextPost.playbackUrl?.trim()?.takeIf { it.isNotBlank() && nextPost.deliveryType != "authenticated" }
+            val resolvedNext =
+              directNext
+                ?: VynozaVideoCache.resolveOfflineCachedUrl(context, nextPost.id)
+                ?: runCatching { viewModel.resolveVideoPlaybackMedia(nextPost)?.playbackUrl }.getOrNull()
+            if (!resolvedNext.isNullOrBlank()) {
+              VynozaVideoCache.prefetchNextVideo(
+                context = context,
+                videoId = nextPost.id,
+                playbackUrl = resolvedNext,
+              )
+              playerPool.prewarmNext(
+                slotKey = "home_${nextPost.id}",
+                videoId = nextPost.id,
+                playbackUrl = resolvedNext,
+              )
+            }
+          }
+
           LaunchedEffect(targetVideoId, targetCommentId, videos) {
             if (!targetVideoId.isNullOrBlank()) {
               val index = videos.indexOfFirst { it.id == targetVideoId }
@@ -361,6 +562,7 @@ fun HomeScreen(
 
           VerticalPager(
             state = pagerState,
+            beyondViewportPageCount = 1,
             key = { index -> videos[index].id },
             modifier = Modifier.fillMaxSize().testTag("home_vertical_feed"),
           ) { page ->
@@ -368,6 +570,7 @@ fun HomeScreen(
             val isOwnVideo = post.authorId == viewModel.actorUserId
             val creatorProfile =
               data.creatorProfiles[post.authorId] ?: if (isOwnVideo) data.currentUserProfile else null
+            val creatorAllowsDownload = isOwnVideo || (creatorProfile?.allowVideoDownloads ?: true)
             val isFollowingCreator = post.authorId in data.followedUserIds
             val isFollowInFlight = post.authorId in followingUserIds
             val isLiked = post.id in data.likedVideoIds
@@ -378,10 +581,8 @@ fun HomeScreen(
             VideoFeedCard(
               post = post,
               creatorProfile = creatorProfile,
-              isActive =
-                isScreenVisible &&
-                  pagerState.currentPage == page &&
-                  commentsState.activeVideoId == null,
+              playerPool = playerPool,
+              isActive = !isModalPaused && pagerState.currentPage == page,
               isOwnVideo = isOwnVideo,
               isFollowingCreator = isFollowingCreator,
               isFollowInFlight = isFollowInFlight,
@@ -443,9 +644,12 @@ fun HomeScreen(
                   onOpenCreatorProfile(post.authorId)
                 }
               },
-              videoDownloadEnabled = videoDownloadEnabled,
+              videoDownloadEnabled = videoDownloadEnabled && creatorAllowsDownload,
               isDownloading = post.id in downloadingVideoIds,
-              onDownloadRequest = { resolvedUrl -> startVideoDownload(post, resolvedUrl) },
+              onDownloadRequest = { resolvedUrl ->
+                startVideoDownload(post, resolvedUrl, creatorAllowsDownload)
+              },
+              onOpenActionsMenu = { activeActionsVideo = post },
               onReport =
                 if (moderationSource != null && !isOwnVideo) {
                   {
@@ -576,20 +780,52 @@ fun HomeScreen(
         }
       }
 
+      val activeStories = successFeedData?.activeStories.orEmpty()
+      if (activeStories.isNotEmpty()) {
+        HomeStoriesStrip(
+          stories = activeStories,
+          creatorProfiles = successFeedData?.creatorProfiles.orEmpty(),
+          onOpenStory = { story -> activeStory = story },
+        )
+      }
+
       val bannerMessage = downloadStatusBanner
       if (bannerMessage != null) {
+        val undoId = notInterestedUndoVideoId
         Surface(
           shape = RoundedCornerShape(14.dp),
           color = VynozaSurfaceElevated.copy(alpha = 0.94f),
           border = BorderStroke(1.dp, VynozaPurplePrimary.copy(alpha = 0.55f)),
           modifier = Modifier.fillMaxWidth().padding(end = 64.dp).testTag("home_download_banner"),
         ) {
-          Text(
-            text = bannerMessage,
-            style = MaterialTheme.typography.bodySmall,
-            color = VynozaLavenderSoft,
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-          )
+          Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Text(
+              text = bannerMessage,
+              style = MaterialTheme.typography.bodySmall,
+              color = VynozaLavenderSoft,
+              modifier = Modifier.weight(1f).padding(vertical = 4.dp),
+            )
+            if (undoId != null) {
+              TextButton(
+                onClick = {
+                  viewModel.undoNotInterested(undoId)
+                  notInterestedUndoVideoId = null
+                  downloadStatusBanner = null
+                },
+                modifier = Modifier.testTag("home_not_interested_undo_button"),
+              ) {
+                Text(
+                  text = stringResource(R.string.video_not_interested_undo),
+                  color = VynozaLavenderSoft,
+                  fontWeight = FontWeight.Bold,
+                )
+              }
+            }
+          }
         }
       }
 
@@ -665,9 +901,179 @@ private fun HomeTopNavTab(
 }
 
 @Composable
+private fun HomeStoriesStrip(
+  stories: List<StoryPost>,
+  creatorProfiles: Map<String, UserPublicProfile>,
+  onOpenStory: (StoryPost) -> Unit,
+) {
+  LazyRow(
+    modifier = Modifier.fillMaxWidth().testTag("home_stories_strip"),
+    horizontalArrangement = Arrangement.spacedBy(10.dp),
+  ) {
+    items(stories, key = { "${it.authorId}_${it.id}" }) { story ->
+      val profile = creatorProfiles[story.authorId]
+      val label = profile?.username?.ifBlank { story.authorUsername } ?: story.authorUsername
+      Row(
+        modifier =
+          Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(VynozaSurfaceElevated.copy(alpha = 0.85f))
+            .border(1.dp, VynozaPurplePrimary.copy(alpha = 0.7f), RoundedCornerShape(999.dp))
+            .clickable { onOpenStory(story) }
+            .minimumInteractiveComponentSize()
+            .padding(horizontal = 10.dp, vertical = 6.dp)
+            .testTag("home_story_chip_${story.id}"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+      ) {
+        VynozaCreatorAvatar(
+          displayName = profile?.displayName ?: label,
+          avatarUrl = profile?.avatarUrl,
+          size = 22.dp,
+        )
+        Text(
+          text = "@$label",
+          style = MaterialTheme.typography.labelMedium,
+          color = VynozaLavenderSoft,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
+    }
+  }
+}
+
+@Composable
+private fun HomeStoryViewerDialog(
+  story: StoryPost,
+  authorProfile: UserPublicProfile?,
+  onOpenCreatorProfile: () -> Unit,
+  onDismiss: () -> Unit,
+) {
+  val context = LocalContext.current
+  val storyKey = story.sourceVideoId?.trim()?.takeIf { it.isNotEmpty() } ?: story.id
+  val effectiveUrl =
+    story.playbackUrl?.trim()?.takeIf { it.isNotBlank() }
+      ?: VynozaVideoCache.resolveOfflineCachedUrl(context, storyKey)
+
+  Dialog(
+    onDismissRequest = onDismiss,
+    properties =
+      DialogProperties(
+        usePlatformDefaultWidth = false,
+        decorFitsSystemWindows = false,
+      ),
+  ) {
+    Box(
+      modifier =
+        Modifier
+          .fillMaxSize()
+          .background(VynozaObsidian)
+          .testTag("home_story_viewer_dialog"),
+    ) {
+      if (effectiveUrl != null) {
+        VynozaVideoPlayer(
+          playbackUrl = effectiveUrl,
+          isActive = true,
+          videoId = storyKey,
+          thumbnailUrl = resolveCloudinaryThumbnailUrl(effectiveUrl),
+          muteButtonTopPadding = 64.dp,
+          modifier = Modifier.fillMaxSize(),
+        )
+      } else {
+        Column(
+          modifier = Modifier.align(Alignment.Center).padding(24.dp),
+          horizontalAlignment = Alignment.CenterHorizontally,
+          verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+          Text(
+            text = stringResource(R.string.video_offline_uncached_error),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+          )
+        }
+      }
+
+      Row(
+        modifier =
+          Modifier
+            .align(Alignment.TopCenter)
+            .fillMaxWidth()
+            .statusBarsPadding()
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Row(
+          modifier =
+            Modifier
+              .weight(1f)
+              .clip(RoundedCornerShape(999.dp))
+              .background(VynozaObsidian.copy(alpha = 0.65f))
+              .clickable(enabled = story.authorId.isNotBlank(), onClick = onOpenCreatorProfile)
+              .minimumInteractiveComponentSize()
+              .padding(horizontal = 10.dp, vertical = 6.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          VynozaCreatorAvatar(
+            displayName = authorProfile?.displayName ?: story.authorUsername,
+            avatarUrl = authorProfile?.avatarUrl,
+            size = 28.dp,
+          )
+          Text(
+            text = "@${authorProfile?.username?.ifBlank { story.authorUsername } ?: story.authorUsername} • 24h Story",
+            style = MaterialTheme.typography.labelLarge,
+            color = Color.White,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
+          )
+          if (authorProfile?.verifiedOwner == true) {
+            VynozaVerifiedBadge(size = 14.dp)
+          }
+        }
+        IconButton(
+          onClick = onDismiss,
+          modifier =
+            Modifier
+              .size(48.dp)
+              .clip(CircleShape)
+              .background(VynozaObsidian.copy(alpha = 0.65f))
+              .testTag("home_story_close_button"),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.Close,
+            contentDescription = stringResource(R.string.dismiss),
+            tint = Color.White,
+          )
+        }
+      }
+
+      if (story.caption.isNotBlank()) {
+        Text(
+          text = story.caption,
+          style = MaterialTheme.typography.bodyLarge,
+          color = Color.White,
+          maxLines = 3,
+          overflow = TextOverflow.Ellipsis,
+          modifier =
+            Modifier
+              .align(Alignment.BottomStart)
+              .navigationBarsPadding()
+              .padding(horizontal = 18.dp, vertical = 20.dp),
+        )
+      }
+    }
+  }
+}
+
+@Composable
 private fun VideoFeedCard(
   post: VideoPost,
   creatorProfile: UserPublicProfile?,
+  playerPool: VynozaPlayerPool,
   isActive: Boolean,
   isOwnVideo: Boolean,
   isFollowingCreator: Boolean,
@@ -686,16 +1092,22 @@ private fun VideoFeedCard(
   videoDownloadEnabled: Boolean,
   isDownloading: Boolean,
   onDownloadRequest: (String?) -> Unit,
+  onOpenActionsMenu: () -> Unit,
   onReport: (() -> Unit)? = null,
   startFeedMuted: Boolean = false,
   onResolvePlaybackMedia: (suspend (VideoPost) -> ProtectedPlaybackMedia?)? = null,
 ) {
+  val context = LocalContext.current
   val directPlaybackUrl =
     post.playbackUrl?.trim()?.takeIf { it.isNotBlank() && post.deliveryType != "authenticated" }
-  var resolvedPlaybackUrl by remember(post.id, directPlaybackUrl) { mutableStateOf(directPlaybackUrl) }
-  var isResolvingPlayback by remember(post.id, directPlaybackUrl) {
-    mutableStateOf(directPlaybackUrl == null && post.canAttemptPlayback() && onResolvePlaybackMedia != null)
+  var resolvedPlaybackUrl by remember(post.id, directPlaybackUrl) {
+    mutableStateOf(directPlaybackUrl ?: VynozaVideoCache.resolveOfflineCachedUrl(context, post.id))
   }
+  var isResolvingPlayback by remember(post.id, directPlaybackUrl) {
+    mutableStateOf(resolvedPlaybackUrl == null && post.canAttemptPlayback() && onResolvePlaybackMedia != null)
+  }
+  var offlineUncached by remember(post.id) { mutableStateOf(false) }
+  var retryCounter by remember(post.id) { mutableStateOf(0) }
   var showLikeBurst by remember(post.id) { mutableStateOf(false) }
   var swipeLeftAccum by remember(post.id) { mutableFloatStateOf(0f) }
 
@@ -706,24 +1118,40 @@ private fun VideoFeedCard(
     }
   }
 
-  LaunchedEffect(post.id, post.deliveryType, directPlaybackUrl) {
+  LaunchedEffect(post.id, post.deliveryType, directPlaybackUrl, retryCounter) {
     if (directPlaybackUrl != null) {
       resolvedPlaybackUrl = directPlaybackUrl
       isResolvingPlayback = false
+      offlineUncached = false
+      return@LaunchedEffect
+    }
+    val cachedUrl = VynozaVideoCache.resolveOfflineCachedUrl(context, post.id)
+    if (!VynozaVideoCache.isNetworkAvailable(context)) {
+      resolvedPlaybackUrl = cachedUrl
+      isResolvingPlayback = false
+      offlineUncached = cachedUrl == null
       return@LaunchedEffect
     }
     if (!post.canAttemptPlayback() || onResolvePlaybackMedia == null) {
-      resolvedPlaybackUrl = null
+      resolvedPlaybackUrl = cachedUrl
       isResolvingPlayback = false
+      offlineUncached = cachedUrl == null
       return@LaunchedEffect
     }
-    isResolvingPlayback = true
+    isResolvingPlayback = cachedUrl == null
+    offlineUncached = false
     val media = runCatching { onResolvePlaybackMedia(post) }.getOrNull()
-    resolvedPlaybackUrl = media?.playbackUrl?.trim()?.takeIf { it.isNotBlank() }
+    val netUrl = media?.playbackUrl?.trim()?.takeIf { it.isNotBlank() }
+    resolvedPlaybackUrl = netUrl ?: cachedUrl
     isResolvingPlayback = false
+    if (resolvedPlaybackUrl == null && !VynozaVideoCache.isNetworkAvailable(context)) {
+      offlineUncached = true
+    }
   }
 
   val playbackUrl = resolvedPlaybackUrl
+  val offlineUncachedError = stringResource(R.string.video_offline_uncached_error)
+
   Box(
     modifier = Modifier
       .fillMaxSize()
@@ -754,13 +1182,17 @@ private fun VideoFeedCard(
       VynozaVideoPlayer(
         playbackUrl = playbackUrl,
         isActive = isActive,
+        videoId = post.id,
+        thumbnailUrl = resolveCloudinaryThumbnailUrl(playbackUrl),
         muteButtonTopPadding = 82.dp,
         initialMuted = startFeedMuted,
+        playerPool = playerPool,
+        poolSlotKey = "home_${post.id}",
         onDoubleTap = {
           showLikeBurst = true
           onDoubleTapLike()
         },
-        onLongPress = { onDownloadRequest(playbackUrl) },
+        onLongPress = onOpenActionsMenu,
         modifier = Modifier.fillMaxSize(),
       )
       Box(
@@ -783,7 +1215,7 @@ private fun VideoFeedCard(
       }
     } else {
       Column(
-        modifier = Modifier.align(Alignment.Center),
+        modifier = Modifier.align(Alignment.Center).padding(horizontal = 28.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(12.dp),
       ) {
@@ -802,10 +1234,16 @@ private fun VideoFeedCard(
           )
         }
         Text(
-          text = "Video URL unavailable",
+          text = if (offlineUncached) offlineUncachedError else "Video URL unavailable",
           style = MaterialTheme.typography.labelLarge,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
+          textAlign = TextAlign.Center,
         )
+        OutlinedButton(onClick = { retryCounter += 1 }) {
+          Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+          Spacer(modifier = Modifier.width(6.dp))
+          Text("Retry")
+        }
       }
     }
 
@@ -932,6 +1370,10 @@ private fun VideoFeedCard(
             onClick = onReport,
           )
         }
+        FeedMoreOptionsButton(
+          videoId = post.id,
+          onClick = onOpenActionsMenu,
+        )
       }
     }
   }

@@ -114,6 +114,7 @@ service cloud.firestore {
              (!('showFollowersList' in data) || data.showFollowersList is bool) &&
              (!('showFollowingList' in data) || data.showFollowingList is bool) &&
              (!('verifiedOwner' in data) || data.verifiedOwner is bool) &&
+             (!('allowVideoDownloads' in data) || data.allowVideoDownloads is bool) &&
              (!('messagePrivacy' in data) || data.messagePrivacy in ['everyone', 'following', 'nobody']) &&
              (!('lastActiveAt' in data) || (data.lastActiveAt is timestamp && data.lastActiveAt <= request.time)) &&
              data.followersCount is int && data.followersCount >= 0 &&
@@ -390,6 +391,30 @@ service cloud.firestore {
              data.createdAt is timestamp && data.createdAt <= request.time;
     }
 
+    function isValidRepostVideo(data) {
+      return data.videoId is string && isValidId(data.videoId) &&
+             data.userId is string && isValidId(data.userId) &&
+             data.authorId is string && isValidId(data.authorId) &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    function isValidStoryPost(data, userId) {
+      return data.authorId is string && data.authorId == userId && isValidId(data.authorId) &&
+             data.authorUsername is string && data.authorUsername.size() >= 3 && data.authorUsername.size() <= 30 &&
+             (!('sourceVideoId' in data) || (data.sourceVideoId is string && isValidId(data.sourceVideoId))) &&
+             data.caption is string && data.caption.size() <= 200 &&
+             data.visibility in ['public', 'followers'] &&
+             ((data.visibility == 'public' && !isPrivateAccountAuthor(userId)) ||
+              (data.visibility == 'followers' && isPrivateAccountAuthor(userId))) &&
+             (!('deliveryType' in data) || data.deliveryType in ['upload', 'authenticated']) &&
+             (!('deliveryType' in data) || data.deliveryType != 'authenticated' || !('playbackUrl' in data)) &&
+             (!('storagePath' in data) || (data.storagePath is string && data.storagePath.size() <= 500)) &&
+             (!('playbackUrl' in data) || (data.playbackUrl is string && data.playbackUrl.size() <= 500)) &&
+             (!('moderationHidden' in data) || data.moderationHidden is bool) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.expiresAt is timestamp && data.expiresAt > data.createdAt;
+    }
+
     // --- COLLECTIONS ---
 
     // 1. Private User Account (Strict PII Isolation)
@@ -587,6 +612,74 @@ service cloud.firestore {
                          isOwner(userId);
       }
 
+      // 1d-ii. User Reposted Videos Subcollection (Zero-PII references to visible posts)
+      match /reposts/{videoId} {
+        allow list: if isValidId(userId) &&
+                       (isOwner(userId) ||
+                        (!isPrivateAccountAuthor(userId) &&
+                         (request.auth == null || !isBlockedBetween(userId, request.auth.uid))));
+
+        allow get: if isValidId(userId) &&
+                      isValidId(videoId) &&
+                      (isOwner(userId) ||
+                       (!isPrivateAccountAuthor(userId) &&
+                        (request.auth == null || !isBlockedBetween(userId, request.auth.uid))));
+
+        allow create: if isValidId(videoId) &&
+                         isValidId(userId) &&
+                         isOwner(userId) &&
+                         incoming().userId == request.auth.uid &&
+                         incoming().videoId == videoId &&
+                         incoming().keys().hasAll(['videoId', 'userId', 'authorId', 'createdAt']) &&
+                         incoming().keys().hasOnly(['videoId', 'userId', 'authorId', 'createdAt']) &&
+                         isValidRepostVideo(incoming()) &&
+                         exists(/databases/$(database)/documents/videos/$(videoId)) &&
+                         canViewVideo(get(/databases/$(database)/documents/videos/$(videoId)).data) &&
+                         get(/databases/$(database)/documents/videos/$(videoId)).data.authorId == incoming().authorId &&
+                         !isBlockedBetween(get(/databases/$(database)/documents/videos/$(videoId)).data.authorId, request.auth.uid);
+
+        allow delete: if isValidId(videoId) &&
+                         isValidId(userId) &&
+                         isOwner(userId);
+      }
+
+      // 1d-iii. User 24-Hour Stories Subcollection (Strict expiry, privacy, block & moderation checks)
+      match /stories/{storyId} {
+        allow list, get: if isValidId(userId) &&
+                            isValidId(storyId) &&
+                            (
+                              isOwner(userId) ||
+                              (
+                                existing().expiresAt > request.time &&
+                                existing().get('moderationHidden', false) != true &&
+                                (
+                                  (request.auth == null &&
+                                   existing().visibility == 'public' &&
+                                   !isPrivateAccountAuthor(userId)) ||
+                                  (isSignedIn() &&
+                                   !isBlockedBetween(userId, request.auth.uid) &&
+                                   ((existing().visibility == 'public' && !isPrivateAccountAuthor(userId)) ||
+                                    (existing().visibility in ['public', 'followers'] && isFollowerOf(userId, request.auth.uid))))
+                                )
+                              )
+                            );
+
+        allow create: if isValidId(userId) &&
+                         isValidId(storyId) &&
+                         isOwner(userId) &&
+                         incoming().keys().hasAll(['authorId', 'authorUsername', 'caption', 'visibility', 'createdAt', 'expiresAt']) &&
+                         incoming().keys().hasOnly(['authorId', 'authorUsername', 'sourceVideoId', 'caption', 'visibility', 'deliveryType', 'storagePath', 'playbackUrl', 'moderationHidden', 'createdAt', 'expiresAt']) &&
+                         isValidStoryPost(incoming(), userId) &&
+                         exists(/databases/$(database)/documents/users_public/$(userId)) &&
+                         (!('sourceVideoId' in incoming()) ||
+                          (exists(/databases/$(database)/documents/videos/$(incoming().sourceVideoId)) &&
+                           canViewVideo(get(/databases/$(database)/documents/videos/$(incoming().sourceVideoId)).data)));
+
+        allow delete: if isValidId(userId) &&
+                         isValidId(storyId) &&
+                         isOwner(userId);
+      }
+
       // 1e. User Followers Subcollection (Zero-PII follower records synced atomically with following & followersCount)
       match /followers/{followerUserId} {
         allow list: if isValidId(userId) &&
@@ -596,7 +689,8 @@ service cloud.firestore {
         allow get: if isValidId(userId) &&
                       isValidId(followerUserId) &&
                       isSignedIn() &&
-                      (request.auth.uid == followerUserId ||
+                      ((request.auth.uid == followerUserId &&
+                        !isBlockedBetween(userId, followerUserId)) ||
                        canViewFollowersList(userId));
 
         allow create: if isValidId(userId) &&
@@ -657,7 +751,7 @@ service cloud.firestore {
                        incoming().followingCount == 0 &&
                        incoming().videosCount == 0 &&
                        incoming().keys().hasAll(['userId', 'username', 'displayName', 'bio', 'discoverable', 'followersCount', 'followingCount', 'videosCount', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['userId', 'username', 'displayName', 'bio', 'avatarUrl', 'discoverable', 'privateAccount', 'showFollowersList', 'showFollowingList', 'messagePrivacy', 'lastActiveAt', 'followersCount', 'followingCount', 'videosCount', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'username', 'displayName', 'bio', 'avatarUrl', 'discoverable', 'privateAccount', 'showFollowersList', 'showFollowingList', 'allowVideoDownloads', 'messagePrivacy', 'lastActiveAt', 'followersCount', 'followingCount', 'videosCount', 'createdAt', 'updatedAt']) &&
                        isValidPublicProfile(incoming()) &&
                        existsAfter(/databases/$(database)/documents/usernames/$(incoming().username)) &&
                        getAfter(/databases/$(database)/documents/usernames/$(incoming().username)).data.userId == request.auth.uid;
@@ -670,7 +764,7 @@ service cloud.firestore {
                        (
                          (isOwner(userId) &&
                           incoming().followersCount == existing().followersCount &&
-                          incoming().diff(existing()).affectedKeys().hasOnly(['username', 'displayName', 'bio', 'avatarUrl', 'discoverable', 'privateAccount', 'showFollowersList', 'showFollowingList', 'messagePrivacy', 'lastActiveAt', 'followingCount', 'videosCount', 'updatedAt']) &&
+                          incoming().diff(existing()).affectedKeys().hasOnly(['username', 'displayName', 'bio', 'avatarUrl', 'discoverable', 'privateAccount', 'showFollowersList', 'showFollowingList', 'allowVideoDownloads', 'messagePrivacy', 'lastActiveAt', 'followingCount', 'videosCount', 'updatedAt']) &&
                           (incoming().username == existing().username ||
                            (existsAfter(/databases/$(database)/documents/usernames/$(incoming().username)) &&
                             getAfter(/databases/$(database)/documents/usernames/$(incoming().username)).data.userId == request.auth.uid))) ||
@@ -922,7 +1016,7 @@ service cloud.firestore {
 
     // 6. Atomic case-insensitive username reservations (lowercase key only; no list scraping)
     match /usernames/{username} {
-      allow get: if isSignedIn() && isValidUsernameKey(username);
+      allow get: if isValidUsernameKey(username);
       allow list: if false;
 
       allow create: if isSignedIn() &&

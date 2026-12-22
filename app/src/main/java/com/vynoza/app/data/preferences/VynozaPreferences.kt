@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -47,6 +48,8 @@ data class VynozaAppPreferences(
   val savedAccounts: List<SavedAccountSummary> = emptyList(),
   val pendingPrefillEmail: String? = null,
   val videoDownloadEnabled: Boolean = false,
+  val videoCacheLimitMb: Int = VynozaPreferencesSource.DEFAULT_VIDEO_CACHE_LIMIT_MB,
+  val notInterestedVideoIds: Set<String> = emptySet(),
   val isGuestMode: Boolean = false,
   val onboardingCompleted: Boolean = false,
   val selectedInterests: List<String> = emptyList(),
@@ -134,9 +137,16 @@ interface VynozaPreferencesSource {
   suspend fun setGuestMode(isGuest: Boolean) {}
   suspend fun setOnboardingCompleted(completed: Boolean) {}
   suspend fun setSelectedInterests(interests: List<String>) {}
+  suspend fun setVideoCacheLimitMb(limitMb: Int) {}
+  suspend fun markVideoNotInterested(videoId: String) {}
+  suspend fun unmarkVideoNotInterested(videoId: String) {}
 
   companion object {
     const val DEFAULT_INSTALLATION_ID = "inst_default"
+    const val DEFAULT_VIDEO_CACHE_LIMIT_MB = 300
+    const val MIN_VIDEO_CACHE_LIMIT_MB = 100
+    const val MAX_VIDEO_CACHE_LIMIT_MB = 1500
+    val VIDEO_CACHE_LIMIT_PRESETS_MB = listOf(150, 300, 500, 1000)
   }
 }
 
@@ -222,6 +232,13 @@ class DataStoreVynozaPreferences(
       savedAccounts = decodeSavedAccounts(prefs[KEY_SAVED_ACCOUNTS_JSON]),
       pendingPrefillEmail = prefs[KEY_PENDING_PREFILL_EMAIL]?.takeIf { it.isNotBlank() },
       videoDownloadEnabled = prefs[KEY_VIDEO_DOWNLOAD_ENABLED] ?: false,
+      videoCacheLimitMb =
+        (prefs[KEY_VIDEO_CACHE_LIMIT_MB] ?: VynozaPreferencesSource.DEFAULT_VIDEO_CACHE_LIMIT_MB)
+          .coerceIn(
+            VynozaPreferencesSource.MIN_VIDEO_CACHE_LIMIT_MB,
+            VynozaPreferencesSource.MAX_VIDEO_CACHE_LIMIT_MB,
+          ),
+      notInterestedVideoIds = decodeInterests(prefs[KEY_NOT_INTERESTED_VIDEOS_JSON]).toSet(),
       isGuestMode = prefs[KEY_IS_GUEST_MODE] ?: false,
       onboardingCompleted = prefs[KEY_ONBOARDING_COMPLETED] ?: false,
       selectedInterests = decodeInterests(prefs[KEY_SELECTED_INTERESTS_JSON]),
@@ -493,6 +510,36 @@ class DataStoreVynozaPreferences(
     }
   }
 
+  override suspend fun setVideoCacheLimitMb(limitMb: Int) {
+    val clamped =
+      limitMb.coerceIn(
+        VynozaPreferencesSource.MIN_VIDEO_CACHE_LIMIT_MB,
+        VynozaPreferencesSource.MAX_VIDEO_CACHE_LIMIT_MB,
+      )
+    dataStore.edit { prefs ->
+      prefs[KEY_VIDEO_CACHE_LIMIT_MB] = clamped
+    }
+  }
+
+  override suspend fun markVideoNotInterested(videoId: String) {
+    val cleanId = videoId.trim()
+    if (cleanId.isEmpty()) return
+    dataStore.edit { prefs ->
+      val current = decodeInterests(prefs[KEY_NOT_INTERESTED_VIDEOS_JSON])
+      val updated = (listOf(cleanId) + current.filterNot { it == cleanId }).take(250)
+      prefs[KEY_NOT_INTERESTED_VIDEOS_JSON] = encodeInterests(updated)
+    }
+  }
+
+  override suspend fun unmarkVideoNotInterested(videoId: String) {
+    val cleanId = videoId.trim()
+    if (cleanId.isEmpty()) return
+    dataStore.edit { prefs ->
+      val updated = decodeInterests(prefs[KEY_NOT_INTERESTED_VIDEOS_JSON]).filterNot { it == cleanId }
+      prefs[KEY_NOT_INTERESTED_VIDEOS_JSON] = encodeInterests(updated)
+    }
+  }
+
   private fun encodeInterests(interests: List<String>): String {
     val array = JSONArray()
     interests.forEach { array.put(it) }
@@ -608,6 +655,8 @@ class DataStoreVynozaPreferences(
     val KEY_LAST_ACTIVE_USER_ID = stringPreferencesKey("last_active_user_id")
     val KEY_PENDING_TOKEN_REMOVALS_JSON = stringPreferencesKey("pending_fcm_token_removals_json")
     val KEY_VIDEO_DOWNLOAD_ENABLED = booleanPreferencesKey("video_download_enabled")
+    val KEY_VIDEO_CACHE_LIMIT_MB = intPreferencesKey("video_cache_limit_mb")
+    val KEY_NOT_INTERESTED_VIDEOS_JSON = stringPreferencesKey("not_interested_videos_json")
     val KEY_IS_GUEST_MODE = booleanPreferencesKey("is_guest_mode")
     val KEY_ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
     val KEY_SELECTED_INTERESTS_JSON = stringPreferencesKey("selected_interests_json")
@@ -855,5 +904,32 @@ class InMemoryVynozaPreferences(
 
   override suspend fun setSelectedInterests(interests: List<String>) {
     state.value = state.value.copy(selectedInterests = interests)
+  }
+
+  override suspend fun setVideoCacheLimitMb(limitMb: Int) {
+    val clamped =
+      limitMb.coerceIn(
+        VynozaPreferencesSource.MIN_VIDEO_CACHE_LIMIT_MB,
+        VynozaPreferencesSource.MAX_VIDEO_CACHE_LIMIT_MB,
+      )
+    state.value = state.value.copy(videoCacheLimitMb = clamped)
+  }
+
+  override suspend fun markVideoNotInterested(videoId: String) {
+    val cleanId = videoId.trim()
+    if (cleanId.isEmpty()) return
+    state.value =
+      state.value.copy(
+        notInterestedVideoIds = (state.value.notInterestedVideoIds + cleanId).take(250).toSet()
+      )
+  }
+
+  override suspend fun unmarkVideoNotInterested(videoId: String) {
+    val cleanId = videoId.trim()
+    if (cleanId.isEmpty()) return
+    state.value =
+      state.value.copy(
+        notInterestedVideoIds = state.value.notInterestedVideoIds - cleanId
+      )
   }
 }

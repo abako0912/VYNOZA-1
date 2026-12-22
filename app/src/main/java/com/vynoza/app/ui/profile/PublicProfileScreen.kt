@@ -73,21 +73,26 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vynoza.app.R
 import com.vynoza.app.core.model.UiState
+import com.vynoza.app.core.model.VideoPost
+import com.vynoza.app.data.media.VideoDownloadHelper
+import com.vynoza.app.data.media.VideoDownloadResult
 import com.vynoza.app.data.moderation.ModerationSource
 import com.vynoza.app.data.moderation.ReportTargetType
+import com.vynoza.app.data.service.ProtectedPlaybackMedia
 import com.vynoza.app.ui.components.CommentsBottomSheet
+import com.vynoza.app.ui.components.ProfileVideoPagerOverlay
 import com.vynoza.app.ui.components.ReportContentDialog
 import com.vynoza.app.ui.components.VynozaCreatorAvatar
 import com.vynoza.app.ui.components.VynozaVerifiedBadge
 import com.vynoza.app.ui.components.VynozaEmptyStateCard
 import com.vynoza.app.ui.components.VynozaErrorCard
 import com.vynoza.app.ui.components.VynozaStatPill
-import com.vynoza.app.ui.components.VynozaVideoPlayerDialog
 import com.vynoza.app.ui.components.VynozaVideoThumbnailTile
 import com.vynoza.app.ui.components.launchProfileShareSheet
 import com.vynoza.app.ui.components.launchVideoShareSheet
 import com.vynoza.app.ui.theme.VynozaBorderSubtle
 import com.vynoza.app.ui.theme.VynozaSuccess
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import com.vynoza.app.ui.theme.VynozaError
 import com.vynoza.app.ui.theme.VynozaLavenderSoft
@@ -119,12 +124,16 @@ fun PublicProfileScreen(
   val isOpeningChat by viewModel.isOpeningChat.collectAsStateWithLifecycle()
   val likingVideoIds by viewModel.likingVideoIds.collectAsStateWithLifecycle()
   val savingVideoIds by viewModel.savingVideoIds.collectAsStateWithLifecycle()
+  val repostingVideoIds by viewModel.repostingVideoIds.collectAsStateWithLifecycle()
+  val publishingStoryVideoIds by viewModel.publishingStoryVideoIds.collectAsStateWithLifecycle()
   val actionError by viewModel.actionError.collectAsStateWithLifecycle()
   val commentsState by viewModel.commentsState.collectAsStateWithLifecycle()
   var selectedVideoId by remember { mutableStateOf<String?>(null) }
+  var downloadingVideoIds by remember { mutableStateOf<Set<String>>(emptySet()) }
   var showOptionsMenu by remember { mutableStateOf(false) }
   var showBlockConfirmDialog by remember { mutableStateOf(false) }
   var showReportDialog by remember { mutableStateOf(false) }
+  var reportTargetVideo by remember { mutableStateOf<VideoPost?>(null) }
   var isSubmittingReport by remember { mutableStateOf(false) }
   var reportError by remember { mutableStateOf<String?>(null) }
   var reportSuccessMessage by remember { mutableStateOf<String?>(null) }
@@ -132,11 +141,24 @@ fun PublicProfileScreen(
   val shareProfileUnavailableMsg = stringResource(R.string.share_profile_unavailable)
   val shareVideoUnavailableMsg = stringResource(R.string.share_unavailable)
   val reportSubmittedMsg = stringResource(R.string.report_submitted_message)
+  val downloadStartedMsg = stringResource(R.string.home_download_started)
+  val downloadCreatorDisabledMsg = stringResource(R.string.video_download_creator_disabled)
+  val repostAddedMsg = stringResource(R.string.video_repost_added)
+  val repostRemovedMsg = stringResource(R.string.video_repost_removed)
+  val storyAddedMsg = stringResource(R.string.video_story_added)
+  val notInterestedMsg = stringResource(R.string.video_not_interested_feedback)
   val successData = (profileState as? UiState.Success)?.data
   val selectedVideo = successData?.videos?.firstOrNull { it.id == selectedVideoId }
 
+  LaunchedEffect(reportSuccessMessage) {
+    if (reportSuccessMessage != null) {
+      delay(3_200L)
+      reportSuccessMessage = null
+    }
+  }
+
   BackHandler(
-    enabled = commentsState.activeVideoId == null && selectedVideo == null && !showReportDialog,
+    enabled = commentsState.activeVideoId == null && selectedVideo == null && !showReportDialog && reportTargetVideo == null,
     onBack = onBack,
   )
 
@@ -172,6 +194,43 @@ fun PublicProfileScreen(
         }
       },
     )
+  }
+
+  reportTargetVideo?.let { targetVideo ->
+    if (moderationSource != null) {
+      ReportContentDialog(
+        targetType = ReportTargetType.VIDEO,
+        targetLabel = "@${targetVideo.authorUsername}'s video",
+        isSubmitting = isSubmittingReport,
+        errorMessage = reportError,
+        onSubmit = { reason, details ->
+          isSubmittingReport = true
+          reportError = null
+          scope.launch {
+            moderationSource.submitReport(
+              targetType = ReportTargetType.VIDEO,
+              targetUserId = targetVideo.authorId,
+              targetVideoId = targetVideo.id,
+              reason = reason,
+              details = details,
+            ).onSuccess {
+              isSubmittingReport = false
+              reportTargetVideo = null
+              reportSuccessMessage = reportSubmittedMsg
+            }.onFailure { err ->
+              isSubmittingReport = false
+              reportError = err.localizedMessage ?: "Unable to submit report."
+            }
+          }
+        },
+        onDismiss = {
+          if (!isSubmittingReport) {
+            reportTargetVideo = null
+            reportError = null
+          }
+        },
+      )
+    }
   }
 
   if (showBlockConfirmDialog && successData != null) {
@@ -458,6 +517,129 @@ fun PublicProfileScreen(
           }
         }
 
+        if (selectedVideo != null) {
+          ProfileVideoPagerOverlay(
+            videos = videos,
+            initialVideoId = selectedVideo.id,
+            actorUserId = viewModel.actorUserId,
+            creatorProfiles = data.creatorProfiles,
+            fallbackCreatorProfile = profile,
+            likedVideoIds = data.likedVideoIds,
+            likingVideoIds = likingVideoIds,
+            savedVideoIds = data.savedVideoIds,
+            savingVideoIds = savingVideoIds,
+            repostedVideoIds = data.repostedVideoIds,
+            repostingVideoIds = repostingVideoIds,
+            downloadingVideoIds = downloadingVideoIds,
+            publishingStoryVideoIds = publishingStoryVideoIds,
+            isGuest = isGuest,
+            hasOpenChildOverlay = commentsState.activeVideoId != null || reportTargetVideo != null,
+            onRequireAuth = onRequireAuth,
+            onDismiss = { selectedVideoId = null },
+            onToggleLike = { post, currentlyLiked ->
+              if (isGuest) {
+                onRequireAuth()
+              } else {
+                viewModel.toggleLike(video = post, currentlyLiked = currentlyLiked)
+              }
+            },
+            onOpenComments = { post ->
+              if (isGuest) onRequireAuth() else viewModel.openComments(post.id)
+            },
+            onToggleSave = { post, currentlySaved ->
+              if (isGuest) {
+                onRequireAuth()
+              } else {
+                viewModel.toggleSave(video = post, currentlySaved = currentlySaved)
+              }
+            },
+            onShare = { post ->
+              if (!launchVideoShareSheet(context, post)) {
+                viewModel.showActionError(shareVideoUnavailableMsg)
+              }
+            },
+            onToggleRepost = { post, currentlyReposted ->
+              if (isGuest) {
+                onRequireAuth()
+              } else {
+                viewModel.toggleRepost(post, currentlyReposted = currentlyReposted) { nowReposted ->
+                  reportSuccessMessage = if (nowReposted) repostAddedMsg else repostRemovedMsg
+                }
+              }
+            },
+            onDownload = { post, creatorAllowsDownload ->
+              val isOwnVideo = post.authorId == viewModel.actorUserId
+              if (!isOwnVideo && !creatorAllowsDownload) {
+                reportSuccessMessage = downloadCreatorDisabledMsg
+              } else if (post.id !in downloadingVideoIds) {
+                downloadingVideoIds = downloadingVideoIds + post.id
+                reportSuccessMessage = downloadStartedMsg
+                scope.launch {
+                  val authorizedResult =
+                    if (post.deliveryType == "authenticated" || post.playbackUrl.isNullOrBlank() || !isOwnVideo) {
+                      viewModel.resolveVideoDownloadMedia(post)
+                    } else {
+                      Result.success(
+                        ProtectedPlaybackMedia(
+                          playbackUrl = post.playbackUrl.orEmpty(),
+                          deliveryType = post.deliveryType,
+                          downloadAllowed = creatorAllowsDownload || isOwnVideo,
+                        )
+                      )
+                    }
+                  val dlResult =
+                    authorizedResult.fold(
+                      onSuccess = { media ->
+                        VideoDownloadHelper.downloadVideoToDevice(
+                          context = context,
+                          post = post,
+                          resolvedPlaybackUrl = media.playbackUrl,
+                          creatorAllowsDownload = isOwnVideo || (creatorAllowsDownload && media.downloadAllowed),
+                        )
+                      },
+                      onFailure = { err ->
+                        VideoDownloadResult.Error(err.localizedMessage ?: downloadCreatorDisabledMsg)
+                      },
+                    )
+                  downloadingVideoIds = downloadingVideoIds - post.id
+                  reportSuccessMessage =
+                    when (dlResult) {
+                      is VideoDownloadResult.Success ->
+                        context.getString(R.string.home_download_success, dlResult.locationLabel)
+                      is VideoDownloadResult.Error ->
+                        context.getString(R.string.home_download_failed, dlResult.message)
+                    }
+                }
+              }
+            },
+            onAddToStory = { post ->
+              if (isGuest) {
+                onRequireAuth()
+              } else {
+                viewModel.addToStory(post) {
+                  reportSuccessMessage = storyAddedMsg
+                }
+              }
+            },
+            onNotInterested = { post ->
+              viewModel.markNotInterested(post.id)
+              reportSuccessMessage = notInterestedMsg
+            },
+            onReport =
+              if (moderationSource != null) {
+                { post ->
+                  if (isGuest) {
+                    onRequireAuth()
+                  } else if (post.authorId != viewModel.actorUserId) {
+                    reportError = null
+                    reportTargetVideo = post
+                  }
+                }
+              } else null,
+            onResolvePlaybackMedia = viewModel::resolveVideoPlaybackMedia,
+          )
+        }
+
         val activeCommentVideo = videos.firstOrNull { it.id == commentsState.activeVideoId }
         if (commentsState.activeVideoId != null) {
           CommentsBottomSheet(
@@ -482,45 +664,6 @@ fun PublicProfileScreen(
             },
             currentUserProfile = data.currentUserProfile,
             creatorProfiles = data.creatorProfiles,
-          )
-        }
-
-        if (selectedVideo != null && commentsState.activeVideoId == null) {
-          val isLiked = selectedVideo.id in data.likedVideoIds
-          val isSaved = selectedVideo.id in data.savedVideoIds
-          VynozaVideoPlayerDialog(
-            post = selectedVideo,
-            onDismiss = { selectedVideoId = null },
-            isLiked = isLiked,
-            isLikeInFlight = selectedVideo.id in likingVideoIds,
-            onToggleLike = {
-              if (isGuest) {
-                onRequireAuth()
-              } else {
-                viewModel.toggleLike(video = selectedVideo, currentlyLiked = isLiked)
-              }
-            },
-            onOpenComments = {
-              if (isGuest) onRequireAuth() else viewModel.openComments(selectedVideo.id)
-            },
-            isSaved = isSaved,
-            isSaveInFlight = selectedVideo.id in savingVideoIds,
-            onToggleSave = {
-              if (isGuest) {
-                onRequireAuth()
-              } else {
-                viewModel.toggleSave(video = selectedVideo, currentlySaved = isSaved)
-              }
-            },
-            onShare = {
-              if (!launchVideoShareSheet(context, selectedVideo)) {
-                viewModel.showActionError(shareVideoUnavailableMsg)
-              }
-            },
-            creatorAvatarUrl = profile.avatarUrl,
-            creatorDisplayName = profile.displayName,
-            creatorVerified = profile.verifiedOwner,
-            onResolvePlaybackMedia = viewModel::resolveVideoPlaybackMedia,
           )
         }
 

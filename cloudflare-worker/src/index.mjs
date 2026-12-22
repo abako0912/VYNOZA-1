@@ -1897,6 +1897,19 @@ async function handleMediaPlaybackUrl(request, env, projectId, databaseId, actor
     });
   }
 
+  const authorId = readStringField(videoDoc, "authorId");
+  const authorDoc = authorId
+    ? await firestoreGetDoc(projectId, databaseId, `users_public/${authorId}`, accessToken, fetchImpl)
+    : null;
+  const allowVideoDownloads = readBoolField(authorDoc, "allowVideoDownloads", true);
+  const purpose = typeof body?.purpose === "string" ? body.purpose.trim().toLowerCase() : "playback";
+  if (purpose === "download" && !allowVideoDownloads && authorId !== actor.uid) {
+    return jsonResponse(403, {
+      error: "Downloads are disabled by this creator.",
+      code: "downloads_disabled",
+    });
+  }
+
   const deliveryType = readStringField(videoDoc, "deliveryType") || "upload";
   const storagePath = readStringField(videoDoc, "storagePath");
   const legacyUrl = readStringField(videoDoc, "playbackUrl");
@@ -1933,6 +1946,7 @@ async function handleMediaPlaybackUrl(request, env, projectId, databaseId, actor
       playbackUrl: signedPlaybackUrl,
       thumbnailUrl: signedThumbnailUrl,
       deliveryType: "authenticated",
+      downloadAllowed: allowVideoDownloads || authorId === actor.uid,
       expiresAt: null,
       signingMode: "cloudinary_authenticated_capability_url",
     });
@@ -1945,6 +1959,7 @@ async function handleMediaPlaybackUrl(request, env, projectId, databaseId, actor
     playbackUrl: legacyUrl,
     thumbnailUrl: deriveUploadThumbnailUrl(legacyUrl),
     deliveryType: "upload",
+    downloadAllowed: allowVideoDownloads || authorId === actor.uid,
     expiresAt: null,
     signingMode: "legacy_public_upload",
   });
@@ -1965,6 +1980,7 @@ function serializePublicProfileDoc(doc, env = null, grantedVerifiedSet = null) {
     avatarUrl: readStringField(doc, "avatarUrl"),
     discoverable: readBoolField(doc, "discoverable", true),
     privateAccount: readBoolField(doc, "privateAccount", false),
+    allowVideoDownloads: readBoolField(doc, "allowVideoDownloads", true),
     verifiedOwner,
     followersCount: readIntegerField(doc, "followersCount") ?? 0,
     followingCount: readIntegerField(doc, "followingCount") ?? 0,
@@ -2061,6 +2077,55 @@ async function handleDiscoverCreators(request, env, projectId, databaseId, actor
 
   return jsonResponse(200, {
     creators: reverseBlockChecks.filter(Boolean).slice(0, 30),
+  });
+}
+
+async function handleUsernameCheck(request, env, projectId, databaseId, fetchImpl, nowMs) {
+  let rawUsername = "";
+  if (request.method === "GET") {
+    const url = new URL(request.url);
+    rawUsername = url.searchParams.get("username") || "";
+  } else if (request.method === "POST") {
+    try {
+      const body = await request.json();
+      rawUsername = typeof body?.username === "string" ? body.username : "";
+    } catch {
+      return jsonResponse(400, { error: "Malformed JSON body" });
+    }
+  } else {
+    return jsonResponse(405, { error: "Method not allowed" });
+  }
+
+  const cleanUsername = rawUsername.trim().replace(/^@+/, "").toLowerCase();
+  if (!/^[a-z0-9_.]{3,30}$/.test(cleanUsername)) {
+    return jsonResponse(400, {
+      available: false,
+      normalizedUsername: cleanUsername,
+      error: "Username must be 3-30 lowercase letters, numbers, underscores, or dots",
+    });
+  }
+
+  const accessToken = await getGoogleAccessToken(env, fetchImpl, nowMs);
+  const existingDoc = await firestoreGetDoc(
+    projectId,
+    databaseId,
+    `usernames/${cleanUsername}`,
+    accessToken,
+    fetchImpl
+  );
+
+  if (!existingDoc) {
+    return jsonResponse(200, {
+      available: true,
+      normalizedUsername: cleanUsername,
+      message: "Available",
+    });
+  }
+
+  return jsonResponse(200, {
+    available: false,
+    normalizedUsername: cleanUsername,
+    error: "This username is already taken.",
   });
 }
 
@@ -5843,6 +5908,15 @@ async function dispatchRequest(request, env, dependencies = {}) {
     return handleShareLandingPage(url, env, fetchImpl, nowMs);
   }
 
+  if (url.pathname === "/username/check") {
+    const projectId = env.FIREBASE_PROJECT_ID;
+    const databaseId = env.FIRESTORE_DATABASE_ID;
+    if (!projectId || !databaseId) {
+      return jsonResponse(500, { error: "Firebase project configuration missing" });
+    }
+    return handleUsernameCheck(request, env, projectId, databaseId, fetchImpl, nowMs);
+  }
+
   if (request.method !== "POST") {
     return jsonResponse(404, { error: "Not found" });
   }
@@ -5883,6 +5957,7 @@ async function dispatchRequest(request, env, dependencies = {}) {
     "/messages/send",
     "/messages/request/respond",
     "/messages/receipt",
+    "/username/check",
   ]);
   if (!allowedRoutes.has(url.pathname)) {
     return jsonResponse(404, { error: "Not found" });

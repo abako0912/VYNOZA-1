@@ -20,6 +20,7 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.Flag
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -405,6 +406,33 @@ internal fun FeedReportButton(
       contentDescription = null,
       tint = MaterialTheme.colorScheme.onSurfaceVariant,
       modifier = Modifier.size(20.dp),
+    )
+  }
+}
+
+@Composable
+internal fun FeedMoreOptionsButton(
+  videoId: String,
+  onClick: () -> Unit,
+) {
+  val moreLabel = stringResource(R.string.video_actions_sheet_title)
+  Box(
+    modifier =
+      Modifier
+        .size(48.dp)
+        .clip(CircleShape)
+        .background(VynozaObsidian.copy(alpha = 0.52f))
+        .border(1.dp, VynozaLavenderSoft.copy(alpha = 0.28f), CircleShape)
+        .clickable(role = Role.Button, onClick = onClick)
+        .semantics { contentDescription = moreLabel }
+        .testTag("home_more_button_$videoId"),
+    contentAlignment = Alignment.Center,
+  ) {
+    Icon(
+      imageVector = Icons.Rounded.MoreVert,
+      contentDescription = null,
+      tint = VynozaLavenderSoft,
+      modifier = Modifier.size(22.dp),
     )
   }
 }

@@ -252,6 +252,7 @@ class SettingsScreenTest {
       composeTestRule.onNodeWithTag("settings_storage_dialog").assertIsDisplayed()
       assertTrue(cacheFile.exists())
       composeTestRule.onNodeWithTag("settings_clear_cache_button").performScrollTo().performClick()
+      composeTestRule.waitUntil(timeoutMillis = 3_000L) { !cacheFile.exists() }
       composeTestRule.waitForIdle()
       assertFalse(cacheFile.exists())
       assertTrue(draftFile.exists())

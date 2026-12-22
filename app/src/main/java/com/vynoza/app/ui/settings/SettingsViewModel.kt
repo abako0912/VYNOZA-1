@@ -15,6 +15,7 @@ import com.vynoza.app.core.model.UserPrivateAccount
 import com.vynoza.app.core.model.UserPublicProfile
 import com.vynoza.app.core.model.VideoPost
 import com.vynoza.app.core.model.VynozaNotification
+import com.vynoza.app.data.media.VynozaVideoCache
 import com.vynoza.app.data.preferences.AccountCacheCleaner
 import com.vynoza.app.data.preferences.VynozaAppPreferences
 import com.vynoza.app.data.preferences.VynozaPreferencesSource
@@ -53,6 +54,7 @@ import java.util.Locale
 
 data class SettingsStorageSummary(
   val cacheBytes: Long = 0L,
+  val videoCacheBytes: Long = 0L,
   val draftsBytes: Long = 0L,
   val draftsCount: Int = 0,
   val recentTracksCount: Int = 0,
@@ -181,6 +183,7 @@ class SettingsViewModel(
     ) { disk, drafts, recent ->
       SettingsStorageSummary(
         cacheBytes = disk.cacheBytes,
+        videoCacheBytes = disk.videoCacheBytes,
         draftsBytes = disk.draftsBytes,
         draftsCount = drafts.size,
         recentTracksCount = recent.size,
@@ -356,6 +359,26 @@ class SettingsViewModel(
   fun setVideoDownloadEnabled(enabled: Boolean) {
     viewModelScope.launch {
       preferencesSource.setVideoDownloadEnabled(enabled)
+    }
+  }
+
+  fun setVideoCacheLimitMb(
+    context: Context,
+    limitMb: Int,
+  ) {
+    val appCtx = context.applicationContext
+    val clamped =
+      limitMb.coerceIn(
+        VynozaPreferencesSource.MIN_VIDEO_CACHE_LIMIT_MB,
+        VynozaPreferencesSource.MAX_VIDEO_CACHE_LIMIT_MB,
+      )
+    viewModelScope.launch {
+      preferencesSource.setVideoCacheLimitMb(clamped)
+      withContext(Dispatchers.IO) {
+        VynozaVideoCache.setCacheLimitMb(appCtx, clamped)
+      }
+      _storageActionMessage.value = "Offline video cache limit set to $clamped MB."
+      refreshStorageSummary(appCtx)
     }
   }
 
@@ -1013,6 +1036,33 @@ class SettingsViewModel(
     }
   }
 
+  fun setAllowVideoDownloads(allowed: Boolean) {
+    val uid = uidOrNull ?: return
+    val repo = userRepository ?: return
+    if (_isPrivacyBusy.value) return
+    _isPrivacyBusy.value = true
+    _privacyActionMessage.value = null
+
+    viewModelScope.launch {
+      try {
+        repo.updateAllowVideoDownloads(uid, allowed)
+          .onSuccess {
+            _privacyActionMessage.value =
+              if (allowed) {
+                "Viewers can now download your permitted videos."
+              } else {
+                "Video downloads disabled for your creator account."
+              }
+          }
+          .onFailure { err ->
+            _privacyActionMessage.value = err.localizedMessage ?: "Failed to update download setting."
+          }
+      } finally {
+        _isPrivacyBusy.value = false
+      }
+    }
+  }
+
   fun unblockUser(targetUserId: String) {
     val uid = uidOrNull ?: return
     val repo = userRepository ?: return
@@ -1122,7 +1172,9 @@ class SettingsViewModel(
           withContext(Dispatchers.IO) {
             val targets = clearableCacheDirectories(appCtx, preserveUpdatesCache)
             val beforeBytes = targets.sumOf(::directorySizeBytes)
+            runCatching { VynozaVideoCache.clearAll(appCtx) }
             targets.forEach { dir ->
+              if (dir.name == "video_cache") return@forEach
               if (dir.exists()) {
                 dir.listFiles()?.forEach { child -> runCatching { child.deleteRecursively() } }
               }
@@ -1166,8 +1218,13 @@ class SettingsViewModel(
     preserveUpdatesCache: Boolean,
   ): DiskUsageBytes {
     val cacheBytes = clearableCacheDirectories(context, preserveUpdatesCache).sumOf(::directorySizeBytes)
+    val videoCacheBytes = runCatching { VynozaVideoCache.measureCacheBytes(context) }.getOrDefault(0L)
     val draftsBytes = directorySizeBytes(StudioFilePaths.draftsRootDir(context, uidOrNull))
-    return DiskUsageBytes(cacheBytes = cacheBytes, draftsBytes = draftsBytes)
+    return DiskUsageBytes(
+      cacheBytes = cacheBytes,
+      videoCacheBytes = videoCacheBytes,
+      draftsBytes = draftsBytes,
+    )
   }
 
   private fun clearableCacheDirectories(
@@ -1195,6 +1252,7 @@ class SettingsViewModel(
 
   private data class DiskUsageBytes(
     val cacheBytes: Long = 0L,
+    val videoCacheBytes: Long = 0L,
     val draftsBytes: Long = 0L,
     val isRefreshing: Boolean = false,
   )

@@ -54,6 +54,7 @@ data class UserPublicProfile(
   val showFollowersList: Boolean = true,
   val showFollowingList: Boolean = true,
   val verifiedOwner: Boolean = false,
+  val allowVideoDownloads: Boolean = true,
   val messagePrivacy: String = MessagePrivacy.EVERYONE.wireValue,
   val lastActiveAt: Timestamp? = null,
   val followersCount: Long = 0L,
@@ -216,3 +217,31 @@ data class SavedVideo(
   val userId: String = "",
   @ServerTimestamp val createdAt: Timestamp? = null,
 )
+
+@Keep
+@IgnoreExtraProperties
+data class VideoRepost(
+  @DocumentId val id: String = "",
+  val videoId: String = "",
+  val userId: String = "",
+  val authorId: String = "",
+  @ServerTimestamp val createdAt: Timestamp? = null,
+)
+
+@Keep
+@IgnoreExtraProperties
+data class StoryPost(
+  @DocumentId val id: String = "",
+  val authorId: String = "",
+  val authorUsername: String = "",
+  val sourceVideoId: String? = null,
+  val caption: String = "",
+  val visibility: String = PostVisibility.EVERYONE.wireValue,
+  val deliveryType: String = "upload",
+  val storagePath: String? = null,
+  val playbackUrl: String? = null,
+  val moderationHidden: Boolean = false,
+  val createdAt: Timestamp? = null,
+  val expiresAt: Timestamp? = null,
+)
+

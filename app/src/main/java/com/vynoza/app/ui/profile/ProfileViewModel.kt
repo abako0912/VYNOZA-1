@@ -7,6 +7,8 @@ import com.vynoza.app.core.model.UiState
 import com.vynoza.app.core.model.UserPublicProfile
 import com.vynoza.app.core.model.VideoComment
 import com.vynoza.app.core.model.VideoPost
+import com.vynoza.app.data.preferences.VynozaPreferencesSource
+import com.vynoza.app.data.repository.UserRepository
 import com.vynoza.app.data.repository.VynozaUserSource
 import com.vynoza.app.data.repository.VynozaVideoSource
 import com.vynoza.app.data.service.ProtectedPlaybackMedia
@@ -32,6 +34,7 @@ import kotlinx.coroutines.yield
 enum class ProfileContentTab {
   VIDEOS,
   SAVED,
+  REPOSTS,
 }
 
 data class ProfileUiData(
@@ -40,8 +43,10 @@ data class ProfileUiData(
   val followingCount: Long = 0L,
   val videos: List<VideoPost> = emptyList(),
   val savedVideos: List<VideoPost> = emptyList(),
+  val repostedVideos: List<VideoPost> = emptyList(),
   val likedVideoIds: Set<String> = emptySet(),
   val savedVideoIds: Set<String> = emptySet(),
+  val repostedVideoIds: Set<String> = emptySet(),
   val creatorProfiles: Map<String, UserPublicProfile> = emptyMap(),
 )
 
@@ -55,6 +60,7 @@ class ProfileViewModel(
   private val userRepository: VynozaUserSource,
   private val videoRepository: VynozaVideoSource,
   private val currentUserId: String,
+  private val preferencesSource: VynozaPreferencesSource? = null,
 ) : ViewModel() {
 
   private val _editStatus = MutableStateFlow(EditProfileStatus())
@@ -68,6 +74,14 @@ class ProfileViewModel(
 
   private val _savingVideoIds = MutableStateFlow<Set<String>>(emptySet())
   val savingVideoIds: StateFlow<Set<String>> = _savingVideoIds.asStateFlow()
+
+  private val _repostingVideoIds = MutableStateFlow<Set<String>>(emptySet())
+  val repostingVideoIds: StateFlow<Set<String>> = _repostingVideoIds.asStateFlow()
+
+  private val _publishingStoryVideoIds = MutableStateFlow<Set<String>>(emptySet())
+  val publishingStoryVideoIds: StateFlow<Set<String>> = _publishingStoryVideoIds.asStateFlow()
+
+  private val _optimisticRepostOverrides = MutableStateFlow<Map<String, Boolean>>(emptyMap())
 
   private val _actionError = MutableStateFlow<String?>(null)
   val actionError: StateFlow<String?> = _actionError.asStateFlow()
@@ -105,11 +119,20 @@ class ProfileViewModel(
           },
           videoRepository.observeUserVideos(currentUserId),
           videoRepository.observeLikedVideoIds(currentUserId),
-          combine(videoRepository.observeSavedVideoIds(currentUserId), extraSavedVideos) { ids, extras ->
-            ids to extras
+          combine(
+            videoRepository.observeSavedVideoIds(currentUserId),
+            videoRepository.observeRepostedVideoIds(currentUserId),
+            _optimisticRepostOverrides,
+            extraSavedVideos,
+          ) { savedIds, repostedIds, repostOverrides, extras ->
+            val effectiveReposts = repostedIds.toMutableSet()
+            repostOverrides.forEach { (id, reposted) ->
+              if (reposted) effectiveReposts.add(id) else effectiveReposts.remove(id)
+            }
+            listOf(savedIds, effectiveReposts.toList(), extras)
           },
           userRepository.observeCachedProfiles(),
-        ) { profileBundle, videos, likedVideoIds, (savedVideoIds, extras), cachedProfiles ->
+        ) { profileBundle, videos, likedVideoIds, collectionBundle, cachedProfiles ->
           val profile = profileBundle[0] as UserPublicProfile?
           @Suppress("UNCHECKED_CAST")
           val followers = profileBundle[1] as List<com.vynoza.app.core.model.FollowerEdge>
@@ -117,6 +140,12 @@ class ProfileViewModel(
           val following = profileBundle[2] as List<com.vynoza.app.core.model.FollowEdge>
           @Suppress("UNCHECKED_CAST")
           val blockedIds = profileBundle[3] as Set<String>
+          @Suppress("UNCHECKED_CAST")
+          val savedVideoIds = collectionBundle[0] as List<String>
+          @Suppress("UNCHECKED_CAST")
+          val repostedVideoIdsList = collectionBundle[1] as List<String>
+          @Suppress("UNCHECKED_CAST")
+          val extras = collectionBundle[2] as Map<String, VideoPost>
 
           val knownById = LinkedHashMap<String, VideoPost>()
           videos.forEach { knownById[it.id] = it }
@@ -124,12 +153,17 @@ class ProfileViewModel(
             if (id !in knownById && post.authorId !in blockedIds) knownById[id] = post
           }
 
-          val missingIds = savedVideoIds.filter { it !in knownById && it !in attemptedExtraLookups }
+          val missingIds =
+            (savedVideoIds + repostedVideoIdsList)
+              .distinct()
+              .filter { it !in knownById && it !in attemptedExtraLookups }
           if (missingIds.isNotEmpty()) {
             fetchMissingSavedVideos(missingIds)
           }
 
           val resolvedSavedVideos = savedVideoIds.mapNotNull { knownById[it] }.filterNot { it.authorId in blockedIds }
+          val resolvedRepostedVideos =
+            repostedVideoIdsList.mapNotNull { knownById[it] }.filterNot { it.authorId in blockedIds }
           val creatorProfilesMap =
             cachedProfiles
               .filterKeys { it !in blockedIds }
@@ -137,17 +171,17 @@ class ProfileViewModel(
           if (profile != null) {
             creatorProfilesMap[currentUserId] = profile
           }
-          val savedAuthorIds =
-            resolvedSavedVideos
+          val externalAuthorIds =
+            (resolvedSavedVideos + resolvedRepostedVideos)
               .asSequence()
               .map { it.authorId.trim() }
               .filter { it.isNotEmpty() && it != currentUserId && it !in blockedIds }
               .toSet()
-          lastSavedAuthorIds = savedAuthorIds
-          if (savedAuthorIds.isNotEmpty() && savedAuthorIds != lastRequestedSavedAuthorIds) {
-            lastRequestedSavedAuthorIds = savedAuthorIds
+          lastSavedAuthorIds = externalAuthorIds
+          if (externalAuthorIds.isNotEmpty() && externalAuthorIds != lastRequestedSavedAuthorIds) {
+            lastRequestedSavedAuthorIds = externalAuthorIds
             viewModelScope.launch {
-              userRepository.prefetchPublicProfiles(savedAuthorIds, forceRefresh = false)
+              userRepository.prefetchPublicProfiles(externalAuthorIds, forceRefresh = false)
             }
           }
 
@@ -160,8 +194,10 @@ class ProfileViewModel(
               followingCount = effectiveFollowingCount,
               videos = videos,
               savedVideos = resolvedSavedVideos,
+              repostedVideos = resolvedRepostedVideos,
               likedVideoIds = likedVideoIds,
               savedVideoIds = savedVideoIds.toSet(),
+              repostedVideoIds = repostedVideoIdsList.toSet(),
               creatorProfiles = creatorProfilesMap.toMap(),
             )
           ) as UiState<ProfileUiData>
@@ -200,6 +236,18 @@ class ProfileViewModel(
     lastRequestedSavedAuthorIds = emptySet()
     userRepository.invalidateProfileCache()
     _refreshCounter.value += 1
+  }
+
+  suspend fun checkUsernameAvailability(
+    username: String,
+  ): com.vynoza.app.data.repository.UsernameAvailabilityResult {
+    return userRepository.checkUsernameAvailability(username, currentUserId).getOrElse {
+      com.vynoza.app.data.repository.UsernameAvailabilityResult(
+        status = com.vynoza.app.data.repository.UsernameAvailabilityStatus.INVALID_FORMAT,
+        normalizedUsername = com.vynoza.app.data.repository.UserRepository.normalizeUsername(username),
+        message = "Could not check username",
+      )
+    }
   }
 
   fun saveProfile(
@@ -288,6 +336,69 @@ class ProfileViewModel(
     }
   }
 
+  fun toggleRepost(
+    video: VideoPost,
+    currentlyReposted: Boolean,
+    onCompleted: ((Boolean) -> Unit)? = null,
+  ) {
+    val videoId = video.id
+    if (videoId.isBlank() || videoId in _repostingVideoIds.value) return
+    val desiredReposted = !currentlyReposted
+    _repostingVideoIds.value = _repostingVideoIds.value + videoId
+    _optimisticRepostOverrides.value = _optimisticRepostOverrides.value + (videoId to desiredReposted)
+    _actionError.value = null
+
+    viewModelScope.launch {
+      try {
+        videoRepository.toggleVideoRepost(
+          userId = currentUserId,
+          video = video,
+          expectedCurrentlyReposted = currentlyReposted,
+        ).onSuccess {
+          onCompleted?.invoke(desiredReposted)
+        }.onFailure { err ->
+          _actionError.value = err.localizedMessage ?: "Unable to update repost right now."
+        }
+      } finally {
+        _optimisticRepostOverrides.value = _optimisticRepostOverrides.value - videoId
+        _repostingVideoIds.value = _repostingVideoIds.value - videoId
+      }
+    }
+  }
+
+  fun addToStory(
+    video: VideoPost,
+    onSuccess: () -> Unit = {},
+  ) {
+    val videoId = video.id
+    if (videoId.isBlank() || videoId in _publishingStoryVideoIds.value) return
+    _publishingStoryVideoIds.value = _publishingStoryVideoIds.value + videoId
+    _actionError.value = null
+
+    viewModelScope.launch {
+      try {
+        videoRepository.publishVideoStory(
+          userId = currentUserId,
+          video = video,
+        ).onSuccess {
+          onSuccess()
+        }.onFailure { err ->
+          _actionError.value = err.localizedMessage ?: "Unable to add this video to your Story."
+        }
+      } finally {
+        _publishingStoryVideoIds.value = _publishingStoryVideoIds.value - videoId
+      }
+    }
+  }
+
+  fun markNotInterested(videoId: String) {
+    val cleanId = videoId.trim()
+    if (cleanId.isEmpty()) return
+    viewModelScope.launch {
+      preferencesSource?.markVideoNotInterested(cleanId)
+    }
+  }
+
   private fun fetchMissingSavedVideos(videoIds: List<String>) {
     attemptedExtraLookups.addAll(videoIds)
     viewModelScope.launch {
@@ -307,7 +418,10 @@ class ProfileViewModel(
   }
 
   suspend fun resolveVideoPlaybackMedia(video: VideoPost): ProtectedPlaybackMedia? =
-    videoRepository.resolveVideoPlaybackMedia(video).getOrNull()
+    videoRepository.resolveVideoPlaybackMedia(video, purpose = "playback").getOrNull()
+
+  suspend fun resolveVideoDownloadMedia(video: VideoPost): Result<ProtectedPlaybackMedia> =
+    videoRepository.resolveVideoPlaybackMedia(video, purpose = "download")
 
   fun openComments(videoId: String) = commentsDelegate.openComments(videoId)
 

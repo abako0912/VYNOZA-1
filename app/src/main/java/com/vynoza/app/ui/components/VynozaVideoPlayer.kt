@@ -92,31 +92,73 @@ fun VynozaVideoPlayer(
   playbackUrl: String,
   isActive: Boolean,
   modifier: Modifier = Modifier,
+  videoId: String = "",
+  thumbnailUrl: String? = resolveCloudinaryThumbnailUrl(playbackUrl),
   muteButtonTopPadding: Dp = 12.dp,
   resizeMode: Int = AspectRatioFrameLayout.RESIZE_MODE_ZOOM,
   initialMuted: Boolean = false,
+  playerPool: VynozaPlayerPool? = null,
+  poolSlotKey: String? = null,
   onDoubleTap: (() -> Unit)? = null,
   onLongPress: (() -> Unit)? = null,
 ) {
   val context = LocalContext.current
   val lifecycleOwner = LocalLifecycleOwner.current
+  val effectiveVideoId = videoId.trim().ifEmpty { "url_${playbackUrl.hashCode()}" }
+  val slotKey = poolSlotKey ?: "slot_$effectiveVideoId"
 
-  var isMuted by remember(playbackUrl, initialMuted) { mutableStateOf(initialMuted) }
-  var userPaused by remember { mutableStateOf(false) }
-  var isBuffering by remember { mutableStateOf(true) }
-  var playbackError by remember { mutableStateOf<String?>(null) }
+  var isMuted by remember(effectiveVideoId, initialMuted) { mutableStateOf(initialMuted) }
+  var userPaused by remember(effectiveVideoId) { mutableStateOf(false) }
+  var isBuffering by remember(effectiveVideoId, playbackUrl) { mutableStateOf(true) }
+  var firstFrameRendered by remember(effectiveVideoId, playbackUrl) { mutableStateOf(false) }
+  var playbackError by remember(effectiveVideoId, playbackUrl) { mutableStateOf<String?>(null) }
   var isLifecycleResumed by remember { mutableStateOf(true) }
 
   val exoPlayer =
-    remember(playbackUrl) {
-      ExoPlayer.Builder(context).build().apply {
-        repeatMode = Player.REPEAT_MODE_ONE
-        setMediaItem(MediaItem.fromUri(playbackUrl))
-        prepare()
+    remember(playerPool, slotKey, effectiveVideoId, playbackUrl) {
+      if (playerPool != null) {
+        playerPool.acquirePlayer(
+          slotKey = slotKey,
+          videoId = effectiveVideoId,
+          playbackUrl = playbackUrl,
+        )
+      } else {
+        com.vynoza.app.data.media.VynozaVideoCache.recordPlayableMedia(
+          context = context,
+          videoId = effectiveVideoId,
+          playbackUrl = playbackUrl,
+        )
+        val loadControl =
+          androidx.media3.exoplayer.DefaultLoadControl.Builder()
+            .setBufferDurationsMs(8_000, 22_000, 450, 1_200)
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .build()
+        val mediaSourceFactory =
+          androidx.media3.exoplayer.source.DefaultMediaSourceFactory(
+            com.vynoza.app.data.media.VynozaVideoCache.getDataSourceFactory(context)
+          )
+        val cacheKey = com.vynoza.app.data.media.VynozaVideoCache.buildCacheKey(effectiveVideoId)
+        ExoPlayer.Builder(context)
+          .setLoadControl(loadControl)
+          .setMediaSourceFactory(mediaSourceFactory)
+          .build()
+          .apply {
+            repeatMode = Player.REPEAT_MODE_ONE
+            setMediaItem(
+              MediaItem.Builder()
+                .setUri(android.net.Uri.parse(playbackUrl))
+                .setCustomCacheKey(cacheKey)
+                .build()
+            )
+            prepare()
+          }
       }
     }
 
-  DisposableEffect(exoPlayer) {
+  DisposableEffect(exoPlayer, playerPool) {
+    if (exoPlayer.playbackState == Player.STATE_READY) {
+      isBuffering = false
+    }
     val listener =
       object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -126,15 +168,31 @@ fun VynozaVideoPlayer(
           }
         }
 
+        override fun onRenderedFirstFrame() {
+          firstFrameRendered = true
+          isBuffering = false
+        }
+
         override fun onPlayerError(error: PlaybackException) {
           isBuffering = false
-          playbackError = error.localizedMessage ?: "Unable to play this video right now."
+          val online = com.vynoza.app.data.media.VynozaVideoCache.isNetworkAvailable(context)
+          val cached = com.vynoza.app.data.media.VynozaVideoCache.isVideoCached(context, effectiveVideoId)
+          playbackError =
+            if (!online && !cached) {
+              "You are offline and this video is not cached yet."
+            } else {
+              error.localizedMessage ?: "Unable to play this video right now."
+            }
         }
       }
     exoPlayer.addListener(listener)
     onDispose {
       exoPlayer.removeListener(listener)
-      exoPlayer.release()
+      exoPlayer.playWhenReady = false
+      exoPlayer.pause()
+      if (playerPool == null) {
+        exoPlayer.release()
+      }
     }
   }
 
@@ -143,7 +201,11 @@ fun VynozaVideoPlayer(
       when (event) {
         Lifecycle.Event.ON_RESUME -> isLifecycleResumed = true
         Lifecycle.Event.ON_PAUSE,
-        Lifecycle.Event.ON_STOP -> isLifecycleResumed = false
+        Lifecycle.Event.ON_STOP -> {
+          isLifecycleResumed = false
+          exoPlayer.playWhenReady = false
+          exoPlayer.pause()
+        }
         else -> Unit
       }
     }
@@ -153,16 +215,24 @@ fun VynozaVideoPlayer(
     }
   }
 
-  LaunchedEffect(exoPlayer, isActive, userPaused, isLifecycleResumed, playbackError) {
+  LaunchedEffect(exoPlayer, playerPool, slotKey, isActive, userPaused, isLifecycleResumed, playbackError) {
     val shouldPlay = isActive && !userPaused && isLifecycleResumed && playbackError == null
-    exoPlayer.playWhenReady = shouldPlay
-    if (!shouldPlay) {
+    if (shouldPlay) {
+      playerPool?.activateSlot(slotKey)
+      exoPlayer.volume = if (isMuted) 0f else 1f
+      exoPlayer.playWhenReady = true
+    } else {
+      exoPlayer.playWhenReady = false
       exoPlayer.pause()
     }
   }
 
-  LaunchedEffect(exoPlayer, isMuted) {
-    exoPlayer.volume = if (isMuted) 0f else 1f
+  LaunchedEffect(exoPlayer, isMuted, isActive) {
+    if (isActive) {
+      exoPlayer.volume = if (isMuted) 0f else 1f
+    } else {
+      exoPlayer.volume = 0f
+    }
   }
 
   Box(
@@ -185,6 +255,7 @@ fun VynozaVideoPlayer(
       factory = { ctx ->
         PlayerView(ctx).apply {
           useController = false
+          setKeepContentOnPlayerReset(true)
           this.resizeMode = resizeMode
           layoutParams =
             ViewGroup.LayoutParams(
@@ -202,8 +273,25 @@ fun VynozaVideoPlayer(
           view.resizeMode = resizeMode
         }
       },
+      onRelease = { view ->
+        view.player = null
+      },
       modifier = Modifier.fillMaxSize(),
     )
+
+    if (!firstFrameRendered && playbackError == null && !thumbnailUrl.isNullOrBlank()) {
+      coil.compose.AsyncImage(
+        model = thumbnailUrl,
+        contentDescription = null,
+        contentScale =
+          if (resizeMode == AspectRatioFrameLayout.RESIZE_MODE_FIT) {
+            androidx.compose.ui.layout.ContentScale.Fit
+          } else {
+            androidx.compose.ui.layout.ContentScale.Crop
+          },
+        modifier = Modifier.fillMaxSize().testTag("video_thumbnail_preview_$effectiveVideoId"),
+      )
+    }
 
     if (isBuffering && playbackError == null) {
       CircularProgressIndicator(

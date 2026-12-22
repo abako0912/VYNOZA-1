@@ -3,10 +3,12 @@ package com.vynoza.app.ui.home
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.vynoza.app.core.model.StoryPost
 import com.vynoza.app.core.model.UiState
 import com.vynoza.app.core.model.UserPublicProfile
 import com.vynoza.app.core.model.VideoComment
 import com.vynoza.app.core.model.VideoPost
+import com.vynoza.app.data.preferences.VynozaPreferencesSource
 import com.vynoza.app.data.repository.UserRepository
 import com.vynoza.app.data.repository.VynozaUserSource
 import com.vynoza.app.data.repository.VynozaVideoSource
@@ -30,6 +32,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -45,6 +48,8 @@ data class HomeFeedData(
   val videos: List<VideoPost> = emptyList(),
   val likedVideoIds: Set<String> = emptySet(),
   val savedVideoIds: Set<String> = emptySet(),
+  val repostedVideoIds: Set<String> = emptySet(),
+  val activeStories: List<StoryPost> = emptyList(),
   val followedUserIds: Set<String> = emptySet(),
   val creatorProfiles: Map<String, UserPublicProfile> = emptyMap(),
   val currentUsername: String? = null,
@@ -60,6 +65,7 @@ class HomeViewModel(
   private val feedShuffler: ForYouFeedShuffler = ForYouFeedShuffler(),
   private val seedGenerator: () -> Long = { defaultSessionSeed() },
   private val isGuest: Boolean = false,
+  private val preferencesSource: VynozaPreferencesSource? = null,
 ) : ViewModel() {
 
   private data class FeedControlState(
@@ -95,11 +101,19 @@ class HomeViewModel(
   private val _savingVideoIds = MutableStateFlow<Set<String>>(emptySet())
   val savingVideoIds: StateFlow<Set<String>> = _savingVideoIds.asStateFlow()
 
+  private val _repostingVideoIds = MutableStateFlow<Set<String>>(emptySet())
+  val repostingVideoIds: StateFlow<Set<String>> = _repostingVideoIds.asStateFlow()
+
+  private val _publishingStoryVideoIds = MutableStateFlow<Set<String>>(emptySet())
+  val publishingStoryVideoIds: StateFlow<Set<String>> = _publishingStoryVideoIds.asStateFlow()
+
   private val _followingUserIds = MutableStateFlow<Set<String>>(emptySet())
   val followingUserIds: StateFlow<Set<String>> = _followingUserIds.asStateFlow()
 
   private val _optimisticFollowOverrides = MutableStateFlow<Map<String, Boolean>>(emptyMap())
   private val _optimisticSaveOverrides = MutableStateFlow<Map<String, Boolean>>(emptyMap())
+  private val _optimisticRepostOverrides = MutableStateFlow<Map<String, Boolean>>(emptyMap())
+  private val _localNotInterestedVideoIds = MutableStateFlow<Set<String>>(emptySet())
   private val _deepLinkedPinnedVideo = MutableStateFlow<VideoPost?>(null)
 
   private val _actionError = MutableStateFlow<String?>(null)
@@ -145,6 +159,9 @@ class HomeViewModel(
   private val savedVideoIdsFlow: Flow<List<String>> =
     if (isGuest) flowOf(emptyList()) else videoRepository.observeSavedVideoIds(currentUserId)
 
+  private val repostedVideoIdsFlow: Flow<Set<String>> =
+    if (isGuest) flowOf(emptySet()) else videoRepository.observeRepostedVideoIds(currentUserId).map { it.toSet() }
+
   private val followingEdgesFlow =
     if (isGuest) flowOf(emptyList()) else userRepository.observeFollowing(currentUserId)
 
@@ -154,22 +171,70 @@ class HomeViewModel(
   private val myProfileFlow: Flow<UserPublicProfile?> =
     if (isGuest) flowOf(null) else userRepository.observePublicProfile(currentUserId)
 
+  private val notInterestedVideoIdsFlow: Flow<Set<String>> =
+    if (preferencesSource != null) {
+      combine(
+        preferencesSource.preferencesFlow.flatMapLatest { prefs ->
+          flowOf(prefs.notInterestedVideoIds)
+        },
+        _localNotInterestedVideoIds,
+      ) { persisted, local ->
+        persisted + local
+      }
+    } else {
+      _localNotInterestedVideoIds
+    }
+
+  private val activeStoriesFlow: Flow<List<StoryPost>> =
+    combine(
+      followingEdgesFlow,
+      userRepository.observeDiscoverCreators(),
+      myProfileFlow,
+    ) { followingEdges, creators, myProfile ->
+      buildSet {
+        if (!isGuest && currentUserId.isNotBlank()) add(currentUserId)
+        followingEdges.forEach { if (it.targetUserId.isNotBlank()) add(it.targetUserId) }
+        creators.forEach { if (it.userId.isNotBlank()) add(it.userId) }
+        myProfile?.userId?.takeIf { it.isNotBlank() }?.let(::add)
+      }
+    }
+      .distinctUntilChanged()
+      .flatMapLatest { storyAuthorIds ->
+        videoRepository.observeActiveStories(
+          viewerUserId = if (isGuest) null else currentUserId,
+          followedUserIds = storyAuthorIds,
+        )
+      }
+
   val feedState: StateFlow<UiState<HomeFeedData>> =
     _refreshCounter
       .flatMapLatest {
         combine(
           combine(
-            videoRepository.observePublicFeed(),
-            followedExclusiveVideos,
-            likedVideoIdsFlow,
-            savedVideoIdsFlow,
-            _optimisticSaveOverrides,
-          ) { videos, exclusiveVideos, likedVideoIds, savedVideoIds, saveOverrides ->
-            val effectiveSaved = savedVideoIds.toMutableSet()
-            saveOverrides.forEach { (id, saved) ->
-              if (saved) effectiveSaved.add(id) else effectiveSaved.remove(id)
-            }
-            listOf(videos, exclusiveVideos, likedVideoIds, effectiveSaved.toSet())
+            combine(
+              videoRepository.observePublicFeed(),
+              followedExclusiveVideos,
+              likedVideoIdsFlow,
+              savedVideoIdsFlow,
+              _optimisticSaveOverrides,
+            ) { videos, exclusiveVideos, likedVideoIds, savedVideoIds, saveOverrides ->
+              val effectiveSaved = savedVideoIds.toMutableSet()
+              saveOverrides.forEach { (id, saved) ->
+                if (saved) effectiveSaved.add(id) else effectiveSaved.remove(id)
+              }
+              listOf(videos, exclusiveVideos, likedVideoIds, effectiveSaved.toSet())
+            },
+            combine(repostedVideoIdsFlow, _optimisticRepostOverrides) { repostedIds, overrides ->
+              val effective = repostedIds.toMutableSet()
+              overrides.forEach { (id, reposted) ->
+                if (reposted) effective.add(id) else effective.remove(id)
+              }
+              effective.toSet()
+            },
+            activeStoriesFlow,
+            notInterestedVideoIdsFlow,
+          ) { baseBundle, repostedIds, activeStories, notInterestedIds ->
+            baseBundle + listOf(repostedIds, activeStories, notInterestedIds)
           },
           combine(
             followingEdgesFlow,
@@ -205,6 +270,12 @@ class HomeViewModel(
           val likedVideoIds = mediaBundle[2] as Set<String>
           @Suppress("UNCHECKED_CAST")
           val savedVideoIds = mediaBundle[3] as Set<String>
+          @Suppress("UNCHECKED_CAST")
+          val repostedVideoIds = mediaBundle[4] as Set<String>
+          @Suppress("UNCHECKED_CAST")
+          val rawActiveStories = mediaBundle[5] as List<StoryPost>
+          @Suppress("UNCHECKED_CAST")
+          val notInterestedIds = mediaBundle[6] as Set<String>
 
           val videos =
             if (control.paginatedVideos.isEmpty()) {
@@ -218,7 +289,12 @@ class HomeViewModel(
               listOf(pinnedVideo) + videos
             } else {
               videos
-            }).filterNot { it.authorId in blockedIds }
+            }).filterNot { it.authorId in blockedIds || it.id in notInterestedIds }
+
+          val visibleStories =
+            rawActiveStories.filterNot {
+              it.authorId in blockedIds || (it.sourceVideoId != null && it.sourceVideoId in notInterestedIds)
+            }
 
           lastKnownForYouPoolIds = visiblePublic.mapTo(mutableSetOf()) { it.id }
 
@@ -296,6 +372,8 @@ class HomeViewModel(
               videos = filtered,
               likedVideoIds = likedVideoIds,
               savedVideoIds = savedVideoIds,
+              repostedVideoIds = repostedVideoIds,
+              activeStories = visibleStories,
               followedUserIds = followedIds,
               creatorProfiles = creatorProfilesMap.toMap(),
               currentUsername = myProfile?.username,
@@ -539,6 +617,82 @@ class HomeViewModel(
     }
   }
 
+  fun toggleRepost(
+    video: VideoPost,
+    currentlyReposted: Boolean,
+    onCompleted: ((Boolean) -> Unit)? = null,
+  ) {
+    if (isGuest) return
+    val videoId = video.id
+    if (videoId.isBlank() || videoId in _repostingVideoIds.value) return
+    val desiredReposted = !currentlyReposted
+    _repostingVideoIds.value = _repostingVideoIds.value + videoId
+    _optimisticRepostOverrides.value = _optimisticRepostOverrides.value + (videoId to desiredReposted)
+    _actionError.value = null
+
+    viewModelScope.launch {
+      try {
+        videoRepository.toggleVideoRepost(
+          userId = currentUserId,
+          video = video,
+          expectedCurrentlyReposted = currentlyReposted,
+        ).onSuccess {
+          onCompleted?.invoke(desiredReposted)
+        }.onFailure { err ->
+          _actionError.value = err.localizedMessage ?: "Unable to update repost right now."
+        }
+      } finally {
+        _optimisticRepostOverrides.value = _optimisticRepostOverrides.value - videoId
+        _repostingVideoIds.value = _repostingVideoIds.value - videoId
+      }
+    }
+  }
+
+  fun addToStory(
+    video: VideoPost,
+    actorUsername: String? = null,
+    onSuccess: () -> Unit = {},
+  ) {
+    if (isGuest) return
+    val videoId = video.id
+    if (videoId.isBlank() || videoId in _publishingStoryVideoIds.value) return
+    _publishingStoryVideoIds.value = _publishingStoryVideoIds.value + videoId
+    _actionError.value = null
+
+    viewModelScope.launch {
+      try {
+        videoRepository.publishVideoStory(
+          userId = currentUserId,
+          video = video,
+        ).onSuccess {
+          onSuccess()
+        }.onFailure { err ->
+          _actionError.value = err.localizedMessage ?: "Unable to add this video to your Story."
+        }
+      } finally {
+        _publishingStoryVideoIds.value = _publishingStoryVideoIds.value - videoId
+      }
+    }
+  }
+
+  fun markNotInterested(videoId: String) {
+    val cleanId = videoId.trim()
+    if (cleanId.isEmpty()) return
+    _localNotInterestedVideoIds.value = _localNotInterestedVideoIds.value + cleanId
+    viewModelScope.launch {
+      preferencesSource?.markVideoNotInterested(cleanId)
+    }
+  }
+
+  fun undoNotInterested(videoId: String) {
+    val cleanId = videoId.trim()
+    if (cleanId.isEmpty()) return
+    _localNotInterestedVideoIds.value = _localNotInterestedVideoIds.value - cleanId
+    viewModelScope.launch {
+      preferencesSource?.unmarkVideoNotInterested(cleanId)
+    }
+  }
+
   fun ensureDeepLinkedVideoAvailable(videoId: String) {
     if (isGuest) return
     val cleanId = videoId.trim()
@@ -556,7 +710,10 @@ class HomeViewModel(
   }
 
   suspend fun resolveVideoPlaybackMedia(video: VideoPost): ProtectedPlaybackMedia? =
-    videoRepository.resolveVideoPlaybackMedia(video).getOrNull()
+    videoRepository.resolveVideoPlaybackMedia(video, purpose = "playback").getOrNull()
+
+  suspend fun resolveVideoDownloadMedia(video: VideoPost): Result<ProtectedPlaybackMedia> =
+    videoRepository.resolveVideoPlaybackMedia(video, purpose = "download")
 
   fun openComments(videoId: String, highlightCommentId: String? = null) {
     if (isGuest) return

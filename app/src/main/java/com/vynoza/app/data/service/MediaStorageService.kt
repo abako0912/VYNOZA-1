@@ -59,6 +59,7 @@ data class ProtectedPlaybackMedia(
   val playbackUrl: String,
   val thumbnailUrl: String? = null,
   val deliveryType: String = "upload",
+  val downloadAllowed: Boolean = true,
 )
 
 sealed interface ImageUploadResult {
@@ -90,6 +91,7 @@ interface MediaStorageService {
     firebaseIdToken: String,
     videoId: String,
     installationId: String? = null,
+    purpose: String = "playback",
   ): Result<ProtectedPlaybackMedia> =
     Result.failure(IllegalStateException("Protected playback resolution unavailable."))
 
@@ -527,6 +529,7 @@ class CloudinaryMediaStorageService(
     firebaseIdToken: String,
     videoId: String,
     installationId: String?,
+    purpose: String,
   ): Result<ProtectedPlaybackMedia> {
     val cleanBase = PushDispatchClient.resolveConfiguredWorkerUrl(workerBaseUrl)?.removeSuffix("/notify")
       ?: return Result.failure(IllegalStateException("Media authorization server is not configured."))
@@ -534,7 +537,12 @@ class CloudinaryMediaStorageService(
       return Result.failure(IllegalStateException("Sign in again to play protected videos."))
     }
 
-    val bodyJson = JSONObject().apply { put("videoId", videoId.trim()) }
+    val cleanPurpose = purpose.trim().lowercase().takeIf { it == "download" } ?: "playback"
+    val bodyJson =
+      JSONObject().apply {
+        put("videoId", videoId.trim())
+        put("purpose", cleanPurpose)
+      }
     val requestBuilder =
       Request.Builder()
         .url("$cleanBase/media/playback-url")
@@ -577,6 +585,7 @@ class CloudinaryMediaStorageService(
                     playbackUrl = url,
                     thumbnailUrl = json.optString("thumbnailUrl", "").trim().takeIf { it.startsWith("https://") },
                     deliveryType = json.optString("deliveryType", "authenticated").trim(),
+                    downloadAllowed = json.optBoolean("downloadAllowed", true),
                   )
                 }
               continuation.resume(parsed)
