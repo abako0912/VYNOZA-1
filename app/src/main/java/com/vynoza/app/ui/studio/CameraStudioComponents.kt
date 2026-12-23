@@ -165,77 +165,114 @@ fun CameraEffectsCarousel(
   val carouselItems = remember { StudioEffectCatalog.carouselPresets }
   LazyRow(
     contentPadding = PaddingValues(horizontal = 16.dp),
-    horizontalArrangement = Arrangement.spacedBy(10.dp),
+    horizontalArrangement = Arrangement.spacedBy(12.dp),
     verticalAlignment = Alignment.CenterVertically,
     modifier = modifier.fillMaxWidth().testTag("camera_effects_carousel"),
   ) {
     item(key = "open_effects_gallery") {
-      Surface(
-        onClick = onOpenGallery,
-        shape = RoundedCornerShape(16.dp),
-        color = VynozaSurfaceHigh.copy(alpha = 0.90f),
-        border = BorderStroke(1.dp, VynozaPurplePrimary.copy(alpha = 0.7f)),
-        modifier = Modifier.height(48.dp).testTag("camera_open_effects_gallery"),
+      Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+        modifier =
+          Modifier
+            .widthIn(min = 50.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onOpenGallery)
+            .padding(vertical = 1.dp)
+            .testTag("camera_open_effects_gallery"),
       ) {
-        Row(
-          modifier = Modifier.padding(horizontal = 12.dp),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        Surface(
+          shape = CircleShape,
+          color = VynozaSurfaceHigh.copy(alpha = 0.88f),
+          border = BorderStroke(1.5.dp, VynozaPurplePrimary.copy(alpha = 0.8f)),
+          modifier = Modifier.size(40.dp),
         ) {
-          Icon(
-            imageVector = Icons.Rounded.AutoAwesome,
-            contentDescription = stringResource(R.string.camera_studio_effects),
-            tint = VynozaLavenderSoft,
-            modifier = Modifier.size(18.dp),
-          )
-          Text(
-            text = "All FX",
-            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-            color = VynozaLavenderSoft,
-          )
+          Box(contentAlignment = Alignment.Center) {
+            Icon(
+              imageVector = Icons.Rounded.AutoAwesome,
+              contentDescription = stringResource(R.string.camera_studio_effects),
+              tint = VynozaLavenderSoft,
+              modifier = Modifier.size(18.dp),
+            )
+          }
         }
+        Text(
+          text = "All FX",
+          style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.SemiBold),
+          color = VynozaLavenderSoft,
+          maxLines = 1,
+        )
       }
     }
 
     items(carouselItems, key = { it.id }) { preset ->
       val isSelected = preset.id == selectedEffect.id
       val accent = Color(preset.accentColorArgb)
-      Surface(
-        onClick = { onSelectEffect(preset) },
-        shape = RoundedCornerShape(16.dp),
-        color = if (isSelected) VynozaVioletContainer else VynozaObsidian.copy(alpha = 0.68f),
-        border =
-          BorderStroke(
-            width = if (isSelected) 1.5.dp else 1.dp,
-            color = if (isSelected) accent else VynozaBorderSubtle,
-          ),
-        modifier = Modifier.height(48.dp).testTag("camera_effect_chip_${preset.id}"),
+      Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+        modifier =
+          Modifier
+            .widthIn(min = 50.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable { onSelectEffect(preset) }
+            .padding(vertical = 1.dp)
+            .testTag("camera_effect_chip_${preset.id}"),
       ) {
-        Row(
-          modifier = Modifier.padding(horizontal = 10.dp),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        Box(
+          modifier =
+            Modifier
+              .size(40.dp)
+              .clip(CircleShape)
+              .background(
+                if (isSelected) Color.White.copy(alpha = 0.16f) else Color.Black.copy(alpha = 0.35f)
+              )
+              .padding(2.dp),
+          contentAlignment = Alignment.Center,
         ) {
-          Box(
-            modifier =
-              Modifier
-                .size(18.dp)
-                .clip(CircleShape)
-                .background(
-                  Brush.linearGradient(
-                    colors = listOf(accent, accent.copy(alpha = 0.45f)),
-                  )
-                ),
-          )
-          Text(
-            text = preset.name,
-            style = MaterialTheme.typography.labelMedium.copy(
-              fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-            ),
-            color = if (isSelected) Color.White else VynozaTextSecondary,
-            maxLines = 1,
-          )
+          Surface(
+            shape = CircleShape,
+            border =
+              BorderStroke(
+                width = if (isSelected) 2.dp else 1.dp,
+                color = if (isSelected) Color.White else Color.White.copy(alpha = 0.32f),
+              ),
+            color = Color.Transparent,
+            modifier = Modifier.fillMaxSize(),
+          ) {
+            Box(
+              modifier =
+                Modifier
+                  .fillMaxSize()
+                  .background(
+                    Brush.linearGradient(
+                      colors = listOf(accent, accent.copy(alpha = 0.38f), Color.Black.copy(alpha = 0.5f)),
+                    )
+                  ),
+              contentAlignment = Alignment.Center,
+            ) {
+              if (isSelected) {
+                Icon(
+                  imageVector = Icons.Rounded.Check,
+                  contentDescription = preset.name,
+                  tint = Color.White,
+                  modifier = Modifier.size(16.dp),
+                )
+              }
+            }
+          }
         }
+        Text(
+          text = preset.name,
+          style = MaterialTheme.typography.labelSmall.copy(
+            fontSize = 10.sp,
+            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+          ),
+          color = if (isSelected) Color.White else Color.White.copy(alpha = 0.78f),
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+          modifier = Modifier.widthIn(max = 64.dp),
+        )
       }
     }
   }

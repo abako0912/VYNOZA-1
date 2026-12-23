@@ -38,12 +38,14 @@ data class MusicStudioUiState(
   val isVerifyingSelection: Boolean = false,
   val selectionError: String? = null,
   val licenseDialogTrack: MusicTrack? = null,
+  val localPhoneTracks: List<MusicTrack> = emptyList(),
 ) {
   val displayedTracksState: UiState<List<MusicTrack>>
     get() =
       when (activeSection) {
         MusicDiscoverySection.FAVORITES -> UiState.Success(favoriteTracks)
         MusicDiscoverySection.RECENTLY_PLAYED -> UiState.Success(recentTracks)
+        MusicDiscoverySection.FROM_PHONE -> UiState.Success(localPhoneTracks)
         else -> tracksState
       }
 }
@@ -112,7 +114,8 @@ class MusicStudioViewModel(
         if (q.isNotEmpty()) performSearch(q)
       }
       MusicDiscoverySection.FAVORITES,
-      MusicDiscoverySection.RECENTLY_PLAYED -> Unit
+      MusicDiscoverySection.RECENTLY_PLAYED,
+      MusicDiscoverySection.FROM_PHONE -> Unit
     }
   }
 
@@ -193,7 +196,8 @@ class MusicStudioViewModel(
         if (q.isNotEmpty()) performSearch(q) else loadTrending()
       }
       MusicDiscoverySection.FAVORITES,
-      MusicDiscoverySection.RECENTLY_PLAYED -> Unit
+      MusicDiscoverySection.RECENTLY_PLAYED,
+      MusicDiscoverySection.FROM_PHONE -> Unit
     }
   }
 
@@ -429,9 +433,48 @@ class MusicStudioViewModel(
     previewController.seekTo(positionMs)
   }
 
+  fun addLocalPhoneTrack(track: MusicTrack) {
+    internalState.update { state ->
+      val updated = (listOf(track) + state.localPhoneTracks.filterNot { it.id == track.id }).take(20)
+      state.copy(
+        localPhoneTracks = updated,
+        activeSection = MusicDiscoverySection.FROM_PHONE,
+        selectionError = null,
+      )
+    }
+    openTrimmer(track)
+  }
+
+  fun reportLocalAudioError(message: String) {
+    internalState.update {
+      it.copy(
+        activeSection = MusicDiscoverySection.FROM_PHONE,
+        selectionError = message,
+      )
+    }
+  }
+
   fun confirmTrimSelection(onSoundSelected: (MusicTrimSelection) -> Unit) {
     val current = internalState.value.trimSelection ?: return
     if (internalState.value.isVerifyingSelection) return
+
+    if (current.track.source == com.vynoza.app.core.studio.MusicSource.LOCAL_DEVICE) {
+      val finalSelection =
+        current.copy(
+          startMs = current.clampedStartMs,
+          durationMs = current.clampedDurationMs,
+        )
+      previewController.pause()
+      internalState.update {
+        it.copy(
+          trimSelection = null,
+          isVerifyingSelection = false,
+          selectionError = null,
+        )
+      }
+      onSoundSelected(finalSelection)
+      return
+    }
 
     internalState.update { it.copy(isVerifyingSelection = true, selectionError = null) }
     viewModelScope.launch {

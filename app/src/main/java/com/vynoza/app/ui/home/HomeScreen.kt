@@ -489,181 +489,202 @@ fun HomeScreen(
                     color = VynozaLavenderSoft,
                   )
                 }
+              } else if (selectedTab == HomeFeedTab.DRAMA || selectedTab == HomeFeedTab.COMMUNITY) {
+                OutlinedButton(
+                  onClick = { viewModel.refreshCurrentTab() },
+                  shape = RoundedCornerShape(14.dp),
+                  border = BorderStroke(1.dp, VynozaPurplePrimary.copy(alpha = 0.7f)),
+                  modifier = Modifier.height(48.dp).testTag("home_empty_refresh_button"),
+                ) {
+                  Icon(
+                    imageVector = Icons.Rounded.Refresh,
+                    contentDescription = null,
+                    tint = VynozaLavenderSoft,
+                    modifier = Modifier.size(18.dp),
+                  )
+                  Spacer(modifier = Modifier.width(8.dp))
+                  Text(
+                    text = stringResource(R.string.retry),
+                    color = VynozaLavenderSoft,
+                  )
+                }
               }
             }
           }
         } else {
-          val pagerState = rememberPagerState(pageCount = { videos.size })
+          androidx.compose.runtime.key(selectedTab) {
+            val pagerState = rememberPagerState(pageCount = { videos.size })
 
-          LaunchedEffect(pagerState.currentPage, videos, selectedTab) {
-            val activePost = videos.getOrNull(pagerState.currentPage)
-            if (selectedTab == HomeFeedTab.FOR_YOU && activePost != null) {
-              viewModel.markVideoViewed(activePost.id)
-              viewModel.loadMoreForYouIfNeeded(
-                currentPage = pagerState.currentPage,
-                totalCount = videos.size,
-              )
-            }
-          }
-
-          // Bounded 1-ahead preload + player prewarm for fast TikTok-like swipe startup
-          LaunchedEffect(pagerState.currentPage, videos, isModalPaused) {
-            if (isModalPaused) return@LaunchedEffect
-            val nextPost = videos.getOrNull(pagerState.currentPage + 1) ?: return@LaunchedEffect
-            val directNext =
-              nextPost.playbackUrl?.trim()?.takeIf { it.isNotBlank() && nextPost.deliveryType != "authenticated" }
-            val resolvedNext =
-              directNext
-                ?: VynozaVideoCache.resolveOfflineCachedUrl(context, nextPost.id)
-                ?: runCatching { viewModel.resolveVideoPlaybackMedia(nextPost)?.playbackUrl }.getOrNull()
-            if (!resolvedNext.isNullOrBlank()) {
-              VynozaVideoCache.prefetchNextVideo(
-                context = context,
-                videoId = nextPost.id,
-                playbackUrl = resolvedNext,
-              )
-              playerPool.prewarmNext(
-                slotKey = "home_${nextPost.id}",
-                videoId = nextPost.id,
-                playbackUrl = resolvedNext,
-              )
-            }
-          }
-
-          LaunchedEffect(targetVideoId, targetCommentId, videos) {
-            if (!targetVideoId.isNullOrBlank()) {
-              val index = videos.indexOfFirst { it.id == targetVideoId }
-              if (index >= 0) {
-                pagerState.scrollToPage(index)
-                if (!targetCommentId.isNullOrBlank()) {
-                  val highlightId =
-                    targetCommentId.takeUnless {
-                      it == com.vynoza.app.push.PushDeepLinkIntents.OPEN_COMMENTS_SENTINEL
-                    }
-                  viewModel.openComments(targetVideoId, highlightId)
-                  onTargetCommentConsumed()
-                }
-                onTargetVideoConsumed()
+            LaunchedEffect(pagerState.currentPage, videos, selectedTab) {
+              val activePost = videos.getOrNull(pagerState.currentPage)
+              if (activePost != null && selectedTab != HomeFeedTab.FOLLOWING) {
+                viewModel.markVideoViewed(activePost.id)
+                viewModel.loadMoreForYouIfNeeded(
+                  currentPage = pagerState.currentPage,
+                  totalCount = videos.size,
+                )
               }
             }
-          }
 
-          LaunchedEffect(shuffleEpoch) {
-            if (shuffleEpoch > 0 && targetVideoId.isNullOrBlank() && selectedTab == HomeFeedTab.FOR_YOU) {
-              pagerState.scrollToPage(0)
+            // Bounded 1-ahead preload + player prewarm for fast TikTok-like swipe startup
+            LaunchedEffect(pagerState.currentPage, videos, isModalPaused) {
+              if (isModalPaused) return@LaunchedEffect
+              val nextPost = videos.getOrNull(pagerState.currentPage + 1) ?: return@LaunchedEffect
+              val directNext =
+                nextPost.playbackUrl?.trim()?.takeIf { it.isNotBlank() && nextPost.deliveryType != "authenticated" }
+              val resolvedNext =
+                directNext
+                  ?: VynozaVideoCache.resolveOfflineCachedUrl(context, nextPost.id)
+                  ?: runCatching { viewModel.resolveVideoPlaybackMedia(nextPost)?.playbackUrl }.getOrNull()
+              if (!resolvedNext.isNullOrBlank()) {
+                VynozaVideoCache.prefetchNextVideo(
+                  context = context,
+                  videoId = nextPost.id,
+                  playbackUrl = resolvedNext,
+                )
+                playerPool.prewarmNext(
+                  slotKey = "home_${nextPost.id}",
+                  videoId = nextPost.id,
+                  playbackUrl = resolvedNext,
+                )
+              }
             }
-          }
 
-          LaunchedEffect(selectedTab, videos.firstOrNull()?.id) {
-            if (targetVideoId.isNullOrBlank() && selectedTab == HomeFeedTab.FOR_YOU && pagerState.currentPage >= videos.size) {
-              pagerState.scrollToPage(0)
-            }
-          }
-
-          VerticalPager(
-            state = pagerState,
-            beyondViewportPageCount = 1,
-            key = { index -> videos[index].id },
-            modifier = Modifier.fillMaxSize().testTag("home_vertical_feed"),
-          ) { page ->
-            val post = videos[page]
-            val isOwnVideo = post.authorId == viewModel.actorUserId
-            val creatorProfile =
-              data.creatorProfiles[post.authorId] ?: if (isOwnVideo) data.currentUserProfile else null
-            val creatorAllowsDownload = isOwnVideo || (creatorProfile?.allowVideoDownloads ?: true)
-            val isFollowingCreator = post.authorId in data.followedUserIds
-            val isFollowInFlight = post.authorId in followingUserIds
-            val isLiked = post.id in data.likedVideoIds
-            val isLikeInFlight = post.id in likingVideoIds
-            val isSaved = post.id in data.savedVideoIds
-            val isSaveInFlight = post.id in savingVideoIds
-
-            VideoFeedCard(
-              post = post,
-              creatorProfile = creatorProfile,
-              playerPool = playerPool,
-              isActive = !isModalPaused && pagerState.currentPage == page,
-              isOwnVideo = isOwnVideo,
-              isFollowingCreator = isFollowingCreator,
-              isFollowInFlight = isFollowInFlight,
-              onToggleFollow = {
-                if (isGuest) {
-                  onRequireAuth()
-                } else {
-                  viewModel.toggleFollowCreator(
-                    video = post,
-                    currentlyFollowing = isFollowingCreator,
-                    creatorProfile = creatorProfile,
-                    actorUsername = data.currentUsername,
-                  )
-                }
-              },
-              isLiked = isLiked,
-              isLikeInFlight = isLikeInFlight,
-              onToggleLike = {
-                if (isGuest) {
-                  onRequireAuth()
-                } else {
-                  viewModel.toggleLike(
-                    video = post,
-                    currentlyLiked = isLiked,
-                    actorUsername = data.currentUsername,
-                  )
-                }
-              },
-              onDoubleTapLike = {
-                if (isGuest) {
-                  onRequireAuth()
-                } else if (!isLiked && !isLikeInFlight) {
-                  viewModel.toggleLike(
-                    video = post,
-                    currentlyLiked = false,
-                    actorUsername = data.currentUsername,
-                  )
-                }
-              },
-              onOpenComments = {
-                if (isGuest) onRequireAuth() else viewModel.openComments(post.id)
-              },
-              isSaved = isSaved,
-              isSaveInFlight = isSaveInFlight,
-              onToggleSave = {
-                if (isGuest) {
-                  onRequireAuth()
-                } else {
-                  viewModel.toggleSave(video = post, currentlySaved = isSaved)
-                }
-              },
-              onShare = {
-                if (!launchVideoShareSheet(context, post)) {
-                  viewModel.showActionError(shareUnavailableMsg)
-                }
-              },
-              onOpenCreatorProfile = {
-                if (post.authorId.isNotBlank()) {
-                  onOpenCreatorProfile(post.authorId)
-                }
-              },
-              videoDownloadEnabled = videoDownloadEnabled && creatorAllowsDownload,
-              isDownloading = post.id in downloadingVideoIds,
-              onDownloadRequest = { resolvedUrl ->
-                startVideoDownload(post, resolvedUrl, creatorAllowsDownload)
-              },
-              onOpenActionsMenu = { activeActionsVideo = post },
-              onReport =
-                if (moderationSource != null && !isOwnVideo) {
-                  {
-                    if (isGuest) {
-                      onRequireAuth()
-                    } else {
-                      reportError = null
-                      reportTargetVideo = post
-                    }
+            LaunchedEffect(targetVideoId, targetCommentId, videos) {
+              if (!targetVideoId.isNullOrBlank()) {
+                val index = videos.indexOfFirst { it.id == targetVideoId }
+                if (index >= 0) {
+                  pagerState.scrollToPage(index)
+                  if (!targetCommentId.isNullOrBlank()) {
+                    val highlightId =
+                      targetCommentId.takeUnless {
+                        it == com.vynoza.app.push.PushDeepLinkIntents.OPEN_COMMENTS_SENTINEL
+                      }
+                    viewModel.openComments(targetVideoId, highlightId)
+                    onTargetCommentConsumed()
                   }
-                } else null,
-              startFeedMuted = startFeedMuted,
-              onResolvePlaybackMedia = viewModel::resolveVideoPlaybackMedia,
-            )
+                  onTargetVideoConsumed()
+                }
+              }
+            }
+
+            LaunchedEffect(shuffleEpoch) {
+              if (shuffleEpoch > 0 && targetVideoId.isNullOrBlank() && selectedTab == HomeFeedTab.FOR_YOU) {
+                pagerState.scrollToPage(0)
+              }
+            }
+
+            LaunchedEffect(videos.size) {
+              if (targetVideoId.isNullOrBlank() && videos.isNotEmpty() && pagerState.currentPage >= videos.size) {
+                pagerState.scrollToPage(0)
+              }
+            }
+
+            VerticalPager(
+              state = pagerState,
+              beyondViewportPageCount = 1,
+              key = { index -> videos[index].id },
+              modifier = Modifier.fillMaxSize().testTag("home_vertical_feed"),
+            ) { page ->
+              val post = videos[page]
+              val isOwnVideo = post.authorId == viewModel.actorUserId
+              val creatorProfile =
+                data.creatorProfiles[post.authorId] ?: if (isOwnVideo) data.currentUserProfile else null
+              val creatorAllowsDownload = isOwnVideo || (creatorProfile?.allowVideoDownloads ?: true)
+              val isFollowingCreator = post.authorId in data.followedUserIds
+              val isFollowInFlight = post.authorId in followingUserIds
+              val isLiked = post.id in data.likedVideoIds
+              val isLikeInFlight = post.id in likingVideoIds
+              val isSaved = post.id in data.savedVideoIds
+              val isSaveInFlight = post.id in savingVideoIds
+
+              VideoFeedCard(
+                post = post,
+                creatorProfile = creatorProfile,
+                playerPool = playerPool,
+                isActive = !isModalPaused && pagerState.currentPage == page,
+                isOwnVideo = isOwnVideo,
+                isFollowingCreator = isFollowingCreator,
+                isFollowInFlight = isFollowInFlight,
+                onToggleFollow = {
+                  if (isGuest) {
+                    onRequireAuth()
+                  } else {
+                    viewModel.toggleFollowCreator(
+                      video = post,
+                      currentlyFollowing = isFollowingCreator,
+                      creatorProfile = creatorProfile,
+                      actorUsername = data.currentUsername,
+                    )
+                  }
+                },
+                isLiked = isLiked,
+                isLikeInFlight = isLikeInFlight,
+                onToggleLike = {
+                  if (isGuest) {
+                    onRequireAuth()
+                  } else {
+                    viewModel.toggleLike(
+                      video = post,
+                      currentlyLiked = isLiked,
+                      actorUsername = data.currentUsername,
+                    )
+                  }
+                },
+                onDoubleTapLike = {
+                  if (isGuest) {
+                    onRequireAuth()
+                  } else if (!isLiked && !isLikeInFlight) {
+                    viewModel.toggleLike(
+                      video = post,
+                      currentlyLiked = false,
+                      actorUsername = data.currentUsername,
+                    )
+                  }
+                },
+                onOpenComments = {
+                  if (isGuest) onRequireAuth() else viewModel.openComments(post.id)
+                },
+                isSaved = isSaved,
+                isSaveInFlight = isSaveInFlight,
+                onToggleSave = {
+                  if (isGuest) {
+                    onRequireAuth()
+                  } else {
+                    viewModel.toggleSave(video = post, currentlySaved = isSaved)
+                  }
+                },
+                onShare = {
+                  if (!launchVideoShareSheet(context, post)) {
+                    viewModel.showActionError(shareUnavailableMsg)
+                  }
+                },
+                onOpenCreatorProfile = {
+                  if (post.authorId.isNotBlank()) {
+                    onOpenCreatorProfile(post.authorId)
+                  }
+                },
+                videoDownloadEnabled = videoDownloadEnabled && creatorAllowsDownload,
+                isDownloading = post.id in downloadingVideoIds,
+                onDownloadRequest = { resolvedUrl ->
+                  startVideoDownload(post, resolvedUrl, creatorAllowsDownload)
+                },
+                onOpenActionsMenu = { activeActionsVideo = post },
+                onReport =
+                  if (moderationSource != null && !isOwnVideo) {
+                    {
+                      if (isGuest) {
+                        onRequireAuth()
+                      } else {
+                        reportError = null
+                        reportTargetVideo = post
+                      }
+                    }
+                  } else null,
+                startFeedMuted = startFeedMuted,
+                onResolvePlaybackMedia = viewModel::resolveVideoPlaybackMedia,
+              )
+            }
           }
         }
       }
@@ -700,13 +721,25 @@ fun HomeScreen(
           HomeTopNavTab(
             label = stringResource(R.string.home_tab_drama),
             selected = selectedTab == HomeFeedTab.DRAMA,
-            onClick = { viewModel.selectTab(HomeFeedTab.DRAMA) },
+            onClick = {
+              if (selectedTab == HomeFeedTab.DRAMA) {
+                viewModel.refreshCurrentTab()
+              } else {
+                viewModel.selectTab(HomeFeedTab.DRAMA)
+              }
+            },
             modifier = Modifier.testTag("home_tab_drama"),
           )
           HomeTopNavTab(
             label = stringResource(R.string.home_tab_community),
             selected = selectedTab == HomeFeedTab.COMMUNITY,
-            onClick = { viewModel.selectTab(HomeFeedTab.COMMUNITY) },
+            onClick = {
+              if (selectedTab == HomeFeedTab.COMMUNITY) {
+                viewModel.refreshCurrentTab()
+              } else {
+                viewModel.selectTab(HomeFeedTab.COMMUNITY)
+              }
+            },
             modifier = Modifier.testTag("home_tab_community"),
           )
           HomeTopNavTab(
@@ -1356,23 +1389,6 @@ private fun VideoFeedCard(
           videoId = post.id,
           sharesCount = post.sharesCount,
           onClick = onShare,
-        )
-        if (videoDownloadEnabled) {
-          FeedDownloadIndicatorBadge(
-            videoId = post.id,
-            isDownloading = isDownloading,
-            onClick = { onDownloadRequest(playbackUrl) },
-          )
-        }
-        if (onReport != null) {
-          FeedReportButton(
-            videoId = post.id,
-            onClick = onReport,
-          )
-        }
-        FeedMoreOptionsButton(
-          videoId = post.id,
-          onClick = onOpenActionsMenu,
         )
       }
     }

@@ -8,7 +8,8 @@ import java.util.UUID
 
 enum class MusicSource(val wireValue: String) {
   AUDIUS("audius"),
-  VYNOZA_LIBRARY("vynoza_library");
+  VYNOZA_LIBRARY("vynoza_library"),
+  LOCAL_DEVICE("local_device");
 
   companion object {
     fun fromWire(raw: String?): MusicSource =
@@ -18,6 +19,7 @@ enum class MusicSource(val wireValue: String) {
 
 enum class MusicDiscoverySection(val label: String) {
   VYNOZA_LIBRARY("VYNOZA"),
+  FROM_PHONE("My Phone"),
   TRENDING("Trending"),
   RECOMMENDATIONS("For You"),
   FAVORITES("Favorites"),
@@ -556,6 +558,42 @@ enum class DraftPrivacy(val firestoreValue: String, val label: String) {
   PRIVATE("private", "Only me"),
 }
 
+enum class EditorTransitionStyle(
+  val wireValue: String,
+  val label: String,
+  val description: String,
+) {
+  NONE("none", "None", "Hard cut between clips"),
+  CROSS_FADE("cross_fade", "Cross Fade", "Smooth fade transition between clips"),
+  DIP_TO_BLACK("dip_to_black", "Dip Black", "Fade briefly to black between clips");
+
+  companion object {
+    fun fromWire(raw: String?): EditorTransitionStyle =
+      entries.firstOrNull { it.wireValue.equals(raw?.trim(), ignoreCase = true) } ?: NONE
+  }
+}
+
+enum class EditorTextAlignment(val wireValue: String, val label: String) {
+  TOP("top", "Top"),
+  CENTER("center", "Center"),
+  BOTTOM("bottom", "Bottom");
+
+  companion object {
+    fun fromWire(raw: String?): EditorTextAlignment =
+      entries.firstOrNull { it.wireValue.equals(raw?.trim(), ignoreCase = true) } ?: CENTER
+  }
+}
+
+data class EditorTextOverlay(
+  val text: String = "",
+  val colorArgb: Long = 0xFFFFFFFF,
+  val position: EditorTextAlignment = EditorTextAlignment.CENTER,
+  val fontScale: Float = 1.0f,
+) {
+  val isVisible: Boolean
+    get() = text.isNotBlank()
+}
+
 data class CreateStudioDraft(
   val id: String = "draft_${UUID.randomUUID().toString().replace("-", "").take(12)}",
   val title: String = "",
@@ -565,6 +603,8 @@ data class CreateStudioDraft(
   val selectedMusic: MusicTrimSelection? = null,
   val audioMix: AudioMixSettings = AudioMixSettings(),
   val effectPresetId: String = StudioEffectCatalog.EFFECT_NONE_ID,
+  val transitionStyle: EditorTransitionStyle = EditorTransitionStyle.NONE,
+  val textOverlay: EditorTextOverlay = EditorTextOverlay(),
   val templateId: String? = null,
   val coverFrameUriString: String? = null,
   val coverTimestampMs: Long = 0L,

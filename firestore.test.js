@@ -3402,5 +3402,92 @@ test("Case-insensitive unique username reservation enforces lowercase atomic key
   await assertSucceeds(bobClaimBatch.commit());
 });
 
+test("Reusable Video Templates (/video_templates): published readable publicly, drafts & mutations owner-only, strict validation", async () => {
+  const OWNER_UID = "owner_tpl_uid";
+  const now = new Date(Date.now() - 1000);
+  const baseTemplate = (id, status, previewUrl, uploadedByUid = OWNER_UID) => ({
+    templateId: id,
+    name: "City Nights",
+    description: "Fast urban beat cut",
+    category: "trending",
+    status,
+    featured: true,
+    previewVideoUrl: previewUrl,
+    previewVideoPublicId: previewUrl ? `vynoza/templates/${id}_preview` : "",
+    coverImageUrl: "",
+    coverImagePublicId: "",
+    durationMs: 8000,
+    requiredPhotoCount: 2,
+    requiredVideoCount: 1,
+    slotsJson: "[]",
+    effectPresetId: "none",
+    transitionStyle: "cross_fade",
+    textPlaceholder: "Your Title",
+    musicTrackId: "",
+    musicTitle: "",
+    musicStreamUrl: "",
+    uploadedByUid,
+    createdAt: now,
+    updatedAt: now,
+  });
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("library_admins").doc(OWNER_UID).set({ role: "owner", active: true });
+    await ctx
+      .firestore()
+      .collection("video_templates")
+      .doc("tpl_pub_1")
+      .set(
+        baseTemplate(
+          "tpl_pub_1",
+          "published",
+          "https://res.cloudinary.com/idkq3e9l/video/upload/v1/vynoza/templates/tpl_pub_1_preview.mp4"
+        )
+      );
+    await ctx
+      .firestore()
+      .collection("video_templates")
+      .doc("tpl_draft_1")
+      .set(baseTemplate("tpl_draft_1", "draft", ""));
+  });
+
+  const guestDb = testEnv.unauthenticatedContext().firestore();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const ownerDb = testEnv.authenticatedContext(OWNER_UID, { vynozaAdmin: true }).firestore();
+
+  // Guest & signed-in non-owner can read published templates, but NOT draft templates
+  await assertSucceeds(guestDb.collection("video_templates").doc("tpl_pub_1").get());
+  await assertSucceeds(aliceDb.collection("video_templates").doc("tpl_pub_1").get());
+  await assertFails(guestDb.collection("video_templates").doc("tpl_draft_1").get());
+  await assertFails(aliceDb.collection("video_templates").doc("tpl_draft_1").get());
+
+  // Non-owner cannot list drafts or create/update/delete templates
+  const pubQuery = await assertSucceeds(
+    guestDb.collection("video_templates").where("status", "==", "published").get()
+  );
+  if (pubQuery.docs.length !== 1) throw new Error("Expected 1 published template");
+  await assertFails(
+    aliceDb.collection("video_templates").doc("tpl_evil").set(baseTemplate("tpl_evil", "draft", "", ALICE_UID))
+  );
+  await assertFails(aliceDb.collection("video_templates").doc("tpl_pub_1").delete());
+
+  // Owner can read drafts, create valid drafts, publish with valid preview URL, and cannot publish without preview URL
+  await assertSucceeds(ownerDb.collection("video_templates").doc("tpl_draft_1").get());
+  await assertFails(
+    ownerDb.collection("video_templates").doc("tpl_bad_pub").set(baseTemplate("tpl_bad_pub", "published", ""))
+  );
+  await assertSucceeds(
+    ownerDb.collection("video_templates").doc("tpl_new_1").set(
+      baseTemplate(
+        "tpl_new_1",
+        "published",
+        "https://res.cloudinary.com/idkq3e9l/video/upload/v1/vynoza/templates/tpl_new_1_preview.mp4"
+      )
+    )
+  );
+  await assertSucceeds(ownerDb.collection("video_templates").doc("tpl_new_1").delete());
+});
+
+
 
 

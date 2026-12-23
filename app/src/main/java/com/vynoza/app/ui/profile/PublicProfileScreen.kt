@@ -826,11 +826,12 @@ private fun PublicProfileHeaderCard(
   onShareProfile: () -> Unit,
 ) {
   val profile = data.profile
+  val likesCount = data.videos.sumOf { it.likesCount }
   Surface(
-    shape = RoundedCornerShape(26.dp),
+    shape = RoundedCornerShape(20.dp),
     color = VynozaSurfaceElevated,
     border = BorderStroke(1.dp, VynozaBorderSubtle),
-    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+    modifier = Modifier.fillMaxWidth().padding(bottom = 2.dp),
   ) {
     Column(
       modifier = Modifier
@@ -839,152 +840,156 @@ private fun PublicProfileHeaderCard(
           drawRect(
             brush = Brush.radialGradient(
               colors = listOf(
-                VynozaPurplePrimary.copy(alpha = 0.24f),
+                VynozaPurplePrimary.copy(alpha = 0.2f),
                 VynozaSurfaceElevated.copy(alpha = 0f),
               ),
-              center = Offset(size.width * 0.5f, 0f),
-              radius = size.maxDimension * 0.72f,
+              center = Offset(size.width * 0.2f, 0f),
+              radius = size.maxDimension * 0.65f,
             )
           )
         }
-        .padding(18.dp),
-      horizontalAlignment = Alignment.CenterHorizontally,
+        .padding(horizontal = 14.dp, vertical = 12.dp),
+      verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-      Box(
-        modifier = Modifier
-          .size(88.dp)
-          .clip(CircleShape)
-          .border(
-            width = 2.5.dp,
-            brush = Brush.linearGradient(
-              colors = listOf(VynozaPurplePrimary, VynozaRoseAccent, VynozaLavenderSoft),
-            ),
-            shape = CircleShape,
-          )
-          .padding(4.dp),
-        contentAlignment = Alignment.Center,
-      ) {
-        VynozaCreatorAvatar(
-          displayName = profile.displayName,
-          avatarUrl = profile.avatarUrl,
-          size = 78.dp,
-          modifier = Modifier.testTag("public_profile_avatar"),
-        )
-      }
-      Spacer(modifier = Modifier.height(12.dp))
-      Text(
-        text = profile.displayName,
-        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-        color = MaterialTheme.colorScheme.onSurface,
-        modifier = Modifier.testTag("public_profile_display_name"),
-      )
       Row(
+        modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
       ) {
-        Text(
-          text = "@${profile.username}",
-          style = MaterialTheme.typography.bodyMedium,
-          color = VynozaLavenderSoft,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-          modifier = Modifier.weight(1f, fill = false).testTag("public_profile_username"),
-        )
-        if (profile.verifiedOwner) {
-          VynozaVerifiedBadge(
-            size = 16.dp,
-            testTag = "public_profile_verified_badge",
+        Box(
+          modifier = Modifier
+            .size(64.dp)
+            .clip(CircleShape)
+            .border(
+              width = 2.dp,
+              brush = Brush.linearGradient(
+                colors = listOf(VynozaPurplePrimary, VynozaRoseAccent, VynozaLavenderSoft),
+              ),
+              shape = CircleShape,
+            )
+            .padding(3.dp),
+          contentAlignment = Alignment.Center,
+        ) {
+          VynozaCreatorAvatar(
+            displayName = profile.displayName,
+            avatarUrl = profile.avatarUrl,
+            size = 56.dp,
+            modifier = Modifier.testTag("public_profile_avatar"),
           )
         }
-      }
-      val bioText = profile.bio.takeIf { it.isNotBlank() }
-      if (bioText != null) {
-        Spacer(modifier = Modifier.height(8.dp))
-        Text(
-          text = bioText,
-          style = MaterialTheme.typography.bodyMedium,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-          textAlign = TextAlign.Center,
-          modifier = Modifier.testTag("public_profile_bio"),
-        )
-      }
 
-      Spacer(modifier = Modifier.height(16.dp))
+        Column(
+          modifier = Modifier.weight(1f),
+          verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+          ) {
+            Text(
+              text = profile.displayName,
+              style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+              color = MaterialTheme.colorScheme.onSurface,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.weight(1f, fill = false).testTag("public_profile_display_name"),
+            )
+            if (profile.verifiedOwner) {
+              VynozaVerifiedBadge(
+                size = 15.dp,
+                testTag = "public_profile_verified_badge",
+              )
+            }
+          }
+          Text(
+            text = "@${profile.username}",
+            style = MaterialTheme.typography.bodySmall,
+            color = VynozaLavenderSoft,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.testTag("public_profile_username"),
+          )
+          val bioText = profile.bio.takeIf { it.isNotBlank() }
+          if (bioText != null) {
+            Text(
+              text = bioText,
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              maxLines = 2,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.testTag("public_profile_bio"),
+            )
+          }
+        }
+      }
 
       Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceEvenly,
+        verticalAlignment = Alignment.CenterVertically,
       ) {
         val followersClickable = data.isOwnProfile || profile.showFollowersList
         val followingClickable = data.isOwnProfile || profile.showFollowingList
-        Box(
-          modifier = Modifier
-            .clip(RoundedCornerShape(14.dp))
-            .clickable(enabled = followersClickable, onClick = onOpenFollowers)
-            .padding(horizontal = 4.dp, vertical = 2.dp),
-        ) {
-          VynozaStatPill(
-            count = data.followersCount,
-            label = stringResource(R.string.profile_followers),
-            modifier = Modifier.testTag("public_profile_followers_count"),
-          )
-        }
-        Box(
-          modifier = Modifier
-            .clip(RoundedCornerShape(14.dp))
-            .clickable(enabled = followingClickable, onClick = onOpenFollowing)
-            .padding(horizontal = 4.dp, vertical = 2.dp),
-        ) {
-          VynozaStatPill(
-            count = profile.followingCount,
-            label = stringResource(R.string.profile_following),
-            modifier = Modifier.testTag("public_profile_following_count"),
-          )
-        }
-        VynozaStatPill(
-          count = data.publicVideosCount,
-          label = stringResource(R.string.profile_videos),
-          modifier = Modifier.testTag("public_profile_videos_count"),
+        CompactPublicProfileStat(
+          count = data.followersCount,
+          label = stringResource(R.string.profile_followers),
+          onClick = if (followersClickable) onOpenFollowers else null,
+          modifier = Modifier.weight(1f).testTag("public_profile_followers_count"),
+        )
+        CompactPublicProfileStat(
+          count = profile.followingCount,
+          label = stringResource(R.string.profile_following),
+          onClick = if (followingClickable) onOpenFollowing else null,
+          modifier = Modifier.weight(1f).testTag("public_profile_following_count"),
+        )
+        CompactPublicProfileStat(
+          count = likesCount,
+          label = stringResource(R.string.profile_likes),
+          onClick = null,
+          modifier = Modifier.weight(1f).testTag("public_profile_likes_count"),
         )
       }
 
-      Spacer(modifier = Modifier.height(16.dp))
-
-      if (!data.isOwnProfile) {
-        Row(
-          modifier = Modifier.fillMaxWidth(),
-          horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        if (!data.isOwnProfile) {
           if (data.isFollowing) {
             OutlinedButton(
               onClick = onToggleFollow,
               enabled = !isFollowInFlight,
-              shape = RoundedCornerShape(14.dp),
+              shape = RoundedCornerShape(12.dp),
               border = BorderStroke(1.dp, VynozaPurplePrimary),
+              contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
               modifier = Modifier.weight(1f).height(48.dp).testTag("public_profile_follow_button"),
             ) {
               Text(
                 text = stringResource(R.string.following_state),
                 color = VynozaLavenderSoft,
+                maxLines = 1,
               )
             }
           } else {
             Button(
               onClick = onToggleFollow,
               enabled = !isFollowInFlight,
-              shape = RoundedCornerShape(14.dp),
+              shape = RoundedCornerShape(12.dp),
               colors = ButtonDefaults.buttonColors(containerColor = VynozaPurplePrimary),
+              contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
               modifier = Modifier.weight(1f).height(48.dp).testTag("public_profile_follow_button"),
             ) {
-              Text(text = stringResource(R.string.follow))
+              Text(text = stringResource(R.string.follow), maxLines = 1)
             }
           }
 
           OutlinedButton(
             onClick = onMessageClick,
             enabled = !isOpeningChat,
-            shape = RoundedCornerShape(14.dp),
+            shape = RoundedCornerShape(12.dp),
             border = BorderStroke(1.dp, VynozaPurplePrimary.copy(alpha = 0.7f)),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
             modifier = Modifier.weight(1f).height(48.dp).testTag("public_profile_message_button"),
           ) {
             if (isOpeningChat) {
@@ -997,42 +1002,86 @@ private fun PublicProfileHeaderCard(
               Icon(
                 imageVector = Icons.AutoMirrored.Rounded.Chat,
                 contentDescription = null,
-                modifier = Modifier.size(18.dp),
+                modifier = Modifier.size(16.dp),
                 tint = VynozaLavenderSoft,
               )
               Spacer(modifier = Modifier.size(6.dp))
               Text(
                 text = stringResource(R.string.public_profile_message_action),
                 color = VynozaLavenderSoft,
+                maxLines = 1,
               )
             }
           }
-        }
-        Spacer(modifier = Modifier.height(8.dp))
-      }
 
-      OutlinedButton(
-        onClick = onShareProfile,
-        shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(1.dp, VynozaBorderSubtle),
-        modifier =
-          Modifier
-            .fillMaxWidth()
-            .height(48.dp)
-            .testTag("public_profile_share_action"),
-      ) {
-        Icon(
-          imageVector = Icons.Rounded.Share,
-          contentDescription = null,
-          modifier = Modifier.size(18.dp),
-          tint = VynozaLavenderSoft,
-        )
-        Spacer(modifier = Modifier.size(6.dp))
-        Text(
-          text = stringResource(R.string.share_label),
-          color = MaterialTheme.colorScheme.onSurface,
-        )
+          OutlinedButton(
+            onClick = onShareProfile,
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(1.dp, VynozaBorderSubtle),
+            contentPadding = PaddingValues(0.dp),
+            modifier = Modifier.size(48.dp).testTag("public_profile_share_action"),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.Share,
+              contentDescription = stringResource(R.string.share_label),
+              modifier = Modifier.size(18.dp),
+              tint = VynozaLavenderSoft,
+            )
+          }
+        } else {
+          OutlinedButton(
+            onClick = onShareProfile,
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(1.dp, VynozaBorderSubtle),
+            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("public_profile_share_action"),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.Share,
+              contentDescription = null,
+              modifier = Modifier.size(18.dp),
+              tint = VynozaLavenderSoft,
+            )
+            Spacer(modifier = Modifier.size(6.dp))
+            Text(
+              text = stringResource(R.string.share_label),
+              color = MaterialTheme.colorScheme.onSurface,
+            )
+          }
+        }
       }
     }
+  }
+}
+
+@Composable
+private fun CompactPublicProfileStat(
+  count: Long,
+  label: String,
+  onClick: (() -> Unit)?,
+  modifier: Modifier = Modifier,
+) {
+  val clickableModifier =
+    if (onClick != null) {
+      Modifier.clip(RoundedCornerShape(10.dp)).clickable(onClick = onClick)
+    } else {
+      Modifier
+    }
+  Column(
+    modifier = modifier.then(clickableModifier).padding(vertical = 6.dp, horizontal = 4.dp),
+    horizontalAlignment = Alignment.CenterHorizontally,
+    verticalArrangement = Arrangement.spacedBy(1.dp),
+  ) {
+    Text(
+      text = count.toString(),
+      style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+      color = MaterialTheme.colorScheme.onSurface,
+      maxLines = 1,
+    )
+    Text(
+      text = label,
+      style = MaterialTheme.typography.labelSmall,
+      color = MaterialTheme.colorScheme.onSurfaceVariant,
+      maxLines = 1,
+    )
   }
 }

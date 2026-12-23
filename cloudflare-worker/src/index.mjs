@@ -3609,6 +3609,392 @@ async function handleMusicAdminDelete(request, env, projectId, databaseId, actor
   });
 }
 
+// ---------------------------------------------------------------------------
+// Owner-Only Reusable Video Templates Manager Endpoints
+// ---------------------------------------------------------------------------
+
+const ALLOWED_TEMPLATE_CATEGORIES = new Set([
+  "for_you",
+  "trending",
+  "photo_beat",
+  "memories",
+  "love",
+  "travel",
+  "birthday",
+  "friends",
+  "more",
+]);
+const ALLOWED_TEMPLATE_STATUSES = new Set(["draft", "published", "unpublished"]);
+const ALLOWED_TEMPLATE_TRANSITIONS = new Set(["none", "cross_fade", "dip_to_black"]);
+const TEMPLATE_VIDEO_FORMATS = "mp4,mov,webm";
+const TEMPLATE_IMAGE_FORMATS = "jpg,jpeg,png,webp";
+
+function readBooleanField(doc, fieldName) {
+  return doc?.fields?.[fieldName]?.booleanValue === true;
+}
+
+function isValidCloudinaryTemplateUrl(urlString, cloudName, resourceType, expectedPublicId) {
+  if (!urlString) return true;
+  if (typeof urlString !== "string" || urlString.length > 600) return false;
+  if (!cloudName || !expectedPublicId) return false;
+  const escapedCloud = cloudName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const escapedId = expectedPublicId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const pattern = new RegExp(
+    `^https://res\\.cloudinary\\.com/${escapedCloud}/${resourceType}/upload/(.*/)?${escapedId}(\\.[a-z0-9]+)?$`,
+    "i"
+  );
+  return pattern.test(urlString);
+}
+
+function serializeTemplateDoc(doc) {
+  const docId = doc?.name ? doc.name.split("/").pop() : "";
+  const createdMs = Date.parse(doc?.fields?.createdAt?.timestampValue || "") || 0;
+  const updatedMs = Date.parse(doc?.fields?.updatedAt?.timestampValue || "") || 0;
+  return {
+    templateId: readStringField(doc, "templateId") || docId,
+    name: readStringField(doc, "name") || "",
+    description: readStringField(doc, "description") || "",
+    category: readStringField(doc, "category") || "for_you",
+    status: readStringField(doc, "status") || "draft",
+    featured: readBooleanField(doc, "featured"),
+    previewVideoUrl: readStringField(doc, "previewVideoUrl") || "",
+    previewVideoPublicId: readStringField(doc, "previewVideoPublicId") || "",
+    coverImageUrl: readStringField(doc, "coverImageUrl") || "",
+    coverImagePublicId: readStringField(doc, "coverImagePublicId") || "",
+    durationMs: readIntegerField(doc, "durationMs") || 5000,
+    requiredPhotoCount: readIntegerField(doc, "requiredPhotoCount") || 0,
+    requiredVideoCount: readIntegerField(doc, "requiredVideoCount") || 0,
+    slotsJson: readStringField(doc, "slotsJson") || "[]",
+    effectPresetId: readStringField(doc, "effectPresetId") || "none",
+    transitionStyle: readStringField(doc, "transitionStyle") || "none",
+    textPlaceholder: readStringField(doc, "textPlaceholder") || "",
+    musicTrackId: readStringField(doc, "musicTrackId") || "",
+    musicTitle: readStringField(doc, "musicTitle") || "",
+    musicStreamUrl: readStringField(doc, "musicStreamUrl") || "",
+    uploadedByUid: readStringField(doc, "uploadedByUid") || "",
+    createdAtMs: createdMs,
+    updatedAtMs: updatedMs,
+  };
+}
+
+async function handleTemplateAdminStatus(request, env, projectId, databaseId, actor, fetchImpl, nowMs) {
+  const ctx = await requireVerifiedSessionAndOwner(
+    request,
+    env,
+    projectId,
+    databaseId,
+    actor,
+    fetchImpl,
+    nowMs,
+    true
+  );
+  if (ctx.errorResponse) return ctx.errorResponse;
+  const { cloudName, configured: cloudinaryConfigured } = resolveCloudinaryConfig(env);
+  return jsonResponse(200, {
+    ok: true,
+    authorized: true,
+    cloudName,
+    cloudinaryConfigured,
+  });
+}
+
+async function handleTemplateAdminUploadSignature(request, env, projectId, databaseId, actor, fetchImpl, nowMs) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse(400, { error: "Malformed JSON body" });
+  }
+  const templateId = typeof body?.templateId === "string" ? body.templateId.trim() : "";
+  const assetKind = typeof body?.assetKind === "string" ? body.assetKind.trim().toLowerCase() : "";
+  if (!ID_REGEX.test(templateId)) {
+    return jsonResponse(400, { error: "Invalid templateId" });
+  }
+  if (assetKind !== "preview" && assetKind !== "cover") {
+    return jsonResponse(400, { error: "assetKind must be 'preview' or 'cover'" });
+  }
+
+  const ctx = await requireVerifiedSessionAndOwner(
+    request,
+    env,
+    projectId,
+    databaseId,
+    actor,
+    fetchImpl,
+    nowMs,
+    true
+  );
+  if (ctx.errorResponse) return ctx.errorResponse;
+
+  const { cloudName, apiKey, apiSecret, configured: cloudinaryConfigured } = resolveCloudinaryConfig(env);
+  if (!cloudinaryConfigured) {
+    return jsonResponse(503, {
+      error: "Cloudinary API credentials are not configured on the Worker.",
+      code: "cloudinary_credentials_not_configured",
+    });
+  }
+
+  const isVideo = assetKind === "preview";
+  const folder = "vynoza/templates";
+  const publicId = `${templateId}_${assetKind}`;
+  const overwrite = "true";
+  const resourceType = isVideo ? "video" : "image";
+  const allowedFormats = isVideo ? TEMPLATE_VIDEO_FORMATS : TEMPLATE_IMAGE_FORMATS;
+  const timestamp = String(Math.floor(nowMs / 1000));
+  const signature = await buildCloudinaryUploadSignature(
+    {
+      allowed_formats: allowedFormats,
+      folder,
+      overwrite,
+      public_id: publicId,
+      timestamp,
+    },
+    apiSecret
+  );
+
+  return jsonResponse(200, {
+    signed: true,
+    cloudName,
+    apiKey,
+    timestamp,
+    signature,
+    folder,
+    publicId,
+    fullPublicId: `${folder}/${publicId}`,
+    overwrite,
+    allowedFormats,
+    resourceType,
+    uploadEndpoint: `https://api.cloudinary.com/v1_1/${encodeURIComponent(cloudName)}/${resourceType}/upload`,
+  });
+}
+
+async function handleTemplateAdminList(request, env, projectId, databaseId, actor, fetchImpl, nowMs) {
+  const ctx = await requireVerifiedSessionAndOwner(
+    request,
+    env,
+    projectId,
+    databaseId,
+    actor,
+    fetchImpl,
+    nowMs,
+    true
+  );
+  if (ctx.errorResponse) return ctx.errorResponse;
+
+  const docs = await firestoreListDocs(
+    projectId,
+    databaseId,
+    "video_templates",
+    ctx.accessToken,
+    fetchImpl
+  );
+  const templates = docs
+    .map(serializeTemplateDoc)
+    .sort((a, b) => (b.updatedAtMs - a.updatedAtMs) || a.name.localeCompare(b.name));
+  return jsonResponse(200, { ok: true, templates });
+}
+
+async function handleTemplateAdminSave(request, env, projectId, databaseId, actor, fetchImpl, nowMs) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse(400, { error: "Malformed JSON body" });
+  }
+
+  const ctx = await requireVerifiedSessionAndOwner(
+    request,
+    env,
+    projectId,
+    databaseId,
+    actor,
+    fetchImpl,
+    nowMs,
+    true
+  );
+  if (ctx.errorResponse) return ctx.errorResponse;
+
+  const { cloudName } = resolveCloudinaryConfig(env);
+  const templateId = typeof body?.templateId === "string" ? body.templateId.trim() : "";
+  const name = typeof body?.name === "string" ? body.name.trim() : "";
+  const description = typeof body?.description === "string" ? body.description.trim().slice(0, 400) : "";
+  const category = typeof body?.category === "string" ? body.category.trim().toLowerCase() : "for_you";
+  const status = typeof body?.status === "string" ? body.status.trim().toLowerCase() : "draft";
+  const featured = body?.featured === true;
+  const previewVideoUrl = typeof body?.previewVideoUrl === "string" ? body.previewVideoUrl.trim() : "";
+  const previewVideoPublicId = typeof body?.previewVideoPublicId === "string" ? body.previewVideoPublicId.trim() : "";
+  const coverImageUrl = typeof body?.coverImageUrl === "string" ? body.coverImageUrl.trim() : "";
+  const coverImagePublicId = typeof body?.coverImagePublicId === "string" ? body.coverImagePublicId.trim() : "";
+  const durationMs = Number(body?.durationMs ?? 5000);
+  const requiredPhotoCount = Number(body?.requiredPhotoCount ?? 0);
+  const requiredVideoCount = Number(body?.requiredVideoCount ?? 0);
+  const slotsJson = typeof body?.slotsJson === "string" ? body.slotsJson.trim() : "[]";
+  const effectPresetId = typeof body?.effectPresetId === "string" ? body.effectPresetId.trim().slice(0, 50) : "none";
+  const transitionStyle = typeof body?.transitionStyle === "string" ? body.transitionStyle.trim().toLowerCase() : "none";
+  const textPlaceholder = typeof body?.textPlaceholder === "string" ? body.textPlaceholder.trim().slice(0, 120) : "";
+  const musicTrackId = typeof body?.musicTrackId === "string" ? body.musicTrackId.trim().slice(0, 120) : "";
+  const musicTitle = typeof body?.musicTitle === "string" ? body.musicTitle.trim().slice(0, 120) : "";
+  const musicStreamUrl = typeof body?.musicStreamUrl === "string" ? body.musicStreamUrl.trim().slice(0, 600) : "";
+
+  if (!ID_REGEX.test(templateId)) return jsonResponse(400, { error: "Invalid templateId" });
+  if (name.length < 1 || name.length > 80) return jsonResponse(400, { error: "Template name must be 1 to 80 characters" });
+  if (!ALLOWED_TEMPLATE_CATEGORIES.has(category)) return jsonResponse(400, { error: "Invalid template category" });
+  if (!ALLOWED_TEMPLATE_STATUSES.has(status)) return jsonResponse(400, { error: "Invalid template status" });
+  if (!ALLOWED_TEMPLATE_TRANSITIONS.has(transitionStyle)) return jsonResponse(400, { error: "Invalid transition style" });
+  if (!Number.isInteger(durationMs) || durationMs < 1000 || durationMs > 120000) {
+    return jsonResponse(400, { error: "Duration must be between 1000 and 120000 ms" });
+  }
+  if (!Number.isInteger(requiredPhotoCount) || requiredPhotoCount < 0 || requiredPhotoCount > 20) {
+    return jsonResponse(400, { error: "requiredPhotoCount must be between 0 and 20" });
+  }
+  if (!Number.isInteger(requiredVideoCount) || requiredVideoCount < 0 || requiredVideoCount > 20) {
+    return jsonResponse(400, { error: "requiredVideoCount must be between 0 and 20" });
+  }
+  if (slotsJson.length > 4000) {
+    return jsonResponse(400, { error: "slotsJson exceeds 4000 characters" });
+  }
+  try {
+    const parsedSlots = JSON.parse(slotsJson);
+    if (!Array.isArray(parsedSlots)) return jsonResponse(400, { error: "slotsJson must be a JSON array" });
+  } catch {
+    return jsonResponse(400, { error: "slotsJson must be valid JSON" });
+  }
+
+  const expectedPreviewId = `vynoza/templates/${templateId}_preview`;
+  const expectedCoverId = `vynoza/templates/${templateId}_cover`;
+  if (previewVideoPublicId && previewVideoPublicId !== expectedPreviewId) {
+    return jsonResponse(400, { error: "Invalid previewVideoPublicId" });
+  }
+  if (coverImagePublicId && coverImagePublicId !== expectedCoverId) {
+    return jsonResponse(400, { error: "Invalid coverImagePublicId" });
+  }
+  if (!isValidCloudinaryTemplateUrl(previewVideoUrl, cloudName, "video", expectedPreviewId)) {
+    return jsonResponse(400, { error: "Invalid Cloudinary preview video URL" });
+  }
+  if (!isValidCloudinaryTemplateUrl(coverImageUrl, cloudName, "image", expectedCoverId)) {
+    return jsonResponse(400, { error: "Invalid Cloudinary cover image URL" });
+  }
+  if (status === "published" && !previewVideoUrl) {
+    return jsonResponse(400, { error: "A real preview MP4 video URL is required to publish a template" });
+  }
+  if (musicStreamUrl && !musicStreamUrl.startsWith("https://")) {
+    return jsonResponse(400, { error: "Music stream URL must use HTTPS" });
+  }
+
+  const docPath = `video_templates/${templateId}`;
+  const existingDoc = await firestoreGetDoc(projectId, databaseId, docPath, ctx.accessToken, fetchImpl);
+  if (existingDoc) {
+    const existingOwner = readStringField(existingDoc, "uploadedByUid");
+    if (existingOwner && existingOwner !== actor.uid) {
+      return jsonResponse(403, { error: "You do not have permission to edit another owner's template." });
+    }
+  }
+
+  const nowIso = new Date(nowMs).toISOString();
+  const createdAtIso = existingDoc?.fields?.createdAt?.timestampValue || nowIso;
+  const fields = {
+    templateId: { stringValue: templateId },
+    name: { stringValue: name },
+    description: { stringValue: description },
+    category: { stringValue: category },
+    status: { stringValue: status },
+    featured: { booleanValue: featured },
+    previewVideoUrl: { stringValue: previewVideoUrl },
+    previewVideoPublicId: { stringValue: previewVideoUrl ? expectedPreviewId : "" },
+    coverImageUrl: { stringValue: coverImageUrl },
+    coverImagePublicId: { stringValue: coverImageUrl ? expectedCoverId : "" },
+    durationMs: { integerValue: String(durationMs) },
+    requiredPhotoCount: { integerValue: String(requiredPhotoCount) },
+    requiredVideoCount: { integerValue: String(requiredVideoCount) },
+    slotsJson: { stringValue: slotsJson },
+    effectPresetId: { stringValue: effectPresetId || "none" },
+    transitionStyle: { stringValue: transitionStyle },
+    textPlaceholder: { stringValue: textPlaceholder },
+    musicTrackId: { stringValue: musicTrackId },
+    musicTitle: { stringValue: musicTitle },
+    musicStreamUrl: { stringValue: musicStreamUrl },
+    uploadedByUid: { stringValue: actor.uid },
+    createdAt: { timestampValue: createdAtIso },
+    updatedAt: { timestampValue: nowIso },
+  };
+  const savedDoc = await firestorePatchDoc(
+    projectId,
+    databaseId,
+    docPath,
+    fields,
+    Object.keys(fields),
+    ctx.accessToken,
+    fetchImpl
+  );
+  return jsonResponse(200, { ok: true, template: serializeTemplateDoc(savedDoc) });
+}
+
+async function handleTemplateAdminDelete(request, env, projectId, databaseId, actor, fetchImpl, nowMs) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return jsonResponse(400, { error: "Malformed JSON body" });
+  }
+  const templateId = typeof body?.templateId === "string" ? body.templateId.trim() : "";
+  if (!ID_REGEX.test(templateId)) return jsonResponse(400, { error: "Invalid templateId" });
+
+  const ctx = await requireVerifiedSessionAndOwner(
+    request,
+    env,
+    projectId,
+    databaseId,
+    actor,
+    fetchImpl,
+    nowMs,
+    true
+  );
+  if (ctx.errorResponse) return ctx.errorResponse;
+
+  const docPath = `video_templates/${templateId}`;
+  const existingDoc = await firestoreGetDoc(projectId, databaseId, docPath, ctx.accessToken, fetchImpl);
+  if (!existingDoc) {
+    return jsonResponse(404, { error: "Template not found" });
+  }
+  const existingOwner = readStringField(existingDoc, "uploadedByUid");
+  if (existingOwner && existingOwner !== actor.uid) {
+    return jsonResponse(403, { error: "You do not have permission to delete another owner's template." });
+  }
+
+  const { cloudName, apiKey, apiSecret, configured: cloudinaryConfigured } = resolveCloudinaryConfig(env);
+  const assetsToDestroy = [
+    { publicId: readStringField(existingDoc, "previewVideoPublicId"), resourceType: "video" },
+    { publicId: readStringField(existingDoc, "coverImagePublicId"), resourceType: "image" },
+  ].filter((a) => a.publicId && a.publicId.startsWith("vynoza/templates/"));
+
+  if (assetsToDestroy.length > 0 && cloudinaryConfigured) {
+    for (const asset of assetsToDestroy) {
+      const timestamp = String(Math.floor(nowMs / 1000));
+      const signature = await buildCloudinaryUploadSignature(
+        { public_id: asset.publicId, timestamp },
+        apiSecret
+      );
+      const form = new URLSearchParams({
+        public_id: asset.publicId,
+        timestamp,
+        api_key: apiKey,
+        signature,
+      });
+      await fetchImpl(
+        `https://api.cloudinary.com/v1_1/${encodeURIComponent(cloudName)}/${asset.resourceType}/destroy`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: form.toString(),
+        }
+      );
+    }
+  }
+
+  await firestoreDeleteDoc(projectId, databaseId, docPath, ctx.accessToken, fetchImpl);
+  return jsonResponse(200, { ok: true, deleted: true, templateId });
+}
+
 export async function handleRequest(request, env, dependencies = {}) {
   const route = new URL(request.url).pathname;
   try {
@@ -5958,6 +6344,11 @@ async function dispatchRequest(request, env, dependencies = {}) {
     "/messages/request/respond",
     "/messages/receipt",
     "/username/check",
+    "/templates/admin/status",
+    "/templates/admin/upload-signature",
+    "/templates/admin/list",
+    "/templates/admin/save",
+    "/templates/admin/delete",
   ]);
   if (!allowedRoutes.has(url.pathname)) {
     return jsonResponse(404, { error: "Not found" });
@@ -6022,6 +6413,21 @@ async function dispatchRequest(request, env, dependencies = {}) {
   }
   if (url.pathname === "/music/admin/delete") {
     return handleMusicAdminDelete(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
+  }
+  if (url.pathname === "/templates/admin/status") {
+    return handleTemplateAdminStatus(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
+  }
+  if (url.pathname === "/templates/admin/upload-signature") {
+    return handleTemplateAdminUploadSignature(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
+  }
+  if (url.pathname === "/templates/admin/list") {
+    return handleTemplateAdminList(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
+  }
+  if (url.pathname === "/templates/admin/save") {
+    return handleTemplateAdminSave(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
+  }
+  if (url.pathname === "/templates/admin/delete") {
+    return handleTemplateAdminDelete(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);
   }
   if (url.pathname === "/admin/users/list") {
     return handleAdminUsersList(request, env, projectId, databaseId, authResult.actor, fetchImpl, nowMs);

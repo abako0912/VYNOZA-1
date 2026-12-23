@@ -78,7 +78,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
@@ -131,8 +133,10 @@ fun CameraStudioRoute(
   onClose: () -> Unit,
   onCaptureCompleted: (CameraCaptureOutput) -> Unit,
   onOpenDraft: (CreateStudioDraft) -> Unit = {},
+  onOpenCreateHub: () -> Unit = {},
   userId: String? = null,
   vynozaMusicSource: VynozaMusicSource? = null,
+  initialCaptureMode: CaptureMode = CaptureMode.VIDEO,
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
@@ -146,6 +150,9 @@ fun CameraStudioRoute(
       cameraController = cameraController,
       soundPreviewController = soundPreviewController,
     )
+  }
+  LaunchedEffect(initialCaptureMode, cameraViewModel) {
+    cameraViewModel.selectCaptureMode(initialCaptureMode)
   }
   val resolvedVynozaMusic = remember(context, vynozaMusicSource) {
     vynozaMusicSource ?: VynozaMusicRepository(context)
@@ -171,6 +178,7 @@ fun CameraStudioRoute(
     onCaptureCompleted = onCaptureCompleted,
     savedDrafts = savedDrafts,
     onOpenDraft = onOpenDraft,
+    onOpenCreateHub = onOpenCreateHub,
     onDeleteDraft = { draftId -> scope.launch { localStore.deleteDraft(draftId) } },
     musicStudioContent = { onBack, onSelected ->
       MusicStudioScreen(
@@ -191,6 +199,7 @@ fun CameraStudioScreen(
   musicStudioContent: @Composable (onBack: () -> Unit, onSelected: (com.vynoza.app.core.studio.MusicTrimSelection) -> Unit) -> Unit = { _, _ -> },
   savedDrafts: List<CreateStudioDraft> = emptyList(),
   onOpenDraft: (CreateStudioDraft) -> Unit = {},
+  onOpenCreateHub: () -> Unit = {},
   onDeleteDraft: (String) -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
@@ -284,10 +293,10 @@ fun CameraStudioScreen(
     modifier =
       modifier
         .fillMaxSize()
-        .background(VynozaObsidian)
+        .background(Color.Black)
         .testTag("camera_studio_screen"),
   ) {
-    // Viewport Canvas
+    // Full-screen Vertical Viewport Canvas
     Box(
       modifier = Modifier.fillMaxSize(),
       contentAlignment = Alignment.Center,
@@ -303,19 +312,25 @@ fun CameraStudioScreen(
           onCycleAlignment = viewModel::cycleTextAlignment,
           onFontScaleChange = viewModel::updateTextFontScale,
           onCreateTextCard = { viewModel.submitTextStory(context) },
-          modifier =
-            Modifier
-              .widthIn(max = 620.dp)
-              .aspectRatio(9f / 16f, matchHeightConstraintsFirst = true)
-              .clip(RoundedCornerShape(24.dp)),
+          modifier = Modifier.fillMaxSize(),
         )
       } else if (uiState.hasCameraPermission) {
-        Box(
-          modifier =
+        val isFullBleedLayout =
+          uiState.layoutOption == com.vynoza.app.core.studio.CameraLayoutOption.PORTRAIT_9_16 ||
+            uiState.layoutOption == com.vynoza.app.core.studio.CameraLayoutOption.GRID_9_16 ||
+            uiState.layoutOption == com.vynoza.app.core.studio.CameraLayoutOption.SPLIT_DUAL
+        val viewportModifier =
+          if (isFullBleedLayout) {
+            Modifier.fillMaxSize()
+          } else {
             Modifier
               .widthIn(max = 620.dp)
               .aspectRatio(uiState.layoutOption.aspectRatio, matchHeightConstraintsFirst = true)
-              .clip(RoundedCornerShape(24.dp))
+              .clip(RoundedCornerShape(18.dp))
+          }
+        Box(
+          modifier =
+            viewportModifier
               .background(Color.Black)
               .testTag("camera_preview_viewport"),
         ) {
@@ -356,6 +371,34 @@ fun CameraStudioScreen(
       }
     }
 
+    // Subtle edge scrims keep white TikTok-style camera controls crisp over bright scenes
+    if (uiState.captureMode != CaptureMode.TEXT && uiState.hasCameraPermission) {
+      Box(
+        modifier =
+          Modifier
+            .align(Alignment.TopCenter)
+            .fillMaxWidth()
+            .height(148.dp)
+            .background(
+              Brush.verticalGradient(
+                colors = listOf(Color.Black.copy(alpha = 0.56f), Color.Transparent),
+              )
+            ),
+      )
+      Box(
+        modifier =
+          Modifier
+            .align(Alignment.BottomCenter)
+            .fillMaxWidth()
+            .height(310.dp)
+            .background(
+              Brush.verticalGradient(
+                colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.72f), Color.Black.copy(alpha = 0.96f)),
+              )
+            ),
+      )
+    }
+
     // Safe-area foreground Column (Top Bar + Middle Rail + Bottom Dock) prevents overlaps on any screen height
     Column(
       modifier =
@@ -367,10 +410,10 @@ fun CameraStudioScreen(
           .navigationBarsPadding(),
       horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-      // Top Control Bar
+      // Top Control Bar: Close (left) • Add Sound (center) • Switch Camera (right)
       Column(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
       ) {
         Row(
           modifier = Modifier.fillMaxWidth(),
@@ -382,7 +425,7 @@ fun CameraStudioScreen(
               if (uiState.isRecording) viewModel.stopRecording() else onClose()
             },
             shape = CircleShape,
-            color = VynozaObsidian.copy(alpha = 0.62f),
+            color = Color.Black.copy(alpha = 0.36f),
             modifier = Modifier.size(48.dp).testTag("camera_close_button"),
           ) {
             Box(contentAlignment = Alignment.Center) {
@@ -390,6 +433,7 @@ fun CameraStudioScreen(
                 imageVector = Icons.Rounded.Close,
                 contentDescription = stringResource(R.string.camera_studio_close),
                 tint = Color.White,
+                modifier = Modifier.size(24.dp),
               )
             }
           }
@@ -398,23 +442,23 @@ fun CameraStudioScreen(
           Surface(
             onClick = { if (!uiState.isRecording) viewModel.openMusicStudio() },
             shape = RoundedCornerShape(99.dp),
-            color = VynozaObsidian.copy(alpha = 0.72f),
+            color = Color.Black.copy(alpha = 0.50f),
             border =
               BorderStroke(
                 1.dp,
-                if (uiState.selectedMusic != null) VynozaPurplePrimary else VynozaBorderSubtle,
+                if (uiState.selectedMusic != null) VynozaPurplePrimary else Color.White.copy(alpha = 0.18f),
               ),
-            modifier = Modifier.height(48.dp).widthIn(max = 220.dp).testTag("camera_add_sound_button"),
+            modifier = Modifier.height(48.dp).widthIn(max = 224.dp).testTag("camera_add_sound_button"),
           ) {
             Row(
-              modifier = Modifier.padding(horizontal = 14.dp),
+              modifier = Modifier.padding(start = 14.dp, end = if (uiState.selectedMusic != null && !uiState.isRecording) 4.dp else 14.dp),
               verticalAlignment = Alignment.CenterVertically,
               horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
               Icon(
                 imageVector = Icons.Rounded.MusicNote,
                 contentDescription = null,
-                tint = VynozaLavenderSoft,
+                tint = Color.White,
                 modifier = Modifier.size(18.dp),
               )
               Text(
@@ -427,31 +471,39 @@ fun CameraStudioScreen(
               if (uiState.selectedMusic != null && !uiState.isRecording) {
                 IconButton(
                   onClick = viewModel::clearSelectedMusic,
-                  modifier = Modifier.size(24.dp).testTag("camera_clear_sound_button"),
+                  modifier = Modifier.testTag("camera_clear_sound_button"),
                 ) {
                   Icon(
                     imageVector = Icons.Rounded.Close,
-                    contentDescription = "Remove sound",
-                    tint = VynozaTextSecondary,
-                    modifier = Modifier.size(15.dp),
+                    contentDescription = stringResource(R.string.camera_studio_remove_sound),
+                    tint = Color.White.copy(alpha = 0.85f),
+                    modifier = Modifier.size(16.dp),
                   )
                 }
               }
             }
           }
 
-          // Layout Pill Label
-          Surface(
-            shape = RoundedCornerShape(99.dp),
-            color = VynozaObsidian.copy(alpha = 0.62f),
-            modifier = Modifier.testTag("camera_layout_badge"),
-          ) {
-            Text(
-              text = uiState.layoutOption.label,
-              style = MaterialTheme.typography.labelSmall,
-              color = VynozaLavenderSoft,
-              modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-            )
+          // Switch Camera (Top Right, matching reference)
+          if (uiState.captureMode != CaptureMode.TEXT && uiState.hasCameraPermission) {
+            Surface(
+              onClick = viewModel::flipCamera,
+              enabled = uiState.canSwitchCamera && !uiState.isRecording,
+              shape = CircleShape,
+              color = Color.Black.copy(alpha = 0.36f),
+              modifier = Modifier.size(48.dp).testTag("camera_flip_button"),
+            ) {
+              Box(contentAlignment = Alignment.Center) {
+                Icon(
+                  imageVector = Icons.Rounded.Cameraswitch,
+                  contentDescription = stringResource(R.string.camera_studio_flip),
+                  tint = if (uiState.canSwitchCamera && !uiState.isRecording) Color.White else Color.White.copy(alpha = 0.38f),
+                  modifier = Modifier.size(22.dp),
+                )
+              }
+            }
+          } else {
+            Spacer(modifier = Modifier.size(48.dp))
           }
         }
 
@@ -563,20 +615,88 @@ fun CameraStudioScreen(
         if (uiState.captureMode != CaptureMode.TEXT && uiState.hasCameraPermission) {
           val railScrollState = rememberScrollState()
           val railScope = rememberCoroutineScope()
-          val useCompactTwoColumnRail = maxHeight < 270.dp
+          val useHorizontalCompactRail = maxHeight < 150.dp
+          val useCompactTwoColumnRail = !useHorizontalCompactRail && maxHeight < 250.dp
+
+          if (uiState.layoutOption != com.vynoza.app.core.studio.CameraLayoutOption.PORTRAIT_9_16) {
+            Surface(
+              shape = RoundedCornerShape(99.dp),
+              color = Color.Black.copy(alpha = 0.48f),
+              modifier =
+                Modifier
+                  .align(Alignment.TopStart)
+                  .padding(top = 6.dp, start = 12.dp)
+                  .testTag("camera_layout_badge"),
+            ) {
+              Text(
+                text = uiState.layoutOption.label,
+                style = MaterialTheme.typography.labelSmall,
+                color = VynozaLavenderSoft,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+              )
+            }
+          }
 
           Surface(
-            shape = RoundedCornerShape(22.dp),
-            color = VynozaObsidian.copy(alpha = 0.66f),
-            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+            shape = RoundedCornerShape(24.dp),
+            color = Color.Black.copy(alpha = 0.30f),
             modifier =
               Modifier
-                .align(Alignment.CenterEnd)
-                .padding(end = 10.dp)
+                .align(Alignment.TopEnd)
+                .padding(top = 2.dp, end = 10.dp)
                 .testTag("camera_tools_rail"),
           ) {
+            if (useHorizontalCompactRail) {
+              Row(
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                CameraRailIconButton(
+                  icon =
+                    when (uiState.flashMode) {
+                      CameraFlashMode.OFF -> Icons.Rounded.FlashOff
+                      CameraFlashMode.ON -> Icons.Rounded.FlashOn
+                      CameraFlashMode.AUTO -> Icons.Rounded.FlashAuto
+                    },
+                  label = if (uiState.isFlashSupported) uiState.flashMode.label else "No Flash",
+                  contentDescription = stringResource(R.string.camera_studio_flash),
+                  enabled = !uiState.isRecording,
+                  isActive = uiState.flashMode != CameraFlashMode.OFF,
+                  onClick = viewModel::cycleFlashMode,
+                  testTag = "camera_flash_button",
+                )
+                CameraRailIconButton(
+                  icon = Icons.Rounded.Timer,
+                  label = if (uiState.timerOption == CameraTimerOption.OFF) "Timer" else uiState.timerOption.label,
+                  contentDescription = stringResource(R.string.camera_studio_timer),
+                  enabled = !uiState.isRecording,
+                  isActive = uiState.timerOption != CameraTimerOption.OFF,
+                  onClick = viewModel::cycleTimerOption,
+                  testTag = "camera_timer_button",
+                )
+                CameraRailIconButton(
+                  icon = Icons.Rounded.GridOn,
+                  label = "Layout",
+                  contentDescription = stringResource(R.string.camera_studio_layout),
+                  enabled = !uiState.isRecording,
+                  isActive = uiState.layoutOption != com.vynoza.app.core.studio.CameraLayoutOption.PORTRAIT_9_16,
+                  onClick = viewModel::cycleLayoutOption,
+                  testTag = "camera_layout_button",
+                )
+                CameraRailIconButton(
+                  icon = Icons.Rounded.AutoAwesome,
+                  label = "Effects",
+                  contentDescription = stringResource(R.string.camera_studio_effects),
+                  enabled = !uiState.isRecording,
+                  isActive = uiState.selectedEffect.id != StudioEffectCatalog.EFFECT_NONE_ID,
+                  onClick = viewModel::openEffectsGallery,
+                  testTag = "camera_effects_rail_button",
+                )
+              }
+            } else {
             Column(
-              modifier = Modifier.padding(vertical = 4.dp, horizontal = 4.dp),
+              modifier = Modifier.padding(vertical = if (useCompactTwoColumnRail) 2.dp else 4.dp, horizontal = 2.dp),
               horizontalAlignment = Alignment.CenterHorizontally,
             ) {
               if (railScrollState.canScrollBackward) {
@@ -611,14 +731,6 @@ fun CameraStudioScreen(
                       horizontalAlignment = Alignment.CenterHorizontally,
                       verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
-                      CameraRailIconButton(
-                        icon = Icons.Rounded.Cameraswitch,
-                        label = "Flip",
-                        contentDescription = stringResource(R.string.camera_studio_flip),
-                        enabled = uiState.canSwitchCamera && !uiState.isRecording,
-                        onClick = viewModel::flipCamera,
-                        testTag = "camera_flip_button",
-                      )
                       CameraRailIconButton(
                         icon =
                           when (uiState.flashMode) {
@@ -658,7 +770,7 @@ fun CameraStudioScreen(
                       )
                       CameraRailIconButton(
                         icon = Icons.Rounded.AutoAwesome,
-                        label = "FX",
+                        label = "Effects",
                         contentDescription = stringResource(R.string.camera_studio_effects),
                         enabled = !uiState.isRecording,
                         isActive = uiState.selectedEffect.id != StudioEffectCatalog.EFFECT_NONE_ID,
@@ -671,16 +783,8 @@ fun CameraStudioScreen(
                   Column(
                     modifier = Modifier.verticalScroll(railScrollState),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                   ) {
-                    CameraRailIconButton(
-                      icon = Icons.Rounded.Cameraswitch,
-                      label = "Flip",
-                      contentDescription = stringResource(R.string.camera_studio_flip),
-                      enabled = uiState.canSwitchCamera && !uiState.isRecording,
-                      onClick = viewModel::flipCamera,
-                      testTag = "camera_flip_button",
-                    )
                     CameraRailIconButton(
                       icon =
                         when (uiState.flashMode) {
@@ -715,7 +819,7 @@ fun CameraStudioScreen(
                     )
                     CameraRailIconButton(
                       icon = Icons.Rounded.AutoAwesome,
-                      label = "FX",
+                      label = "Effects",
                       contentDescription = stringResource(R.string.camera_studio_effects),
                       enabled = !uiState.isRecording,
                       isActive = uiState.selectedEffect.id != StudioEffectCatalog.EFFECT_NONE_ID,
@@ -749,98 +853,155 @@ fun CameraStudioScreen(
                 }
               }
             }
+            }
           }
         }
       }
 
-      // Bottom Dock: Durations, Effects Carousel, Gallery + Shutter, Capture Modes
+      // Bottom Dock: Durations, Capture Modes, Shutter Row, Effects Carousel, CAMERA/CREATE Nav
       if (uiState.hasCameraPermission || uiState.captureMode == CaptureMode.TEXT) {
         Column(
           modifier =
             Modifier
               .fillMaxWidth()
-              .padding(bottom = 14.dp),
+              .padding(bottom = 2.dp),
           horizontalAlignment = Alignment.CenterHorizontally,
-          verticalArrangement = Arrangement.spacedBy(10.dp),
+          verticalArrangement = Arrangement.spacedBy(0.dp),
         ) {
-          AnimatedVisibility(visible = uiState.captureMode != CaptureMode.TEXT && !uiState.isRecording) {
-            CameraEffectsCarousel(
-              selectedEffect = uiState.selectedEffect,
-              onSelectEffect = { preset -> viewModel.selectEffect(preset) },
-              onOpenGallery = viewModel::openEffectsGallery,
-            )
-          }
-
+          // Recording Duration Options: 15s / 60s / 10m
           if (uiState.captureMode == CaptureMode.VIDEO && !uiState.isRecording) {
             Row(
-              horizontalArrangement = Arrangement.spacedBy(8.dp),
+              horizontalArrangement = Arrangement.spacedBy(2.dp),
+              verticalAlignment = Alignment.CenterVertically,
               modifier = Modifier.testTag("camera_duration_selector"),
             ) {
               RecordingDurationOption.entries.forEach { option ->
                 val selected = option == uiState.durationOption
-                Surface(
-                  onClick = { viewModel.selectDurationOption(option) },
-                  shape = RoundedCornerShape(99.dp),
-                  color = if (selected) VynozaPurplePrimary else VynozaObsidian.copy(alpha = 0.68f),
-                  border = BorderStroke(1.dp, if (selected) VynozaLavenderSoft else VynozaBorderSubtle),
-                  modifier = Modifier.testTag("camera_duration_${option.label}"),
+                Box(
+                  contentAlignment = Alignment.Center,
+                  modifier =
+                    Modifier
+                      .minimumInteractiveComponentSize()
+                      .clip(RoundedCornerShape(99.dp))
+                      .clickable { viewModel.selectDurationOption(option) }
+                      .testTag("camera_duration_${option.label}"),
                 ) {
-                  Text(
-                    text = option.label,
-                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                    color = Color.White,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
-                  )
+                  Box(
+                    contentAlignment = Alignment.Center,
+                    modifier =
+                      Modifier
+                        .clip(RoundedCornerShape(99.dp))
+                        .background(if (selected) Color.White.copy(alpha = 0.24f) else Color.Transparent)
+                        .padding(horizontal = 14.dp, vertical = 4.dp),
+                  ) {
+                    Text(
+                      text = option.label,
+                      style = MaterialTheme.typography.labelMedium.copy(
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                      ),
+                      color = if (selected) Color.White else Color.White.copy(alpha = 0.72f),
+                    )
+                  }
                 }
               }
             }
           }
 
-          // Main Shutter + Gallery Row
+          // Capture Modes: Video / Photo / Text
+          if (!uiState.isRecording) {
+            Row(
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              modifier = Modifier.testTag("camera_mode_selector"),
+            ) {
+              CaptureMode.entries.forEach { mode ->
+                val selected = mode == uiState.captureMode
+                Box(
+                  contentAlignment = Alignment.Center,
+                  modifier =
+                    Modifier
+                      .minimumInteractiveComponentSize()
+                      .clip(RoundedCornerShape(99.dp))
+                      .clickable { viewModel.selectCaptureMode(mode) }
+                      .testTag("camera_mode_${mode.name.lowercase()}"),
+                ) {
+                  Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(horizontal = 10.dp),
+                  ) {
+                    Text(
+                      text = mode.label,
+                      style = MaterialTheme.typography.labelLarge.copy(
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                      ),
+                      color = if (selected) Color.White else Color.White.copy(alpha = 0.68f),
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Box(
+                      modifier =
+                        Modifier
+                          .width(18.dp)
+                          .height(2.dp)
+                          .clip(RoundedCornerShape(99.dp))
+                          .background(if (selected) Color.White else Color.Transparent),
+                    )
+                  }
+                }
+              }
+            }
+          }
+
+          // Main Capture Row: Effects (left) • Large Circular Shutter (center) • Gallery/Upload (right)
           Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceEvenly,
           ) {
-            // Gallery Picker (Zero storage permissions)
+            // Effects Gallery Quick Button
             Column(
               horizontalAlignment = Alignment.CenterHorizontally,
-              verticalArrangement = Arrangement.spacedBy(4.dp),
+              verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
               Surface(
-                onClick = {
-                  if (!uiState.isRecording) {
-                    galleryPickerLauncher.launch(
-                      PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
-                    )
-                  }
-                },
+                onClick = { if (!uiState.isRecording) viewModel.openEffectsGallery() },
                 shape = RoundedCornerShape(14.dp),
-                color = VynozaObsidian.copy(alpha = 0.72f),
-                border = BorderStroke(1.dp, VynozaBorderSubtle),
-                modifier = Modifier.size(50.dp).testTag("camera_gallery_button"),
+                color = Color.Black.copy(alpha = 0.56f),
+                border =
+                  BorderStroke(
+                    1.5.dp,
+                    if (uiState.selectedEffect.id != StudioEffectCatalog.EFFECT_NONE_ID) {
+                      Color(uiState.selectedEffect.accentColorArgb)
+                    } else {
+                      Color.White.copy(alpha = 0.35f)
+                    },
+                  ),
+                modifier = Modifier.size(48.dp).testTag("camera_effects_dock_button"),
               ) {
                 Box(contentAlignment = Alignment.Center) {
                   Icon(
-                    imageVector = Icons.Rounded.PhotoLibrary,
-                    contentDescription = stringResource(R.string.camera_studio_gallery),
+                    imageVector = Icons.Rounded.AutoAwesome,
+                    contentDescription = stringResource(R.string.camera_studio_effects),
                     tint = Color.White,
+                    modifier = Modifier.size(22.dp),
                   )
                 }
               }
               Text(
-                text = stringResource(R.string.camera_studio_gallery),
-                style = MaterialTheme.typography.labelSmall,
-                color = VynozaTextSecondary,
+                text = uiState.selectedEffect.name,
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                color = Color.White.copy(alpha = 0.85f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 68.dp),
               )
             }
 
-            // Shutter / Record Button
+            // Large Circular Shutter / Record Button
             val isBusy = uiState.isCapturingPhoto || uiState.isProcessingMedia
             Box(
               modifier =
                 Modifier
-                  .size(78.dp)
+                  .size(76.dp)
                   .clip(CircleShape)
                   .border(
                     width = 4.dp,
@@ -870,62 +1031,118 @@ fun CameraStudioScreen(
               }
             }
 
-            // Effects Drawer Quick Button
+            // Gallery / Upload Picker (Zero storage permissions)
             Column(
               horizontalAlignment = Alignment.CenterHorizontally,
-              verticalArrangement = Arrangement.spacedBy(4.dp),
+              verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
               Surface(
-                onClick = { if (!uiState.isRecording) viewModel.openEffectsGallery() },
+                onClick = {
+                  if (!uiState.isRecording) {
+                    galleryPickerLauncher.launch(
+                      PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo),
+                    )
+                  }
+                },
                 shape = RoundedCornerShape(14.dp),
-                color = VynozaObsidian.copy(alpha = 0.72f),
-                border = BorderStroke(1.dp, VynozaBorderSubtle),
-                modifier = Modifier.size(50.dp).testTag("camera_effects_dock_button"),
+                color = Color.Black.copy(alpha = 0.56f),
+                border = BorderStroke(1.5.dp, Color.White.copy(alpha = 0.35f)),
+                modifier = Modifier.size(48.dp).testTag("camera_gallery_button"),
               ) {
                 Box(contentAlignment = Alignment.Center) {
                   Icon(
-                    imageVector = Icons.Rounded.AutoAwesome,
-                    contentDescription = stringResource(R.string.camera_studio_effects),
-                    tint = VynozaLavenderSoft,
+                    imageVector = Icons.Rounded.PhotoLibrary,
+                    contentDescription = stringResource(R.string.camera_studio_gallery),
+                    tint = Color.White,
+                    modifier = Modifier.size(22.dp),
                   )
                 }
               }
               Text(
-                text = uiState.selectedEffect.name,
-                style = MaterialTheme.typography.labelSmall,
-                color = VynozaTextSecondary,
+                text = stringResource(R.string.camera_studio_upload),
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                color = Color.White.copy(alpha = 0.85f),
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.widthIn(max = 68.dp),
               )
             }
           }
 
-          // Capture Modes: Video / Photo / Text
-          Row(
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            modifier = Modifier.testTag("camera_mode_selector"),
-          ) {
-            CaptureMode.entries.forEach { mode ->
-              val selected = mode == uiState.captureMode
-              Surface(
-                onClick = { viewModel.selectCaptureMode(mode) },
-                shape = RoundedCornerShape(99.dp),
-                color = if (selected) VynozaVioletContainer else Color.Transparent,
-                border = if (selected) BorderStroke(1.dp, VynozaPurplePrimary) else null,
-                modifier = Modifier.height(40.dp).testTag("camera_mode_${mode.name.lowercase()}"),
+          // Effects Carousel below the camera preview/capture controls
+          AnimatedVisibility(visible = uiState.captureMode != CaptureMode.TEXT && !uiState.isRecording) {
+            CameraEffectsCarousel(
+              selectedEffect = uiState.selectedEffect,
+              onSelectEffect = { preset -> viewModel.selectEffect(preset) },
+              onOpenGallery = viewModel::openEffectsGallery,
+              modifier = Modifier.padding(top = 4.dp),
+            )
+          }
+
+          // Bottom Camera Navigation: CAMERA | CREATE (LIVE omitted until real streaming exists)
+          if (!uiState.isRecording) {
+            Row(
+              horizontalArrangement = Arrangement.spacedBy(20.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              modifier = Modifier.testTag("camera_bottom_nav"),
+            ) {
+              Box(
+                contentAlignment = Alignment.Center,
+                modifier =
+                  Modifier
+                    .minimumInteractiveComponentSize()
+                    .clip(RoundedCornerShape(99.dp))
+                    .clickable {
+                      if (uiState.captureMode == CaptureMode.TEXT) {
+                        viewModel.selectCaptureMode(CaptureMode.VIDEO)
+                      }
+                    }
+                    .testTag("camera_nav_camera"),
               ) {
-                Box(
-                  contentAlignment = Alignment.Center,
-                  modifier = Modifier.padding(horizontal = 16.dp),
+                Column(
+                  horizontalAlignment = Alignment.CenterHorizontally,
+                  modifier = Modifier.padding(horizontal = 12.dp),
                 ) {
                   Text(
-                    text = mode.label,
-                    style = MaterialTheme.typography.labelLarge.copy(
-                      fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                    text = stringResource(R.string.camera_studio_tab_camera),
+                    style = MaterialTheme.typography.labelMedium.copy(
+                      fontWeight = FontWeight.Bold,
+                      letterSpacing = 0.8.sp,
                     ),
-                    color = if (selected) Color.White else VynozaTextSecondary,
+                    color = Color.White,
                   )
+                  Spacer(modifier = Modifier.height(2.dp))
+                  Box(
+                    modifier =
+                      Modifier
+                        .size(4.dp)
+                        .clip(CircleShape)
+                        .background(Color.White),
+                  )
+                }
+              }
+
+              Box(
+                contentAlignment = Alignment.Center,
+                modifier =
+                  Modifier
+                    .minimumInteractiveComponentSize()
+                    .clip(RoundedCornerShape(99.dp))
+                    .clickable(onClick = onOpenCreateHub)
+                    .testTag("camera_nav_create"),
+              ) {
+                Column(
+                  horizontalAlignment = Alignment.CenterHorizontally,
+                  modifier = Modifier.padding(horizontal = 12.dp),
+                ) {
+                  Text(
+                    text = stringResource(R.string.camera_studio_tab_create),
+                    style = MaterialTheme.typography.labelMedium.copy(
+                      fontWeight = FontWeight.SemiBold,
+                      letterSpacing = 0.8.sp,
+                    ),
+                    color = Color.White.copy(alpha = 0.65f),
+                  )
+                  Spacer(modifier = Modifier.height(2.dp))
+                  Spacer(modifier = Modifier.size(4.dp))
                 }
               }
             }

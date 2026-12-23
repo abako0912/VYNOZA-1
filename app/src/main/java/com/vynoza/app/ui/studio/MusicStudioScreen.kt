@@ -62,7 +62,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -79,6 +82,7 @@ import com.vynoza.app.core.studio.MusicTrack
 import com.vynoza.app.core.studio.MusicTrimSelection
 import com.vynoza.app.data.music.AudioPreviewPlaybackState
 import com.vynoza.app.data.music.AudiusDiscoveryCategory
+import com.vynoza.app.data.music.LocalPhoneAudioHelper
 import com.vynoza.app.ui.components.VynozaEmptyStateCard
 import com.vynoza.app.ui.components.VynozaErrorCard
 import com.vynoza.app.ui.theme.VynozaBorderSubtle
@@ -103,6 +107,21 @@ fun MusicStudioScreen(
 ) {
   val uiState by viewModel.uiState.collectAsStateWithLifecycle()
   val keyboardController = LocalSoftwareKeyboardController.current
+  val context = LocalContext.current
+  val phoneAudioPicker =
+    rememberLauncherForActivityResult(
+      contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+      if (uri != null) {
+        LocalPhoneAudioHelper.resolveAudioTrack(context, uri)
+          .onSuccess { track -> viewModel.addLocalPhoneTrack(track) }
+          .onFailure { err ->
+            viewModel.reportLocalAudioError(
+              err.localizedMessage ?: "Selected audio file could not be opened."
+            )
+          }
+      }
+    }
 
   Box(
     modifier =
@@ -245,6 +264,7 @@ fun MusicStudioScreen(
         val tabs =
           listOf(
             MusicDiscoverySection.VYNOZA_LIBRARY to "music_tab_vynoza",
+            MusicDiscoverySection.FROM_PHONE to "music_tab_from_phone",
             MusicDiscoverySection.TRENDING to "music_tab_trending",
             MusicDiscoverySection.RECOMMENDATIONS to "music_tab_recommendations",
             MusicDiscoverySection.FAVORITES to "music_tab_favorites",
@@ -313,6 +333,46 @@ fun MusicStudioScreen(
                 ),
               modifier = Modifier.testTag("music_genre_${category.name.lowercase()}"),
             )
+          }
+        }
+      }
+
+      if (uiState.activeSection == MusicDiscoverySection.FROM_PHONE) {
+        Surface(
+          shape = RoundedCornerShape(14.dp),
+          color = VynozaVioletContainer.copy(alpha = 0.65f),
+          border = BorderStroke(1.dp, VynozaPurplePrimary.copy(alpha = 0.5f)),
+          modifier =
+            Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 16.dp, vertical = 6.dp)
+              .testTag("music_phone_picker_card"),
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+              Text(
+                text = stringResource(R.string.music_studio_from_phone_title),
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                color = MaterialTheme.colorScheme.onSurface,
+              )
+              Text(
+                text = stringResource(R.string.music_studio_from_phone_note),
+                style = MaterialTheme.typography.bodySmall,
+                color = VynozaTextSecondary,
+              )
+            }
+            Button(
+              onClick = { phoneAudioPicker.launch(arrayOf("audio/*")) },
+              shape = RoundedCornerShape(12.dp),
+              colors = ButtonDefaults.buttonColors(containerColor = VynozaPurplePrimary),
+              modifier = Modifier.height(48.dp).testTag("music_pick_phone_audio_button"),
+            ) {
+              Text(stringResource(R.string.music_studio_pick_phone_audio))
+            }
           }
         }
       }
@@ -449,6 +509,12 @@ fun MusicStudioScreen(
                         "No recently played tracks",
                         "Preview or trim any song from VYNOZA, Trending, or Search and it will appear here.",
                       )
+                    MusicDiscoverySection.FROM_PHONE ->
+                      Triple(
+                        Icons.Rounded.MusicNote,
+                        "No phone audio selected yet",
+                        "Choose an MP3, M4A, AAC, OGG, WAV, or FLAC file from your device. It stays strictly local for this creation.",
+                      )
                     MusicDiscoverySection.SEARCH ->
                       Triple(
                         Icons.Rounded.Search,
@@ -468,6 +534,8 @@ fun MusicStudioScreen(
                   subtitle = subtitle,
                   actionLabel =
                     when {
+                      uiState.activeSection == MusicDiscoverySection.FROM_PHONE ->
+                        stringResource(R.string.music_studio_pick_phone_audio)
                       uiState.activeSection == MusicDiscoverySection.SEARCH -> "Browse Trending"
                       isFilteredVynozaEmpty -> "Show All Genres"
                       uiState.activeSection == MusicDiscoverySection.VYNOZA_LIBRARY -> "Refresh Library"
@@ -475,6 +543,9 @@ fun MusicStudioScreen(
                     },
                   onActionClick =
                     when {
+                      uiState.activeSection == MusicDiscoverySection.FROM_PHONE -> {
+                        { phoneAudioPicker.launch(arrayOf("audio/*")) }
+                      }
                       uiState.activeSection == MusicDiscoverySection.SEARCH -> {
                         { viewModel.clearSearch() }
                       }

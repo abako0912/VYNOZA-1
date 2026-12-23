@@ -187,6 +187,38 @@ service cloud.firestore {
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
 
+    function isValidVideoTemplate(data, templateId) {
+      return data.templateId == templateId &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+             data.description is string && data.description.size() <= 400 &&
+             data.category in ['for_you', 'trending', 'photo_beat', 'memories', 'love', 'travel', 'birthday', 'friends', 'more'] &&
+             data.status in ['draft', 'published', 'unpublished'] &&
+             data.featured is bool &&
+             data.previewVideoUrl is string && data.previewVideoUrl.size() <= 600 &&
+             (data.previewVideoUrl == '' || data.previewVideoUrl.matches('^https://res\\.cloudinary\\.com/idkq3e9l/video/upload/(.*/)?vynoza/templates/' + templateId + '_preview(\\.[a-z0-9]+)?$')) &&
+             data.previewVideoPublicId is string && data.previewVideoPublicId.size() <= 160 &&
+             (data.previewVideoPublicId == '' || data.previewVideoPublicId == 'vynoza/templates/' + templateId + '_preview') &&
+             data.coverImageUrl is string && data.coverImageUrl.size() <= 600 &&
+             (data.coverImageUrl == '' || data.coverImageUrl.matches('^https://res\\.cloudinary\\.com/idkq3e9l/image/upload/(.*/)?vynoza/templates/' + templateId + '_cover(\\.[a-z0-9]+)?$')) &&
+             data.coverImagePublicId is string && data.coverImagePublicId.size() <= 160 &&
+             (data.coverImagePublicId == '' || data.coverImagePublicId == 'vynoza/templates/' + templateId + '_cover') &&
+             (data.status != 'published' || data.previewVideoUrl != '') &&
+             data.durationMs is int && data.durationMs >= 1000 && data.durationMs <= 120000 &&
+             data.requiredPhotoCount is int && data.requiredPhotoCount >= 0 && data.requiredPhotoCount <= 20 &&
+             data.requiredVideoCount is int && data.requiredVideoCount >= 0 && data.requiredVideoCount <= 20 &&
+             data.slotsJson is string && data.slotsJson.size() <= 4000 &&
+             data.effectPresetId is string && data.effectPresetId.size() <= 50 &&
+             data.transitionStyle in ['none', 'cross_fade', 'dip_to_black'] &&
+             data.textPlaceholder is string && data.textPlaceholder.size() <= 120 &&
+             data.musicTrackId is string && data.musicTrackId.size() <= 120 &&
+             data.musicTitle is string && data.musicTitle.size() <= 120 &&
+             data.musicStreamUrl is string && data.musicStreamUrl.size() <= 600 &&
+             (data.musicStreamUrl == '' || data.musicStreamUrl.matches('^https://.*')) &&
+             data.uploadedByUid is string && data.uploadedByUid.size() >= 1 && data.uploadedByUid.size() <= 128 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
     function commentMentionsUser(commentText, userId) {
       return commentText.lower().matches(
                '(?s)(^|.*[^a-z0-9_.])@' +
@@ -1012,6 +1044,60 @@ service cloud.firestore {
                        isValidMusicTrack(incoming(), trackId);
 
       allow delete: if isValidId(trackId) && isLibraryOwner();
+    }
+
+    // 5b. Reusable VYNOZA Video Templates (published publicly readable; drafts & writes owner-only)
+    match /video_templates/{templateId} {
+      allow get: if isValidId(templateId) &&
+                    (existing().status == 'published' || isLibraryOwner());
+
+      allow list: if existing().status == 'published' || isLibraryOwner();
+
+      allow create: if isValidId(templateId) &&
+                       isLibraryOwner() &&
+                       incoming().uploadedByUid == request.auth.uid &&
+                       incoming().keys().hasAll([
+                         'templateId', 'name', 'description', 'category', 'status', 'featured',
+                         'previewVideoUrl', 'previewVideoPublicId', 'coverImageUrl', 'coverImagePublicId',
+                         'durationMs', 'requiredPhotoCount', 'requiredVideoCount', 'slotsJson',
+                         'effectPresetId', 'transitionStyle', 'textPlaceholder',
+                         'musicTrackId', 'musicTitle', 'musicStreamUrl',
+                         'uploadedByUid', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'templateId', 'name', 'description', 'category', 'status', 'featured',
+                         'previewVideoUrl', 'previewVideoPublicId', 'coverImageUrl', 'coverImagePublicId',
+                         'durationMs', 'requiredPhotoCount', 'requiredVideoCount', 'slotsJson',
+                         'effectPresetId', 'transitionStyle', 'textPlaceholder',
+                         'musicTrackId', 'musicTitle', 'musicStreamUrl',
+                         'uploadedByUid', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidVideoTemplate(incoming(), templateId);
+
+      allow update: if isValidId(templateId) &&
+                       isLibraryOwner() &&
+                       incoming().templateId == existing().templateId &&
+                       incoming().uploadedByUid == existing().uploadedByUid &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().keys().hasAll([
+                         'templateId', 'name', 'description', 'category', 'status', 'featured',
+                         'previewVideoUrl', 'previewVideoPublicId', 'coverImageUrl', 'coverImagePublicId',
+                         'durationMs', 'requiredPhotoCount', 'requiredVideoCount', 'slotsJson',
+                         'effectPresetId', 'transitionStyle', 'textPlaceholder',
+                         'musicTrackId', 'musicTitle', 'musicStreamUrl',
+                         'uploadedByUid', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'templateId', 'name', 'description', 'category', 'status', 'featured',
+                         'previewVideoUrl', 'previewVideoPublicId', 'coverImageUrl', 'coverImagePublicId',
+                         'durationMs', 'requiredPhotoCount', 'requiredVideoCount', 'slotsJson',
+                         'effectPresetId', 'transitionStyle', 'textPlaceholder',
+                         'musicTrackId', 'musicTitle', 'musicStreamUrl',
+                         'uploadedByUid', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidVideoTemplate(incoming(), templateId);
+
+      allow delete: if isValidId(templateId) && isLibraryOwner();
     }
 
     // 6. Atomic case-insensitive username reservations (lowercase key only; no list scraping)

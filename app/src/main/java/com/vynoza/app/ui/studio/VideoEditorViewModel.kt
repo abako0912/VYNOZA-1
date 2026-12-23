@@ -10,11 +10,16 @@ import com.vynoza.app.core.studio.CreateStudioDraft
 import com.vynoza.app.core.studio.DraftPrivacy
 import com.vynoza.app.core.studio.EditorMediaClip
 import com.vynoza.app.core.studio.EditorMediaKind
+import com.vynoza.app.core.studio.EditorTextAlignment
+import com.vynoza.app.core.studio.EditorTextOverlay
+import com.vynoza.app.core.studio.EditorTransitionStyle
+import com.vynoza.app.core.studio.MusicTrack
 import com.vynoza.app.core.studio.MusicTrimSelection
 import com.vynoza.app.core.studio.StudioEffectCatalog
 import com.vynoza.app.data.music.AudiusLicenseEvaluator
 import com.vynoza.app.data.music.MusicLicenseDecision
 import com.vynoza.app.data.music.StudioAudioPreviewController
+import com.vynoza.app.data.music.VynozaMusicSource
 import com.vynoza.app.data.service.ClipSource
 import com.vynoza.app.data.studio.CreateStudioLocalStore
 import com.vynoza.app.data.studio.StudioDraftMediaHelper
@@ -54,6 +59,10 @@ data class VideoEditorUiState(
   val selectedClipIndex: Int = 0,
   val missingClipIds: Set<String> = emptySet(),
   val effectPresetId: String = StudioEffectCatalog.EFFECT_NONE_ID,
+  val transitionStyle: EditorTransitionStyle = EditorTransitionStyle.NONE,
+  val textOverlay: EditorTextOverlay = EditorTextOverlay(),
+  val suggestedTracks: List<MusicTrack> = emptyList(),
+  val isLoadingSuggestions: Boolean = false,
   val selectedMusic: MusicTrimSelection? = null,
   val musicLicenseDecision: MusicLicenseDecision = AudiusLicenseEvaluator.evaluate(null),
   val audioMix: AudioMixSettings = AudioMixSettings(),
@@ -104,6 +113,7 @@ class VideoEditorViewModel(
   private val audioPreviewController: StudioAudioPreviewController? = null,
   private val createViewModel: CreateViewModel? = null,
   initialDraft: CreateStudioDraft,
+  private val vynozaMusicSource: VynozaMusicSource? = null,
 ) : ViewModel() {
 
   constructor(
@@ -134,6 +144,8 @@ class VideoEditorViewModel(
         templateId = initialDraft.templateId,
         clips = initialDraft.clips,
         effectPresetId = initialDraft.effectPresetId,
+        transitionStyle = initialDraft.transitionStyle,
+        textOverlay = initialDraft.textOverlay,
         selectedMusic = initialDraft.selectedMusic,
         musicLicenseDecision = AudiusLicenseEvaluator.evaluate(initialDraft.selectedMusic?.track),
         audioMix = initialDraft.audioMix.normalized(),
@@ -150,6 +162,35 @@ class VideoEditorViewModel(
   private var exportJob: Job? = null
   private var publishAfterExport = false
   private var wasPlayingMusicPreview = false
+
+  init {
+    loadSuggestedMusic()
+  }
+
+  fun loadSuggestedMusic() {
+    val source = vynozaMusicSource ?: return
+    _uiState.update { it.copy(isLoadingSuggestions = true) }
+    viewModelScope.launch {
+      val result = source.getLibraryTracks(genre = null, limit = 12, forceRefresh = false)
+      val tracks = result.getOrNull().orEmpty().filter { it.isStreamable && it.streamUrl.isNotBlank() }.take(8)
+      _uiState.update { it.copy(suggestedTracks = tracks, isLoadingSuggestions = false) }
+    }
+  }
+
+  fun applySuggestedTrack(track: MusicTrack) {
+    val trimDuration =
+      _uiState.value.totalDurationMs
+        .coerceAtLeast(MusicTrimSelection.MIN_TRIM_DURATION_MS)
+        .coerceAtMost(MusicTrimSelection.MAX_TRIM_DURATION_MS)
+        .coerceAtMost(track.durationMs)
+    onMusicSelected(
+      MusicTrimSelection(
+        track = track,
+        startMs = 0L,
+        durationMs = trimDuration.coerceAtLeast(1_000L),
+      )
+    )
+  }
 
   fun validateExistingMedia(context: Context) {
     val snapshot = _uiState.value.toDraft()
@@ -257,10 +298,119 @@ class VideoEditorViewModel(
     updateClipTrim(clipId, 0L, durationMs)
   }
 
+  fun moveClipLeft(index: Int) {
+    _uiState.update { cur ->
+      if (index <= 0 || index >= cur.clips.size) return@update cur
+      val mutable = cur.clips.toMutableList()
+      val moved = mutable.removeAt(index)
+      mutable.add(index - 1, moved)
+      val nextSelected =
+        when (cur.selectedClipIndex) {
+          index -> index - 1
+          index - 1 -> index
+          else -> cur.selectedClipIndex
+        }
+      cur.copy(
+        clips = mutable,
+        selectedClipIndex = nextSelected,
+        exportState = VideoEditorExportState.Idle,
+        isPreviewingExported = false,
+      )
+    }
+  }
+
+  fun moveClipRight(index: Int) {
+    _uiState.update { cur ->
+      if (index < 0 || index >= cur.clips.size - 1) return@update cur
+      val mutable = cur.clips.toMutableList()
+      val moved = mutable.removeAt(index)
+      mutable.add(index + 1, moved)
+      val nextSelected =
+        when (cur.selectedClipIndex) {
+          index -> index + 1
+          index + 1 -> index
+          else -> cur.selectedClipIndex
+        }
+      cur.copy(
+        clips = mutable,
+        selectedClipIndex = nextSelected,
+        exportState = VideoEditorExportState.Idle,
+        isPreviewingExported = false,
+      )
+    }
+  }
+
   fun selectEffectPreset(effectPresetId: String) {
     _uiState.update { cur ->
       cur.copy(
         effectPresetId = effectPresetId,
+        exportState = VideoEditorExportState.Idle,
+        isPreviewingExported = false,
+      )
+    }
+  }
+
+  fun applyRandomEffect(seed: Int? = null): String {
+    val currentId = _uiState.value.effectPresetId
+    val candidates =
+      StudioEffectCatalog.presets.filter {
+        it.id != StudioEffectCatalog.EFFECT_NONE_ID && it.id != currentId
+      }
+    val pool = candidates.ifEmpty { StudioEffectCatalog.presets.filter { it.id != StudioEffectCatalog.EFFECT_NONE_ID } }
+    val picked =
+      if (seed != null) {
+        pool[kotlin.math.abs(seed) % pool.size]
+      } else {
+        pool.random()
+      }
+    selectEffectPreset(picked.id)
+    return picked.id
+  }
+
+  fun selectTransition(style: EditorTransitionStyle) {
+    _uiState.update { cur ->
+      cur.copy(
+        transitionStyle = style,
+        exportState = VideoEditorExportState.Idle,
+        isPreviewingExported = false,
+      )
+    }
+  }
+
+  fun updateTextOverlayText(text: String) {
+    _uiState.update { cur ->
+      cur.copy(
+        textOverlay = cur.textOverlay.copy(text = text.take(120)),
+        exportState = VideoEditorExportState.Idle,
+        isPreviewingExported = false,
+      )
+    }
+  }
+
+  fun updateTextOverlayPosition(position: EditorTextAlignment) {
+    _uiState.update { cur ->
+      cur.copy(
+        textOverlay = cur.textOverlay.copy(position = position),
+        exportState = VideoEditorExportState.Idle,
+        isPreviewingExported = false,
+      )
+    }
+  }
+
+  fun updateTextOverlayColor(colorArgb: Long) {
+    _uiState.update { cur ->
+      cur.copy(
+        textOverlay = cur.textOverlay.copy(colorArgb = colorArgb),
+        exportState = VideoEditorExportState.Idle,
+        isPreviewingExported = false,
+      )
+    }
+  }
+
+  fun updateTextOverlayScale(scale: Float) {
+    _uiState.update { cur ->
+      cur.copy(
+        textOverlay = cur.textOverlay.copy(fontScale = scale.coerceIn(0.7f, 1.6f)),
         exportState = VideoEditorExportState.Idle,
         isPreviewingExported = false,
       )
@@ -547,6 +697,8 @@ class VideoEditorViewModel(
             StudioExportRequest(
               clips = cur.clips,
               effectPresetId = cur.effectPresetId,
+              transitionStyle = cur.transitionStyle,
+              textOverlay = cur.textOverlay,
               selectedMusic = cur.selectedMusic,
               audioMix = cur.audioMix,
             )
@@ -746,6 +898,8 @@ class VideoEditorViewModel(
       selectedMusic = selectedMusic,
       audioMix = audioMix.normalized(),
       effectPresetId = effectPresetId,
+      transitionStyle = transitionStyle,
+      textOverlay = textOverlay,
       templateId = templateId,
       coverFrameUriString = coverFrameUriString,
       coverTimestampMs = coverTimestampMs,

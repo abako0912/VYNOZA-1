@@ -85,6 +85,7 @@ fun AdminDashboardScreen(
   onOpenModeration: (() -> Unit)? = null,
   onOpenUpdateDiagnostics: (() -> Unit)? = null,
   onOpenVerifiedAccounts: (() -> Unit)? = null,
+  onOpenTemplateManager: (() -> Unit)? = null,
   modifier: Modifier = Modifier,
 ) {
   val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -402,6 +403,18 @@ fun AdminDashboardScreen(
                       badgeColor = VynozaSuccess,
                       onClick = onOpenVerifiedAccounts,
                       testTag = "admin_module_verified",
+                    )
+                  }
+                  if (onOpenTemplateManager != null) {
+                    AdminConsoleDivider()
+                    AdminConsoleRow(
+                      icon = Icons.Outlined.QueueMusic,
+                      title = stringResource(R.string.admin_templates_title),
+                      subtitle = stringResource(R.string.admin_templates_subtitle),
+                      badge = "Live",
+                      badgeColor = VynozaSuccess,
+                      onClick = onOpenTemplateManager,
+                      testTag = "admin_module_templates",
                     )
                   }
                   AdminConsoleDivider()

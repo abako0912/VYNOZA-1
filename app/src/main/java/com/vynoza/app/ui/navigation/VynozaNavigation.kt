@@ -131,8 +131,18 @@ import com.vynoza.app.ui.profile.PublicProfileScreen
 import com.vynoza.app.ui.profile.PublicProfileViewModel
 import com.vynoza.app.ui.settings.SettingsScreen
 import com.vynoza.app.ui.settings.SettingsViewModel
+import com.vynoza.app.core.studio.CaptureMode
+import com.vynoza.app.data.templates.AdminTemplateRepository
+import com.vynoza.app.data.templates.VideoTemplateRepository
+import com.vynoza.app.ui.admin.AdminTemplateManagerScreen
+import com.vynoza.app.ui.admin.AdminTemplateManagerViewModel
+import com.vynoza.app.ui.create.CreateHubScreen
 import com.vynoza.app.ui.studio.CameraStudioRoute
 import com.vynoza.app.ui.studio.VideoEditorRoute
+import com.vynoza.app.ui.templates.ReusableTemplatesScreen
+import com.vynoza.app.ui.templates.ReusableTemplatesViewModel
+import com.vynoza.app.ui.templates.TemplatesStudioScreen
+import com.vynoza.app.ui.templates.TemplatesStudioViewModel
 import com.vynoza.app.ui.theme.VynozaLavenderSoft
 import com.vynoza.app.ui.theme.VynozaObsidian
 import com.vynoza.app.ui.theme.VynozaSurfaceDeep
@@ -149,11 +159,16 @@ private const val SETTINGS_ROUTE = "settings"
 private const val ADMIN_LOGIN_ROUTE = "admin_login"
 private const val ADMIN_DASHBOARD_ROUTE = "admin_dashboard"
 private const val ADMIN_MUSIC_ROUTE = "admin_music"
+private const val ADMIN_TEMPLATES_ROUTE = "admin_templates"
 private const val ADMIN_USERS_ROUTE = "admin_users"
 private const val ADMIN_VERIFIED_ROUTE = "admin_verified"
 private const val ADMIN_MODERATION_ROUTE = "admin_moderation"
 private const val ADMIN_UPDATE_DIAGNOSTICS_ROUTE = "admin_update_diagnostics"
+private const val CREATE_HUB_ROUTE = "create_hub"
 private const val CAMERA_STUDIO_ROUTE = "camera_studio"
+private const val CAMERA_TEXT_ROUTE = "camera_studio_text"
+private const val REUSABLE_TEMPLATES_ROUTE = "reusable_templates"
+private const val LOCAL_TEMPLATES_ROUTE = "local_templates"
 private const val VIDEO_EDITOR_ROUTE = "video_editor"
 private const val PRIVATE_CHAT_ROUTE = "chat/{conversationId}?peerId={peerId}"
 
@@ -423,6 +438,7 @@ internal fun VynozaMainShell(
       onClose: () -> Unit,
       onCaptureCompleted: (CameraCaptureOutput) -> Unit,
       onOpenDraft: (CreateStudioDraft) -> Unit,
+      onOpenCreateHub: () -> Unit,
     ) -> Unit
   )? = null,
 ) {
@@ -457,7 +473,7 @@ internal fun VynozaMainShell(
     }
   }
 
-  fun openCameraStudio() {
+  fun openCreateHub() {
     if (isGuest) {
       showGuestAuthPrompt = true
       return
@@ -465,7 +481,25 @@ internal fun VynozaMainShell(
     if (!sharedCreateVm.uiState.value.isPublishing) {
       sharedCreateVm.clearSelection()
     }
-    navController.navigate(CAMERA_STUDIO_ROUTE) {
+    navController.navigate(CREATE_HUB_ROUTE) {
+      launchSingleTop = true
+    }
+  }
+
+  fun openCameraStudio(textMode: Boolean = false) {
+    if (isGuest) {
+      showGuestAuthPrompt = true
+      return
+    }
+    if (!sharedCreateVm.uiState.value.isPublishing) {
+      sharedCreateVm.clearSelection()
+    }
+    val targetRoute = if (textMode) CAMERA_TEXT_ROUTE else CAMERA_STUDIO_ROUTE
+    val comingFromCreateHub = navController.currentDestination?.route == CREATE_HUB_ROUTE
+    navController.navigate(targetRoute) {
+      if (comingFromCreateHub && !textMode) {
+        popUpTo(CREATE_HUB_ROUTE) { inclusive = true }
+      }
       launchSingleTop = true
     }
   }
@@ -602,6 +636,8 @@ internal fun VynozaMainShell(
   val adminUsersRepository = remember(appContext) { WorkerAdminUsersRepository(context = appContext) }
   val adminVerifiedAccountsRepository =
     remember(appContext) { WorkerAdminVerifiedAccountsRepository(context = appContext) }
+  val videoTemplateRepository = remember(appContext) { VideoTemplateRepository(context = appContext) }
+  val adminTemplateRepository = remember(appContext) { AdminTemplateRepository(context = appContext) }
   val updateDiagnosticsRepository =
     remember(appContext) {
       com.vynoza.app.data.update.WorkerUpdateDiagnosticsRepository(context = appContext)
@@ -917,7 +953,11 @@ internal fun VynozaMainShell(
   ) {
     val useNavigationRail = maxWidth >= 600.dp
     val isFullScreenRoute =
-      currentRoute == CAMERA_STUDIO_ROUTE ||
+      currentRoute == CREATE_HUB_ROUTE ||
+        currentRoute == CAMERA_STUDIO_ROUTE ||
+        currentRoute == CAMERA_TEXT_ROUTE ||
+        currentRoute == REUSABLE_TEMPLATES_ROUTE ||
+        currentRoute == LOCAL_TEMPLATES_ROUTE ||
         currentRoute == VIDEO_EDITOR_ROUTE ||
         currentRoute == PUBLIC_PROFILE_ROUTE ||
         currentRoute == PROFILE_CONNECTIONS_ROUTE ||
@@ -926,6 +966,7 @@ internal fun VynozaMainShell(
         currentRoute == ADMIN_LOGIN_ROUTE ||
         currentRoute == ADMIN_DASHBOARD_ROUTE ||
         currentRoute == ADMIN_MUSIC_ROUTE ||
+        currentRoute == ADMIN_TEMPLATES_ROUTE ||
         currentRoute == ADMIN_USERS_ROUTE ||
         currentRoute == ADMIN_VERIFIED_ROUTE ||
         currentRoute == ADMIN_MODERATION_ROUTE ||
@@ -946,7 +987,12 @@ internal fun VynozaMainShell(
             VynozaDestination.entries.forEach { dest ->
               val selected =
                 if (dest == VynozaDestination.CREATE) {
-                  currentRoute == CAMERA_STUDIO_ROUTE || currentRoute == VIDEO_EDITOR_ROUTE
+                  currentRoute == CREATE_HUB_ROUTE ||
+                    currentRoute == CAMERA_STUDIO_ROUTE ||
+                    currentRoute == CAMERA_TEXT_ROUTE ||
+                    currentRoute == REUSABLE_TEMPLATES_ROUTE ||
+                    currentRoute == LOCAL_TEMPLATES_ROUTE ||
+                    currentRoute == VIDEO_EDITOR_ROUTE
                 } else {
                   currentRoute == dest.route
                 }
@@ -954,7 +1000,7 @@ internal fun VynozaMainShell(
                 selected = selected,
                 onClick = {
                   if (dest == VynozaDestination.CREATE) {
-                    openCameraStudio()
+                    openCameraStudio(textMode = false)
                   } else {
                     navigateTo(dest.route)
                   }
@@ -1008,7 +1054,12 @@ internal fun VynozaMainShell(
             VynozaDestination.entries.forEach { dest ->
               val selected =
                 if (dest == VynozaDestination.CREATE) {
-                  currentRoute == CAMERA_STUDIO_ROUTE || currentRoute == VIDEO_EDITOR_ROUTE
+                  currentRoute == CREATE_HUB_ROUTE ||
+                    currentRoute == CAMERA_STUDIO_ROUTE ||
+                    currentRoute == CAMERA_TEXT_ROUTE ||
+                    currentRoute == REUSABLE_TEMPLATES_ROUTE ||
+                    currentRoute == LOCAL_TEMPLATES_ROUTE ||
+                    currentRoute == VIDEO_EDITOR_ROUTE
                 } else {
                   currentRoute == dest.route
                 }
@@ -1016,7 +1067,7 @@ internal fun VynozaMainShell(
                 selected = selected,
                 onClick = {
                   if (dest == VynozaDestination.CREATE) {
-                    openCameraStudio()
+                    openCameraStudio(textMode = false)
                   } else {
                     navigateTo(dest.route)
                   }
@@ -1128,6 +1179,31 @@ internal fun VynozaMainShell(
               )
             }
 
+            composable(CREATE_HUB_ROUTE) {
+              if (isGuest) {
+                LaunchedEffect(Unit) {
+                  requireGuestAuth()
+                  navController.popBackStack()
+                }
+                return@composable
+              }
+              CreateHubScreen(
+                userId = currentUserId,
+                onClose = { navController.popBackStack() },
+                onOpenCamera = { openCameraStudio(textMode = false) },
+                onOpenTextCreator = { openCameraStudio(textMode = true) },
+                onOpenTemplates = {
+                  navController.navigate(REUSABLE_TEMPLATES_ROUTE) {
+                    launchSingleTop = true
+                  }
+                },
+                onOpenEditorWithClips = { clips ->
+                  openVideoEditorWithDraft(CreateStudioDraft(clips = clips))
+                },
+                onOpenDraft = { draft -> openVideoEditorWithDraft(draft) },
+              )
+            }
+
             composable(CAMERA_STUDIO_ROUTE) {
               if (isGuest) {
                 LaunchedEffect(Unit) {
@@ -1150,16 +1226,112 @@ internal fun VynozaMainShell(
                 openVideoEditorWithDraft(draft)
               }
               if (cameraStudioContent != null) {
-                cameraStudioContent(onCloseCamera, onCaptureDone, onDraftSelected)
+                cameraStudioContent(onCloseCamera, onCaptureDone, onDraftSelected, ::openCreateHub)
               } else {
                 CameraStudioRoute(
                   onClose = onCloseCamera,
                   onCaptureCompleted = onCaptureDone,
                   onOpenDraft = onDraftSelected,
+                  onOpenCreateHub = ::openCreateHub,
                   userId = currentUserId,
                   vynozaMusicSource = vynozaMusicRepository,
+                  initialCaptureMode = CaptureMode.VIDEO,
                 )
               }
+            }
+
+            composable(CAMERA_TEXT_ROUTE) {
+              if (isGuest) {
+                LaunchedEffect(Unit) {
+                  requireGuestAuth()
+                  navController.popBackStack()
+                }
+                return@composable
+              }
+              val onCloseCamera: () -> Unit = { navController.popBackStack() }
+              val onCaptureDone: (CameraCaptureOutput) -> Unit = { output ->
+                openVideoEditorWithDraft(
+                  CreateStudioDraft(
+                    clips = output.clips,
+                    selectedMusic = output.selectedMusic,
+                    effectPresetId = output.effectPresetId,
+                  )
+                )
+              }
+              val onDraftSelected: (CreateStudioDraft) -> Unit = { draft ->
+                openVideoEditorWithDraft(draft)
+              }
+              if (cameraStudioContent != null) {
+                cameraStudioContent(onCloseCamera, onCaptureDone, onDraftSelected, ::openCreateHub)
+              } else {
+                CameraStudioRoute(
+                  onClose = onCloseCamera,
+                  onCaptureCompleted = onCaptureDone,
+                  onOpenDraft = onDraftSelected,
+                  onOpenCreateHub = ::openCreateHub,
+                  userId = currentUserId,
+                  vynozaMusicSource = vynozaMusicRepository,
+                  initialCaptureMode = CaptureMode.TEXT,
+                )
+              }
+            }
+
+            composable(REUSABLE_TEMPLATES_ROUTE) {
+              if (isGuest) {
+                LaunchedEffect(Unit) {
+                  requireGuestAuth()
+                  navController.popBackStack()
+                }
+                return@composable
+              }
+              val reusableTemplatesVm: ReusableTemplatesViewModel =
+                viewModel(
+                  key = "reusable_templates_$currentUserId",
+                  factory = viewModelFactory {
+                    initializer { ReusableTemplatesViewModel(templateSource = videoTemplateRepository) }
+                  },
+                )
+              ReusableTemplatesScreen(
+                viewModel = reusableTemplatesVm,
+                onBack = { navController.popBackStack() },
+                onOpenLocalFxTemplates = {
+                  navController.navigate(LOCAL_TEMPLATES_ROUTE) {
+                    launchSingleTop = true
+                  }
+                },
+                onUseTemplateDraft = { draft -> openVideoEditorWithDraft(draft) },
+              )
+            }
+
+            composable(LOCAL_TEMPLATES_ROUTE) {
+              if (isGuest) {
+                LaunchedEffect(Unit) {
+                  requireGuestAuth()
+                  navController.popBackStack()
+                }
+                return@composable
+              }
+              val templatesScope = rememberCoroutineScope()
+              val templatesVm: TemplatesStudioViewModel =
+                viewModel(
+                  key = "local_templates_$currentUserId",
+                  factory = viewModelFactory {
+                    initializer { TemplatesStudioViewModel() }
+                  },
+                )
+              TemplatesStudioScreen(
+                viewModel = templatesVm,
+                onBackToCreate = { navController.popBackStack() },
+                onExportedVideoReadyForPublish = { exportedUri ->
+                  templatesScope.launch {
+                    val clips = com.vynoza.app.data.studio.StudioMediaProcessor
+                      .inspectGalleryUris(appContext, listOf(exportedUri))
+                    if (clips.isNotEmpty()) {
+                      openVideoEditorWithDraft(CreateStudioDraft(clips = clips))
+                    }
+                  }
+                },
+              )
             }
 
             composable(VIDEO_EDITOR_ROUTE) {
@@ -1469,6 +1641,30 @@ internal fun VynozaMainShell(
                     launchSingleTop = true
                   }
                 },
+                onOpenTemplateManager = {
+                  navController.navigate(ADMIN_TEMPLATES_ROUTE) {
+                    launchSingleTop = true
+                  }
+                },
+              )
+            }
+
+            composable(ADMIN_TEMPLATES_ROUTE) {
+              val adminTemplatesVm: AdminTemplateManagerViewModel =
+                viewModel(
+                  key = "admin_templates_$currentUserId",
+                  factory = viewModelFactory {
+                    initializer {
+                      AdminTemplateManagerViewModel(
+                        adminTemplateSource = adminTemplateRepository,
+                        vynozaMusicSource = vynozaMusicRepository,
+                      )
+                    }
+                  },
+                )
+              AdminTemplateManagerScreen(
+                viewModel = adminTemplatesVm,
+                onBack = { navController.popBackStack(ADMIN_TEMPLATES_ROUTE, inclusive = true) },
               )
             }
 

@@ -118,6 +118,81 @@ class VynozaRedesignTest {
   }
 
   @Test
+  fun `drama and community sort newest first, exclude hidden and false substring matches, and paginate on empty initial match`() {
+    val backend = RedesignFakeSocialBackend(
+      videos = listOf(
+        VideoPost(
+          id = "v_unrelated",
+          authorId = "a1",
+          caption = "My apartment tour and factory visit",
+          createdAt = com.google.firebase.Timestamp(500L, 0),
+        ),
+        VideoPost(
+          id = "v_drama_hidden",
+          authorId = "a2",
+          caption = "Secret #drama episode 9",
+          moderationHidden = true,
+          createdAt = com.google.firebase.Timestamp(900L, 0),
+        ),
+        VideoPost(
+          id = "v_comm_old",
+          authorId = "a3",
+          caption = "Creators #community meetup recap",
+          createdAt = com.google.firebase.Timestamp(200L, 0),
+        ),
+        VideoPost(
+          id = "v_comm_new",
+          authorId = "a4",
+          caption = "Weekly collab challenge with the squad!",
+          createdAt = com.google.firebase.Timestamp(800L, 0),
+        ),
+      ),
+      paginatedVideos = listOf(
+        VideoPost(
+          id = "v_drama_paged",
+          authorId = "a5",
+          caption = "Late night storytime part 2 #drama",
+          createdAt = com.google.firebase.Timestamp(700L, 0),
+        ),
+      ),
+    )
+    val vm = HomeViewModel(videoRepository = backend, userRepository = backend, currentUserId = "me")
+    val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main.immediate)
+    val collectorJob = scope.launch { vm.feedState.collect {} }
+    try {
+      fun awaitIds(expected: List<String>) {
+        val deadline = System.currentTimeMillis() + 5_000L
+        while (System.currentTimeMillis() < deadline) {
+          org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+          val current = (vm.feedState.value as? UiState.Success)?.data?.videos?.map { it.id }
+          if (current == expected) return
+          Thread.sleep(10L)
+        }
+        val actual = (vm.feedState.value as? UiState.Success)?.data?.videos?.map { it.id }
+        assertEquals(expected, actual)
+      }
+
+      // Wait for initial load
+      val startDeadline = System.currentTimeMillis() + 5_000L
+      while (System.currentTimeMillis() < startDeadline && vm.feedState.value !is UiState.Success) {
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle()
+        Thread.sleep(10L)
+      }
+
+      // Community sorts newest first and excludes unrelated apartment/factory false matches
+      vm.selectTab(HomeFeedTab.COMMUNITY)
+      awaitIds(listOf("v_comm_new", "v_comm_old"))
+
+      // Drama has 0 visible matches initially (hidden one excluded), so it paginates and loads real v_drama_paged
+      vm.selectTab(HomeFeedTab.DRAMA)
+      awaitIds(listOf("v_drama_paged"))
+      assertTrue("Expected Drama tab switch to trigger pagination", backend.paginationCalls > 0)
+    } finally {
+      collectorJob.cancel()
+    }
+  }
+
+  @Test
   fun `home top bar shows Drama Community Following For You and Search icon`() {
     val backend = RedesignFakeSocialBackend()
     val vm = HomeViewModel(videoRepository = backend, userRepository = backend, currentUserId = "me")
@@ -270,6 +345,7 @@ class VynozaRedesignTest {
 
 private class RedesignFakeSocialBackend(
   videos: List<VideoPost> = emptyList(),
+  private val paginatedVideos: List<VideoPost> = emptyList(),
   following: List<FollowEdge> = emptyList(),
   blocked: List<BlockedAccount> = emptyList(),
   profiles: Map<String, UserPublicProfile> = emptyMap(),
@@ -278,6 +354,9 @@ private class RedesignFakeSocialBackend(
   private val followingFlow = MutableStateFlow(following)
   private val blockedFlow = MutableStateFlow(blocked)
   private val profilesFlow = MutableStateFlow(profiles)
+  private var pageServed = false
+  var paginationCalls = 0
+    private set
 
   override fun observePublicProfile(userId: String): Flow<UserPublicProfile?> = flowOf(profilesFlow.value[userId])
   override fun observeDiscoverCreators(): Flow<List<UserPublicProfile>> = flowOf(profilesFlow.value.values.toList())
@@ -305,6 +384,16 @@ private class RedesignFakeSocialBackend(
   override suspend fun deleteComment(userId: String, videoId: String, commentId: String): Result<Unit> = Result.success(Unit)
   override suspend fun getVideoById(videoId: String): Result<VideoPost?> =
     Result.success(videosFlow.value.firstOrNull { it.id == videoId })
+  override suspend fun fetchNextPublicFeedPage(
+    excludedVideoIds: Set<String>,
+    pageSize: Int,
+    rotationSeed: Long,
+  ): List<VideoPost> {
+    paginationCalls += 1
+    if (pageServed) return emptyList()
+    pageServed = true
+    return paginatedVideos.filterNot { it.id in excludedVideoIds }
+  }
 }
 
 private class RedesignFakeAdminRepo(

@@ -101,20 +101,21 @@ fun VideoEditorRoute(
   val audioPreviewController = remember(context) { ExoStudioAudioPreviewController(context) }
   val videoExporter = remember { StudioVideoExporter() }
 
+  val resolvedVynozaMusic =
+    remember(context, vynozaMusicSource) {
+      vynozaMusicSource ?: VynozaMusicRepository(context)
+    }
+
   val editorViewModel =
-    remember(initialDraft.id, createViewModel) {
+    remember(initialDraft.id, createViewModel, resolvedVynozaMusic) {
       VideoEditorViewModel(
         localStore = localStore,
         videoExporter = videoExporter,
         audioPreviewController = audioPreviewController,
         createViewModel = createViewModel,
         initialDraft = initialDraft,
+        vynozaMusicSource = resolvedVynozaMusic,
       )
-    }
-
-  val resolvedVynozaMusic =
-    remember(context, vynozaMusicSource) {
-      vynozaMusicSource ?: VynozaMusicRepository(context)
     }
 
   val musicViewModel =
@@ -143,6 +144,7 @@ fun VideoEditorRoute(
   LaunchedEffect(createState.publishState, editorUiState.hasStartedPublishInSession) {
     if (editorUiState.hasStartedPublishInSession && createState.publishState is PublishPostState.Success) {
       editorViewModel.deleteSavedDraftAfterPublish()
+      onNavigateToHome()
     }
   }
 
@@ -350,14 +352,23 @@ fun VideoEditorScreen(
               )
             },
             onRemoveClip = viewModel::removeClip,
+            onMoveClipLeft = viewModel::moveClipLeft,
+            onMoveClipRight = viewModel::moveClipRight,
             onUpdateClipTrim = viewModel::updateClipTrim,
             onSelectEffect = viewModel::selectEffectPreset,
+            onRandomEffect = { viewModel.applyRandomEffect() },
+            onSelectTransition = viewModel::selectTransition,
+            onUpdateTextOverlayText = viewModel::updateTextOverlayText,
+            onUpdateTextOverlayPosition = viewModel::updateTextOverlayPosition,
+            onUpdateTextOverlayColor = viewModel::updateTextOverlayColor,
+            onUpdateTextOverlayScale = viewModel::updateTextOverlayScale,
           )
 
           VideoEditorAudioMixSection(
             uiState = uiState,
             onOpenMusicPicker = viewModel::openMusicStudio,
             onRemoveMusic = viewModel::removeSelectedMusic,
+            onSelectSuggestedTrack = viewModel::applySuggestedTrack,
             onOriginalVolumeChange = viewModel::updateOriginalAudioVolume,
             onMusicVolumeChange = viewModel::updateMusicVolume,
             onSyncOffsetChange = viewModel::updateMusicSyncOffset,

@@ -6611,6 +6611,227 @@ test("Case-insensitive username check endpoint enforces normalization, reports a
   assert.equal(invalidChars.status, 400);
 });
 
+test("Admin Template Manager endpoints enforce owner-only access, Cloudinary signing, and publish validation", async () => {
+  resetWorkerCachesForTest();
+  const fixtures = await generateRsaTestFixtures();
+  const nowSec = Math.floor(Date.now() / 1000);
+  const ownerUid = "owner_tpl_admin";
+  const userUid = "regular_user_tpl";
+
+  const savedTemplates = new Map();
+  const mockFetch = async (url, init = {}) => {
+    const target = String(url);
+    if (target.includes("securetoken@system.gserviceaccount.com")) {
+      return new Response(JSON.stringify({ keys: [fixtures.firebasePublicJwk] }), { status: 200 });
+    }
+    if (target === "https://oauth2.googleapis.com/token") {
+      return new Response(JSON.stringify({ access_token: "sa_tpl_tok", expires_in: 3600 }), { status: 200 });
+    }
+    if (target.includes(`/documents/users/${ownerUid}/sessions/`)) {
+      return new Response(
+        JSON.stringify({
+          fields: {
+            installationId: { stringValue: "inst_owner" },
+            userId: { stringValue: ownerUid },
+            revoked: { booleanValue: false },
+            expiresAt: { timestampValue: new Date((nowSec + 3600) * 1000).toISOString() },
+            authTimeSec: { integerValue: String(nowSec - 5) },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (target.includes(`/documents/users/${userUid}/sessions/`)) {
+      return new Response(
+        JSON.stringify({
+          fields: {
+            installationId: { stringValue: "inst_user" },
+            userId: { stringValue: userUid },
+            revoked: { booleanValue: false },
+            expiresAt: { timestampValue: new Date((nowSec + 3600) * 1000).toISOString() },
+            authTimeSec: { integerValue: String(nowSec - 5) },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (target.includes("/documents/video_templates/")) {
+      const id = target.split("/documents/video_templates/")[1].split("?")[0];
+      if (init.method === "PATCH") {
+        savedTemplates.set(id, JSON.parse(init.body));
+        return new Response(JSON.stringify({ name: target, ...JSON.parse(init.body) }), { status: 200 });
+      }
+      if (init.method === "DELETE") {
+        savedTemplates.delete(id);
+        return new Response("", { status: 200 });
+      }
+      const existing = savedTemplates.get(id);
+      return existing
+        ? new Response(JSON.stringify({ name: target, ...existing }), { status: 200 })
+        : new Response("Not found", { status: 404 });
+    }
+    if (target.includes("/documents/video_templates?") || target.endsWith("/documents/video_templates")) {
+      return new Response(
+        JSON.stringify({
+          documents: Array.from(savedTemplates.entries()).map(([id, doc]) => ({
+            name: `projects/${PROJECT_ID}/databases/${DATABASE_ID}/documents/video_templates/${id}`,
+            ...doc,
+          })),
+        }),
+        { status: 200 }
+      );
+    }
+    if (target.includes("/documents/admin_audit_logs/")) {
+      return new Response(JSON.stringify({ name: target }), { status: 200 });
+    }
+    if (target.includes("api.cloudinary.com")) {
+      return new Response(JSON.stringify({ result: "ok" }), { status: 200 });
+    }
+    return new Response("Not found", { status: 404 });
+  };
+
+  const env = {
+    FIREBASE_PROJECT_ID: PROJECT_ID,
+    FIRESTORE_DATABASE_ID: DATABASE_ID,
+    FIREBASE_SERVICE_ACCOUNT_EMAIL: "worker@test.iam.gserviceaccount.com",
+    FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY: fixtures.saPem,
+    LIBRARY_OWNER_UID: ownerUid,
+    CLOUDINARY_CLOUD_NAME: "idkq3e9l",
+    CLOUDINARY_API_KEY: "test_key",
+    CLOUDINARY_API_SECRET: "test_secret",
+  };
+
+  const ownerJwt = await signFirebaseJwt(fixtures.firebasePrivateKey, ownerUid, nowSec, 3600, nowSec - 5);
+  const userJwt = await signFirebaseJwt(fixtures.firebasePrivateKey, userUid, nowSec, 3600, nowSec - 5);
+
+  // 1. Unauthenticated denied
+  const unauthRes = await handleRequest(
+    new Request("https://worker.test/templates/admin/list", { method: "POST", body: "{}" }),
+    env,
+    { fetchImpl: mockFetch }
+  );
+  assert.equal(unauthRes.status, 401);
+
+  // 2. Non-owner denied
+  const nonOwnerRes = await handleRequest(
+    new Request("https://worker.test/templates/admin/list", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${userJwt}`,
+        "x-vynoza-installation-id": "inst_user",
+        "content-type": "application/json",
+      },
+      body: "{}",
+    }),
+    env,
+    { fetchImpl: mockFetch }
+  );
+  assert.equal(nonOwnerRes.status, 403);
+
+  // 3. Owner gets signed Cloudinary upload params for video preview
+  const sigRes = await handleRequest(
+    new Request("https://worker.test/templates/admin/upload-signature", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ownerJwt}`,
+        "x-vynoza-installation-id": "inst_owner",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ templateId: "tpl_demo_01", assetKind: "preview" }),
+    }),
+    env,
+    { fetchImpl: mockFetch }
+  );
+  assert.equal(sigRes.status, 200);
+  const sigJson = await sigRes.json();
+  assert.equal(sigJson.folder, "vynoza/templates");
+  assert.equal(sigJson.resourceType, "video");
+  assert.ok(sigJson.signature);
+
+  // 4. Publishing without previewVideoUrl rejected
+  const badPubRes = await handleRequest(
+    new Request("https://worker.test/templates/admin/save", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ownerJwt}`,
+        "x-vynoza-installation-id": "inst_owner",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        templateId: "tpl_demo_01",
+        name: "Demo Reel",
+        status: "published",
+        requiredPhotoCount: 2,
+        requiredVideoCount: 0,
+      }),
+    }),
+    env,
+    { fetchImpl: mockFetch }
+  );
+  assert.equal(badPubRes.status, 400);
+
+  // 5. Valid save succeeds, list returns it, delete removes it
+  const saveRes = await handleRequest(
+    new Request("https://worker.test/templates/admin/save", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ownerJwt}`,
+        "x-vynoza-installation-id": "inst_owner",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        templateId: "tpl_demo_01",
+        name: "Demo Reel",
+        category: "trending",
+        status: "published",
+        featured: true,
+        requiredPhotoCount: 2,
+        requiredVideoCount: 1,
+        durationMs: 7000,
+        previewVideoUrl: "https://res.cloudinary.com/idkq3e9l/video/upload/v1/vynoza/templates/tpl_demo_01_preview.mp4",
+        previewVideoPublicId: "vynoza/templates/tpl_demo_01_preview",
+      }),
+    }),
+    env,
+    { fetchImpl: mockFetch }
+  );
+  assert.equal(saveRes.status, 200);
+
+  const listRes = await handleRequest(
+    new Request("https://worker.test/templates/admin/list", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ownerJwt}`,
+        "x-vynoza-installation-id": "inst_owner",
+        "content-type": "application/json",
+      },
+      body: "{}",
+    }),
+    env,
+    { fetchImpl: mockFetch }
+  );
+  assert.equal(listRes.status, 200);
+  const listJson = await listRes.json();
+  assert.equal(listJson.templates.length, 1);
+
+  const delRes = await handleRequest(
+    new Request("https://worker.test/templates/admin/delete", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ownerJwt}`,
+        "x-vynoza-installation-id": "inst_owner",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ templateId: "tpl_demo_01" }),
+    }),
+    env,
+    { fetchImpl: mockFetch }
+  );
+  assert.equal(delRes.status, 200);
+  assert.equal(savedTemplates.size, 0);
+});
+
+
 
 
 

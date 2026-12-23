@@ -7,6 +7,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -61,6 +62,11 @@ class ExoStudioAudioPreviewController(
 
   private val _state = MutableStateFlow(AudioPreviewPlaybackState())
   override val state: StateFlow<AudioPreviewPlaybackState> = _state.asStateFlow()
+
+  @OptIn(UnstableApi::class)
+  private val localMediaSourceFactory: DefaultMediaSourceFactory by lazy {
+    DefaultMediaSourceFactory(DefaultDataSource.Factory(appContext))
+  }
 
   @OptIn(UnstableApi::class)
   private val genericMediaSourceFactory: DefaultMediaSourceFactory by lazy {
@@ -121,7 +127,11 @@ class ExoStudioAudioPreviewController(
 
             override fun onPlayerError(error: PlaybackException) {
               val sourceLabel =
-                if (activeTrackSource == MusicSource.VYNOZA_LIBRARY) "VYNOZA Library" else "Audius"
+                when (activeTrackSource) {
+                  MusicSource.VYNOZA_LIBRARY -> "VYNOZA Library"
+                  MusicSource.LOCAL_DEVICE -> "your device"
+                  MusicSource.AUDIUS -> "Audius"
+                }
               _state.update {
                 it.copy(
                   isPlaying = false,
@@ -141,10 +151,10 @@ class ExoStudioAudioPreviewController(
     activeTrackSource = track.source
     if (!track.isStreamable || track.streamUrl.isBlank()) {
       val sourceReason =
-        if (track.source == MusicSource.VYNOZA_LIBRARY) {
-          "\"${track.title}\" is not published or available for streaming yet."
-        } else {
-          "\"${track.title}\" is not streamable under its artist license."
+        when (track.source) {
+          MusicSource.VYNOZA_LIBRARY -> "\"${track.title}\" is not published or available for streaming yet."
+          MusicSource.LOCAL_DEVICE -> "\"${track.title}\" cannot be read from your device."
+          MusicSource.AUDIUS -> "\"${track.title}\" is not streamable under its artist license."
         }
       _state.update {
         it.copy(
@@ -174,11 +184,16 @@ class ExoStudioAudioPreviewController(
     }
 
     if (!sameTrack) {
+      val isLocalUri =
+        track.source == MusicSource.LOCAL_DEVICE ||
+          track.streamUrl.startsWith("content://", ignoreCase = true) ||
+          track.streamUrl.startsWith("file://", ignoreCase = true)
       val factory =
-        if (track.source == MusicSource.AUDIUS || AudiusMusicRepository.isAudiusHost(track.streamUrl)) {
-          audiusMediaSourceFactory
-        } else {
-          genericMediaSourceFactory
+        when {
+          isLocalUri -> localMediaSourceFactory
+          track.source == MusicSource.AUDIUS || AudiusMusicRepository.isAudiusHost(track.streamUrl) ->
+            audiusMediaSourceFactory
+          else -> genericMediaSourceFactory
         }
       exo.setMediaSource(factory.createMediaSource(MediaItem.fromUri(track.streamUrl)))
       exo.prepare()

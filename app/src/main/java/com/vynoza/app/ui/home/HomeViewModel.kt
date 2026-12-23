@@ -331,13 +331,17 @@ class HomeViewModel(
                   .filter { (it.authorId in followedIds || it.id == pinnedVideo?.id) && it.authorId !in blockedIds }
                   .sortedByDescending { it.createdAt?.seconds ?: 0L }
               HomeFeedTab.DRAMA ->
-                visiblePublic.filter { post ->
-                  matchesCategoryKeywords(post.caption, DRAMA_KEYWORDS)
-                }
+                visiblePublic
+                  .filter { post ->
+                    !post.moderationHidden && matchesCategoryKeywords(post.caption, DRAMA_KEYWORDS)
+                  }
+                  .sortedByDescending { it.createdAt?.seconds ?: 0L }
               HomeFeedTab.COMMUNITY ->
-                visiblePublic.filter { post ->
-                  matchesCategoryKeywords(post.caption, COMMUNITY_KEYWORDS)
-                }
+                visiblePublic
+                  .filter { post ->
+                    !post.moderationHidden && matchesCategoryKeywords(post.caption, COMMUNITY_KEYWORDS)
+                  }
+                  .sortedByDescending { it.createdAt?.seconds ?: 0L }
             }
           val creatorProfilesMap =
             creators
@@ -446,9 +450,26 @@ class HomeViewModel(
     loadMoreForYouVideos(force = true)
   }
 
+  fun refreshCurrentTab() {
+    when (_selectedTab.value) {
+      HomeFeedTab.FOR_YOU -> refreshForYouFeed()
+      HomeFeedTab.DRAMA,
+      HomeFeedTab.COMMUNITY -> {
+        noMorePaginatedVideos = false
+        loadMoreForYouVideos(force = true)
+      }
+      HomeFeedTab.FOLLOWING -> retry()
+    }
+  }
+
   fun loadMoreForYouIfNeeded(currentPage: Int, totalCount: Int) {
-    if (_selectedTab.value != HomeFeedTab.FOR_YOU) return
-    if (totalCount <= 0 || currentPage < totalCount - PAGINATION_PREFETCH_THRESHOLD) return
+    val activeTab = _selectedTab.value
+    if (activeTab == HomeFeedTab.FOLLOWING) return
+    if (activeTab == HomeFeedTab.FOR_YOU) {
+      if (totalCount <= 0 || currentPage < totalCount - PAGINATION_PREFETCH_THRESHOLD) return
+    } else if (totalCount > 0 && currentPage < totalCount - PAGINATION_PREFETCH_THRESHOLD) {
+      return
+    }
     loadMoreForYouVideos(force = false)
   }
 
@@ -501,6 +522,20 @@ class HomeViewModel(
 
   fun selectTab(tab: HomeFeedTab) {
     _selectedTab.value = tab
+    if ((tab == HomeFeedTab.DRAMA || tab == HomeFeedTab.COMMUNITY) && !noMorePaginatedVideos) {
+      val currentSuccess = (feedState.value as? UiState.Success)?.data
+      val hasMatches =
+        currentSuccess?.videos?.any { post ->
+          !post.moderationHidden &&
+            matchesCategoryKeywords(
+              post.caption,
+              if (tab == HomeFeedTab.DRAMA) DRAMA_KEYWORDS else COMMUNITY_KEYWORDS,
+            )
+        } == true
+      if (!hasMatches) {
+        loadMoreForYouVideos(force = false)
+      }
+    }
   }
 
   fun clearActionError() {
@@ -748,8 +783,42 @@ class HomeViewModel(
     const val MAX_SESSION_SEEN_IDS = 120
     const val PAGINATION_PREFETCH_THRESHOLD = 4
     const val SEED_FALLBACK_MASK = 0x5A5A5A5A5A5A5A5AL
-    val DRAMA_KEYWORDS = listOf("drama", "story", "series", "episode", "skit", "part ", "cliffhanger")
-    val COMMUNITY_KEYWORDS = listOf("community", "collab", "challenge", "creators", "duet", "together", "squad")
+    val DRAMA_KEYWORDS =
+      listOf(
+        "drama",
+        "story",
+        "storytime",
+        "series",
+        "episode",
+        "ep",
+        "skit",
+        "part",
+        "pt",
+        "cliffhanger",
+        "shortfilm",
+        "short film",
+        "plot",
+      )
+    val COMMUNITY_KEYWORDS =
+      listOf(
+        "community",
+        "collab",
+        "challenge",
+        "creators",
+        "duet",
+        "together",
+        "squad",
+        "shoutout",
+        "qna",
+        "q&a",
+        "meetup",
+        "crew",
+        "vynoza",
+      )
+    val KEYWORD_REGEX_CACHE: Map<String, Regex> =
+      (DRAMA_KEYWORDS + COMMUNITY_KEYWORDS).associateWith { kw ->
+        Regex("(?<![a-z0-9])${Regex.escape(kw)}(?![a-z0-9])")
+      }
 
     fun defaultSessionSeed(): Long =
       kotlin.random.Random.nextLong() xor System.nanoTime()
@@ -757,7 +826,9 @@ class HomeViewModel(
     fun matchesCategoryKeywords(caption: String, keywords: List<String>): Boolean {
       if (caption.isBlank()) return false
       val lower = caption.lowercase()
-      return keywords.any { kw -> lower.contains(kw) }
+      return keywords.any { kw ->
+        KEYWORD_REGEX_CACHE[kw]?.containsMatchIn(lower) ?: lower.contains(kw)
+      }
     }
   }
 }

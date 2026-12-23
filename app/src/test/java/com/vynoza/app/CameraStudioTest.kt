@@ -407,7 +407,7 @@ class CameraStudioTest {
     composeTestRule.waitForIdle()
 
     // Cycle timer to 3s and trigger shutter
-    composeTestRule.onNodeWithTag("camera_timer_button").performScrollTo().performClick()
+    composeTestRule.onNodeWithTag("camera_timer_button").assertIsDisplayed().performClick()
     composeTestRule.waitForIdle()
     assertEquals(CameraTimerOption.THREE_SECONDS, viewModel.uiState.value.timerOption)
 

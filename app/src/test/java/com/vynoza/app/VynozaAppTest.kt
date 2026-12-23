@@ -16,6 +16,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
@@ -1577,8 +1578,8 @@ class VynozaAppTest {
     composeTestRule.onNodeWithTag("public_profile_bio").assertTextEquals("Visual storyteller")
     composeTestRule.onNodeWithTag("public_profile_followers_count").assertTextContains("0")
     composeTestRule.onNodeWithTag("public_profile_following_count").assertTextContains("4")
-    // Must only count & show Bob's 1 public video (never leak private video count or tile)
-    composeTestRule.onNodeWithTag("public_profile_videos_count").assertTextContains("1")
+    // Compact public profile shows Followers / Following / Likes and only Bob's 1 public video tile
+    composeTestRule.onNodeWithTag("public_profile_likes_count").assertExists()
     composeTestRule.onNodeWithTag("public_profile_grid").performScrollToNode(hasTestTag("public_profile_video_tile_vid_bob_pub_1"))
     composeTestRule.onNodeWithTag("public_profile_video_tile_vid_bob_pub_1").assertIsDisplayed()
     composeTestRule.onNodeWithTag("public_profile_tile_views_count_vid_bob_pub_1", useUnmergedTree = true).assertTextEquals("1.5K")
@@ -1982,12 +1983,13 @@ class VynozaAppTest {
             notificationSource = backend,
             sharedCreateVm = sharedCreateVm,
             checkAppUpdatesOnStart = false,
-            cameraStudioContent = { onClose, onCaptureCompleted, _ ->
+            cameraStudioContent = { onClose, onCaptureCompleted, _, onOpenCreateHub ->
               captureCompletedCallback = onCaptureCompleted
               CameraStudioScreen(
                 viewModel = cameraVm,
                 onClose = onClose,
                 onCaptureCompleted = onCaptureCompleted,
+                onOpenCreateHub = onOpenCreateHub,
               )
             },
           )
@@ -1995,25 +1997,40 @@ class VynozaAppTest {
       }
       composeTestRule.waitForIdle()
 
-      // Tap Post (+) in bottom navigation -> opens Camera Studio immediately
+      // Tap Post (+) in bottom navigation -> opens Camera Studio directly (not Create Hub)
       composeTestRule.onNodeWithTag("nav_create").assertIsDisplayed().performClick()
       composeTestRule.waitForIdle()
 
       composeTestRule.onNodeWithTag("camera_studio_screen").assertIsDisplayed()
       composeTestRule.onNodeWithTag("camera_gallery_button").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("camera_add_sound_button").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("camera_flip_button").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("camera_nav_camera").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("camera_nav_create").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("camera_nav_live").assertDoesNotExist()
+      composeTestRule.onNodeWithTag("create_hub_screen").assertDoesNotExist()
       composeTestRule.onNodeWithTag("nav_create").assertDoesNotExist()
-      composeTestRule.onNodeWithTag("create_record_button").assertDoesNotExist()
-      composeTestRule.onNodeWithTag("create_gallery_button").assertDoesNotExist()
-      composeTestRule.onNodeWithTag("create_templates_studio_button").assertDoesNotExist()
-      composeTestRule.onNodeWithTag("create_publish_button").assertDoesNotExist()
 
-      // Close returns cleanly to Home with bottom nav restored
+      // Tapping CREATE inside Camera opens Create Hub with existing tools
+      composeTestRule.onNodeWithTag("camera_nav_create").performClick()
+      composeTestRule.waitForIdle()
+
+      composeTestRule.onNodeWithTag("create_hub_screen").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("create_hub_camera_button").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("create_hub_gallery_button").assertIsDisplayed()
+      composeTestRule.onNode(hasScrollAction()).performScrollToNode(hasTestTag("create_hub_templates_button"))
+      composeTestRule.onNodeWithTag("create_hub_templates_button").assertIsDisplayed()
+
+      // Close Create Hub returns cleanly to Camera, then close Camera returns to Home with bottom nav restored
+      composeTestRule.onNodeWithTag("create_hub_close_button").performClick()
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithTag("camera_studio_screen").assertIsDisplayed()
       composeTestRule.onNodeWithTag("camera_close_button").performClick()
       composeTestRule.waitForIdle()
       composeTestRule.onNodeWithTag("nav_create").assertIsDisplayed()
       composeTestRule.onNodeWithTag("camera_studio_screen").assertDoesNotExist()
 
-      // Re-open via Post (+) and complete capture -> transitions straight to Video Editor
+      // Re-open via Post (+) -> Camera and complete capture -> transitions straight to Video Editor
       composeTestRule.onNodeWithTag("nav_create").performClick()
       composeTestRule.waitForIdle()
       composeTestRule.onNodeWithTag("camera_studio_screen").assertIsDisplayed()

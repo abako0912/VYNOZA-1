@@ -57,17 +57,28 @@ object AudiusLicenseEvaluator {
     val attribution = formatAttribution(track)
     if (!track.isStreamable || track.streamUrl.isBlank()) {
       val sourceName =
-        if (track.source == com.vynoza.app.core.studio.MusicSource.VYNOZA_LIBRARY) {
-          "VYNOZA Library"
-        } else {
-          "Audius"
+        when (track.source) {
+          com.vynoza.app.core.studio.MusicSource.VYNOZA_LIBRARY -> "VYNOZA Library"
+          com.vynoza.app.core.studio.MusicSource.LOCAL_DEVICE -> "your device"
+          com.vynoza.app.core.studio.MusicSource.AUDIUS -> "Audius"
         }
       return MusicLicenseDecision(
         eligibility = MusicEmbedEligibility.BLOCKED_STREAM_RESTRICTED,
         canEmbed = false,
         badgeLabel = "Restricted",
         explanation =
-          "This track's streaming is unavailable on $sourceName and cannot be previewed or mixed.",
+          "This track's audio is unavailable from $sourceName and cannot be previewed or mixed.",
+        attributionText = attribution,
+      )
+    }
+
+    if (track.source == com.vynoza.app.core.studio.MusicSource.LOCAL_DEVICE) {
+      return MusicLicenseDecision(
+        eligibility = MusicEmbedEligibility.ELIGIBLE,
+        canEmbed = true,
+        badgeLabel = "Phone Audio • Local Only",
+        explanation =
+          "Selected from your device for this creation only. Personal phone audio is never uploaded or published to the public VYNOZA Music Library.",
         attributionText = attribution,
       )
     }

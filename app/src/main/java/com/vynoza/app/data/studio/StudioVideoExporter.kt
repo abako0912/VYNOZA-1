@@ -17,9 +17,13 @@ import androidx.media3.common.util.GlUtil
 import androidx.media3.common.util.Size
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.BaseGlShaderProgram
+import androidx.media3.effect.BitmapOverlay
 import androidx.media3.effect.GlEffect
 import androidx.media3.effect.GlShaderProgram
+import androidx.media3.effect.OverlayEffect
 import androidx.media3.effect.Presentation
+import androidx.media3.effect.StaticOverlaySettings
+import androidx.media3.effect.TextureOverlay
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.EditedMediaItemSequence
@@ -28,9 +32,14 @@ import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
+import com.google.common.collect.ImmutableList
 import com.vynoza.app.core.studio.AudioMixSettings
 import com.vynoza.app.core.studio.EditorMediaClip
 import com.vynoza.app.core.studio.EditorMediaKind
+import com.vynoza.app.core.studio.EditorTextAlignment
+import com.vynoza.app.core.studio.EditorTextOverlay
+import com.vynoza.app.core.studio.EditorTransitionStyle
+import com.vynoza.app.core.studio.MusicSource
 import com.vynoza.app.core.studio.MusicTrack
 import com.vynoza.app.core.studio.MusicTrimSelection
 import com.vynoza.app.core.studio.StudioEffectCatalog
@@ -58,6 +67,8 @@ import kotlin.coroutines.resume
 data class StudioExportRequest(
   val clips: List<EditorMediaClip>,
   val effectPresetId: String = StudioEffectCatalog.EFFECT_NONE_ID,
+  val transitionStyle: EditorTransitionStyle = EditorTransitionStyle.NONE,
+  val textOverlay: EditorTextOverlay = EditorTextOverlay(),
   val selectedMusic: MusicTrimSelection? = null,
   val audioMix: AudioMixSettings = AudioMixSettings(),
   val outputPrefix: String = "vynoza_edit",
@@ -428,12 +439,21 @@ class StudioVideoExporter(
       onProgress(0.03f)
       val musicFileUri: Uri? =
         if (plan.includeBackgroundMusic && request.selectedMusic != null) {
-          val ext = resolveTransientAudioExtension(request.selectedMusic.track.streamUrl)
-          val tempAudio =
-            StudioFilePaths.createTempCameraFile(context, "studio_mix_tmp", ext)
-          transientAudioFile = tempAudio
-          audioFetcher.downloadTransientAudio(context, request.selectedMusic.track, tempAudio).getOrThrow()
-          Uri.fromFile(tempAudio)
+          val selectedTrack = request.selectedMusic.track
+          if (isLocalAudioTrack(selectedTrack)) {
+            val localUri = Uri.parse(selectedTrack.streamUrl)
+            if (!StudioDraftMediaHelper.isUriReadable(context, selectedTrack.streamUrl)) {
+              throw IOException("Selected phone audio file \"${selectedTrack.title}\" could not be opened.")
+            }
+            localUri
+          } else {
+            val ext = resolveTransientAudioExtension(selectedTrack.streamUrl)
+            val tempAudio =
+              StudioFilePaths.createTempCameraFile(context, "studio_mix_tmp", ext)
+            transientAudioFile = tempAudio
+            audioFetcher.downloadTransientAudio(context, selectedTrack, tempAudio).getOrThrow()
+            Uri.fromFile(tempAudio)
+          }
         } else {
           null
         }
@@ -479,11 +499,47 @@ class StudioVideoExporter(
     plan: StudioExportPlan,
     transientMusicUri: Uri?,
   ): Composition {
-    val videoEffects = buildStudioVideoEffects(request.effectPresetId)
+    val baseVideoEffects = buildStudioVideoEffects(request.effectPresetId)
+    val overlayEffects: List<Effect> =
+      if (request.textOverlay.isVisible) {
+        val overlays: List<TextureOverlay> = listOf(StudioTextBitmapOverlay(request.textOverlay))
+        listOf(OverlayEffect(ImmutableList.copyOf(overlays)))
+      } else {
+        emptyList()
+      }
 
+    val totalClips = request.clips.size
     val editedVideoItems =
-      request.clips.zip(plan.clips).map { (clip, planned) ->
+      request.clips.zip(plan.clips).mapIndexed { index, (clip, planned) ->
         val uri = Uri.parse(clip.uriString)
+        val clipDurationUs =
+          when (clip.kind) {
+            EditorMediaKind.PHOTO -> planned.trimEndMs.coerceAtLeast(1_000L) * 1_000L
+            EditorMediaKind.VIDEO -> (planned.trimEndMs - planned.trimStartMs).coerceAtLeast(500L) * 1_000L
+          }
+        val transitionEffects: List<Effect> =
+          if (totalClips > 1 && request.transitionStyle != EditorTransitionStyle.NONE) {
+            val fadeIn = index > 0
+            val fadeOut = index < totalClips - 1
+            val fadeDurationUs =
+              when (request.transitionStyle) {
+                EditorTransitionStyle.CROSS_FADE -> 350_000L
+                EditorTransitionStyle.DIP_TO_BLACK -> 280_000L
+                EditorTransitionStyle.NONE -> 0L
+              }
+            listOf(
+              StudioClipFadeGlEffect(
+                clipDurationUs = clipDurationUs,
+                fadeDurationUs = fadeDurationUs,
+                fadeIn = fadeIn,
+                fadeOut = fadeOut,
+                softAlphaBlend = request.transitionStyle == EditorTransitionStyle.CROSS_FADE,
+              )
+            )
+          } else {
+            emptyList()
+          }
+        val clipVideoEffects = baseVideoEffects + transitionEffects + overlayEffects
         val audioProcessors: List<AudioProcessor> =
           if (planned.includeOriginalAudio && planned.originalAudioVolume < 0.999f) {
             listOf(VolumeAudioProcessor(planned.originalAudioVolume))
@@ -501,7 +557,7 @@ class StudioVideoExporter(
             EditedMediaItem.Builder(mediaItem)
               .setFrameRate(30)
               .setRemoveAudio(true)
-              .setEffects(Effects(emptyList(), videoEffects))
+              .setEffects(Effects(emptyList(), clipVideoEffects))
               .build()
           }
 
@@ -518,7 +574,7 @@ class StudioVideoExporter(
                 .build()
             val itemBuilder =
               EditedMediaItem.Builder(mediaItem)
-                .setEffects(Effects(audioProcessors, videoEffects))
+                .setEffects(Effects(audioProcessors, clipVideoEffects))
             if (!planned.includeOriginalAudio) {
               itemBuilder.setRemoveAudio(true)
             }
@@ -618,6 +674,11 @@ class StudioVideoExporter(
   }
 
   companion object {
+    internal fun isLocalAudioTrack(track: MusicTrack): Boolean =
+      track.source == MusicSource.LOCAL_DEVICE ||
+        track.streamUrl.startsWith("content://", ignoreCase = true) ||
+        track.streamUrl.startsWith("file://", ignoreCase = true)
+
     internal fun resolveTransientAudioExtension(streamUrl: String): String {
       val path = runCatching { Uri.parse(streamUrl).lastPathSegment.orEmpty() }.getOrDefault("")
       val ext = path.substringAfterLast('.', "").lowercase()
@@ -626,6 +687,156 @@ class StudioVideoExporter(
         else -> "mp3"
       }
     }
+  }
+}
+
+@OptIn(UnstableApi::class)
+private class StudioTextBitmapOverlay(
+  private val overlay: EditorTextOverlay,
+) : BitmapOverlay() {
+  private val bitmap: android.graphics.Bitmap by lazy { renderTextBitmap(overlay) }
+
+  override fun getBitmap(presentationTimeUs: Long): android.graphics.Bitmap = bitmap
+
+  override fun getOverlaySettings(presentationTimeUs: Long): StaticOverlaySettings {
+    val anchorY =
+      when (overlay.position) {
+        EditorTextAlignment.TOP -> 0.72f
+        EditorTextAlignment.CENTER -> 0f
+        EditorTextAlignment.BOTTOM -> -0.72f
+      }
+    return StaticOverlaySettings.Builder()
+      .setBackgroundFrameAnchor(0f, anchorY)
+      .build()
+  }
+
+  private fun renderTextBitmap(config: EditorTextOverlay): android.graphics.Bitmap {
+    val text = config.text.trim().take(120)
+    val fontSizePx = (44f * config.fontScale.coerceIn(0.6f, 1.8f))
+    val paint =
+      android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        color = config.colorArgb.toInt()
+        textSize = fontSizePx
+        textAlign = android.graphics.Paint.Align.CENTER
+        typeface = android.graphics.Typeface.create(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
+        setShadowLayer(8f, 0f, 3f, android.graphics.Color.argb(190, 0, 0, 0))
+      }
+    val lines = text.split('\n').flatMap { line -> wrapLine(line, paint, 600f) }.take(6)
+    val lineHeight = (paint.descent() - paint.ascent()) * 1.25f
+    val maxWidth = lines.maxOfOrNull { paint.measureText(it) } ?: 100f
+    val padX = 28f
+    val padY = 18f
+    val bmpW = (maxWidth + padX * 2f).toInt().coerceIn(64, 680)
+    val bmpH = (lines.size * lineHeight + padY * 2f).toInt().coerceIn(48, 520)
+
+    val bmp = android.graphics.Bitmap.createBitmap(bmpW, bmpH, android.graphics.Bitmap.Config.ARGB_8888)
+    val canvas = android.graphics.Canvas(bmp)
+    val bgPaint =
+      android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        color = android.graphics.Color.argb(128, 12, 10, 20)
+      }
+    canvas.drawRoundRect(
+      android.graphics.RectF(0f, 0f, bmpW.toFloat(), bmpH.toFloat()),
+      20f,
+      20f,
+      bgPaint,
+    )
+    var y = padY - paint.ascent()
+    val cx = bmpW / 2f
+    for (line in lines) {
+      canvas.drawText(line, cx, y, paint)
+      y += lineHeight
+    }
+    return bmp
+  }
+
+  private fun wrapLine(text: String, paint: android.graphics.Paint, maxWidth: Float): List<String> {
+    if (text.isBlank()) return listOf("")
+    val words = text.split(" ")
+    val out = mutableListOf<String>()
+    var current = StringBuilder()
+    for (word in words) {
+      val candidate = if (current.isEmpty()) word else "$current $word"
+      if (paint.measureText(candidate) <= maxWidth) {
+        current = StringBuilder(candidate)
+      } else {
+        if (current.isNotEmpty()) out.add(current.toString())
+        current = StringBuilder(word)
+      }
+    }
+    if (current.isNotEmpty()) out.add(current.toString())
+    return out
+  }
+}
+
+@OptIn(UnstableApi::class)
+private class StudioClipFadeGlEffect(
+  private val clipDurationUs: Long,
+  private val fadeDurationUs: Long,
+  private val fadeIn: Boolean,
+  private val fadeOut: Boolean,
+  private val softAlphaBlend: Boolean,
+) : GlEffect {
+  override fun toGlShaderProgram(context: Context, useHdr: Boolean): GlShaderProgram {
+    return object : BaseGlShaderProgram(false, 1) {
+      private val glProgram = GlProgram(VERTEX_SHADER, FRAGMENT_SHADER)
+
+      override fun configure(inputWidth: Int, inputHeight: Int): Size = Size(inputWidth, inputHeight)
+
+      override fun drawFrame(inputTexId: Int, presentationTimeUs: Long) {
+        val safeFade = fadeDurationUs.coerceAtLeast(1L).coerceAtMost(clipDurationUs / 2L)
+        var gain = 1f
+        if (fadeIn && presentationTimeUs < safeFade) {
+          val t = (presentationTimeUs.toFloat() / safeFade.toFloat()).coerceIn(0f, 1f)
+          gain = minOf(gain, if (softAlphaBlend) 0.25f + 0.75f * t else t)
+        }
+        val remaining = (clipDurationUs - presentationTimeUs).coerceAtLeast(0L)
+        if (fadeOut && remaining < safeFade) {
+          val t = (remaining.toFloat() / safeFade.toFloat()).coerceIn(0f, 1f)
+          gain = minOf(gain, if (softAlphaBlend) 0.25f + 0.75f * t else t)
+        }
+        glProgram.use()
+        glProgram.setSamplerTexIdUniform("uTexSampler", inputTexId, 0)
+        glProgram.setBufferAttribute(
+          "aFramePosition",
+          GlUtil.getNormalizedCoordinateBounds(),
+          GlUtil.HOMOGENEOUS_COORDINATE_VECTOR_SIZE,
+        )
+        glProgram.setFloatUniform("uGain", gain)
+        glProgram.bindAttributesAndUniforms()
+        GLES20.glClearColor(0f, 0f, 0f, 1f)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        GlUtil.checkGlError()
+      }
+
+      override fun release() {
+        super.release()
+        glProgram.delete()
+      }
+    }
+  }
+
+  private companion object {
+    const val VERTEX_SHADER = """
+attribute vec4 aFramePosition;
+varying vec2 vTexSamplingCoord;
+void main() {
+  gl_Position = aFramePosition;
+  vTexSamplingCoord = vec2(aFramePosition.x * 0.5 + 0.5, aFramePosition.y * 0.5 + 0.5);
+}
+"""
+    const val FRAGMENT_SHADER = """
+precision mediump float;
+uniform sampler2D uTexSampler;
+uniform float uGain;
+varying vec2 vTexSamplingCoord;
+
+void main() {
+  vec4 base = texture2D(uTexSampler, vTexSamplingCoord);
+  gl_FragColor = vec4(base.rgb * uGain, base.a);
+}
+"""
   }
 }
 

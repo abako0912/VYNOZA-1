@@ -213,6 +213,10 @@
     <string name="camera_studio_layout">Layout</string>
     <string name="camera_studio_effects">Effects</string>
     <string name="camera_studio_gallery">Gallery</string>
+    <string name="camera_studio_upload">Upload</string>
+    <string name="camera_studio_remove_sound">Remove sound</string>
+    <string name="camera_studio_tab_camera">CAMERA</string>
+    <string name="camera_studio_tab_create">CREATE</string>
     <string name="camera_studio_permission_title">Camera Access Needed</string>
     <string name="camera_studio_permission_body">Grant Camera and Microphone access to record videos and capture photos, or pick media from your gallery or create a Text card.</string>
     <string name="camera_studio_grant_permission">Allow Camera &amp; Mic</string>
@@ -575,5 +579,43 @@
     <string name="settings_storage_cache_limit_title">Offline video cache limit</string>
     <string name="settings_storage_video_cache_label">Cached Video Playback Data</string>
     <string name="stories_section_label">Stories</string>
+    <string name="profile_likes">Likes</string>
+
+    <!-- Create Hub -->
+    <string name="create_hub_close">Close Create Hub</string>
+    <string name="create_hub_title">Create</string>
+    <string name="create_hub_subtitle">Record, edit, pick music, or start from a reusable template.</string>
+    <string name="create_hub_camera_title">Camera</string>
+    <string name="create_hub_camera_subtitle">Record clips or capture photos with studio effects &amp; sounds</string>
+    <string name="create_hub_gallery_title">Gallery</string>
+    <string name="create_hub_gallery_subtitle">Photos &amp; videos</string>
+    <string name="create_hub_photo_title">Photo</string>
+    <string name="create_hub_photo_subtitle">Build photo reels</string>
+    <string name="create_hub_text_title">Text</string>
+    <string name="create_hub_text_subtitle">Styled text post</string>
+    <string name="create_hub_video_title">Video</string>
+    <string name="create_hub_video_subtitle">Trim &amp; mix clips</string>
+    <string name="create_hub_templates_title">Templates</string>
+    <string name="create_hub_templates_subtitle">Preview real video templates &amp; drop in your media</string>
+    <string name="create_hub_music_hint">Pick audio from VYNOZA Library, Audius, or your phone inside Camera &amp; Editor.</string>
+    <string name="create_hub_drafts_title">Saved Drafts</string>
+
+    <!-- Local Phone Audio -->
+    <string name="music_studio_from_phone_title">Audio from My Phone</string>
+    <string name="music_studio_from_phone_note">Selected files stay strictly on your device for this video edit and are never uploaded to the public VYNOZA Music Library.</string>
+    <string name="music_studio_pick_phone_audio">Pick Audio from Phone</string>
+
+    <!-- Reusable Templates & Admin Template Manager -->
+    <string name="templates_gallery_title">Templates</string>
+    <string name="templates_gallery_local_fx">Local FX Studio</string>
+    <string name="templates_use_this_template">Use This Template</string>
+    <string name="templates_replay">Replay preview</string>
+    <string name="templates_pause">Pause preview</string>
+    <string name="templates_play">Play preview</string>
+    <string name="templates_empty_title">No published templates yet</string>
+    <string name="templates_empty_subtitle">When the VYNOZA owner publishes reusable templates, they will appear here ready to preview and use.</string>
+    <string name="admin_templates_title">Template Manager</string>
+    <string name="admin_templates_subtitle">Upload MP4 previews, covers, and manage reusable video templates</string>
 </resources>
+
 

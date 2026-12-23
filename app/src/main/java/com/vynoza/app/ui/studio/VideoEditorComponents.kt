@@ -29,9 +29,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Casino
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.GraphicEq
@@ -42,6 +45,7 @@ import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.TextFields
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
@@ -100,6 +104,9 @@ import com.vynoza.app.core.studio.CreateStudioDraft
 import com.vynoza.app.core.studio.DraftPrivacy
 import com.vynoza.app.core.studio.EditorMediaClip
 import com.vynoza.app.core.studio.EditorMediaKind
+import com.vynoza.app.core.studio.EditorTextAlignment
+import com.vynoza.app.core.studio.EditorTransitionStyle
+import com.vynoza.app.core.studio.MusicTrack
 import com.vynoza.app.core.studio.StudioEffectCatalog
 import com.vynoza.app.data.studio.StudioMediaProcessor
 import com.vynoza.app.ui.theme.VynozaWarning
@@ -274,6 +281,37 @@ fun VideoEditorViewport(
         )
       }
 
+      if (!showExported && uiState.textOverlay.isVisible) {
+        val overlayAlignment =
+          when (uiState.textOverlay.position) {
+            EditorTextAlignment.TOP -> Alignment.TopCenter
+            EditorTextAlignment.CENTER -> Alignment.Center
+            EditorTextAlignment.BOTTOM -> Alignment.BottomCenter
+          }
+        Surface(
+          shape = RoundedCornerShape(10.dp),
+          color = Color(0x800C0A14),
+          modifier =
+            Modifier
+              .align(overlayAlignment)
+              .padding(horizontal = 18.dp, vertical = 18.dp)
+              .testTag("editor_preview_text_overlay"),
+        ) {
+          Text(
+            text = uiState.textOverlay.text,
+            color = Color(uiState.textOverlay.colorArgb),
+            style =
+              MaterialTheme.typography.titleMedium.copy(
+                fontWeight = FontWeight.Bold,
+                fontSize = MaterialTheme.typography.titleMedium.fontSize * uiState.textOverlay.fontScale.coerceIn(0.7f, 1.6f),
+              ),
+            maxLines = 4,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+          )
+        }
+      }
+
       if (playerError != null) {
         Surface(
           shape = RoundedCornerShape(10.dp),
@@ -395,8 +433,16 @@ fun VideoEditorClipAndTrimSection(
   onSelectClip: (Int) -> Unit,
   onAddGalleryMedia: () -> Unit,
   onRemoveClip: (String) -> Unit,
+  onMoveClipLeft: (Int) -> Unit,
+  onMoveClipRight: (Int) -> Unit,
   onUpdateClipTrim: (String, Long, Long) -> Unit,
   onSelectEffect: (String) -> Unit,
+  onRandomEffect: () -> Unit,
+  onSelectTransition: (EditorTransitionStyle) -> Unit,
+  onUpdateTextOverlayText: (String) -> Unit,
+  onUpdateTextOverlayPosition: (EditorTextAlignment) -> Unit,
+  onUpdateTextOverlayColor: (Long) -> Unit,
+  onUpdateTextOverlayScale: (Float) -> Unit,
   modifier: Modifier = Modifier,
 ) {
   Column(
@@ -546,10 +592,142 @@ fun VideoEditorClipAndTrimSection(
             )
           }
         }
+        // Clip Reorder Controls when multiple clips exist
+        if (uiState.clips.size > 1) {
+          val idx = uiState.selectedClipIndex
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Text(
+              text = "Order Clip #${idx + 1}:",
+              style = MaterialTheme.typography.labelSmall,
+              color = VynozaTextSecondary,
+              modifier = Modifier.weight(1f),
+            )
+            OutlinedButton(
+              onClick = { onMoveClipLeft(idx) },
+              enabled = idx > 0,
+              contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+              modifier = Modifier.height(40.dp).testTag("editor_move_clip_left"),
+            ) {
+              Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Move clip earlier", modifier = Modifier.size(16.dp))
+              Spacer(modifier = Modifier.width(4.dp))
+              Text("Earlier", style = MaterialTheme.typography.labelSmall)
+            }
+            OutlinedButton(
+              onClick = { onMoveClipRight(idx) },
+              enabled = idx < uiState.clips.lastIndex,
+              contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+              modifier = Modifier.height(40.dp).testTag("editor_move_clip_right"),
+            ) {
+              Text("Later", style = MaterialTheme.typography.labelSmall)
+              Spacer(modifier = Modifier.width(4.dp))
+              Icon(Icons.AutoMirrored.Rounded.ArrowForward, contentDescription = "Move clip later", modifier = Modifier.size(16.dp))
+            }
+          }
+        }
       }
     }
 
-    // Visual Filter / Effect Strip
+    // Visual Filter / Effect Strip with swatches, Random Filter & Reset
+    Surface(
+      shape = RoundedCornerShape(18.dp),
+      color = VynozaSurfaceElevated,
+      border = BorderStroke(1.dp, VynozaBorderSubtle),
+      modifier = Modifier.fillMaxWidth(),
+    ) {
+      Column(
+        modifier = Modifier.padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = VynozaLavenderSoft, modifier = Modifier.size(18.dp))
+            Text(
+              text = "Filters & Effects",
+              style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+              color = Color.White,
+            )
+          }
+          Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (uiState.effectPresetId != StudioEffectCatalog.EFFECT_NONE_ID) {
+              TextButton(
+                onClick = { onSelectEffect(StudioEffectCatalog.EFFECT_NONE_ID) },
+                modifier = Modifier.testTag("editor_reset_effect_button"),
+              ) {
+                Text("Reset", color = VynozaTextSecondary)
+              }
+            }
+            OutlinedButton(
+              onClick = onRandomEffect,
+              contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+              border = BorderStroke(1.dp, VynozaPurplePrimary.copy(alpha = 0.7f)),
+              modifier = Modifier.height(38.dp).testTag("editor_random_filter_button"),
+            ) {
+              Icon(Icons.Rounded.Casino, contentDescription = null, modifier = Modifier.size(16.dp), tint = VynozaLavenderSoft)
+              Spacer(modifier = Modifier.width(4.dp))
+              Text("Random", style = MaterialTheme.typography.labelMedium, color = VynozaLavenderSoft)
+            }
+          }
+        }
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+          items(StudioEffectCatalog.presets, key = { it.id }) { preset ->
+            val selected = preset.id == uiState.effectPresetId
+            val accent = Color(preset.accentColorArgb)
+            Surface(
+              onClick = { onSelectEffect(preset.id) },
+              shape = RoundedCornerShape(14.dp),
+              color = if (selected) VynozaVioletContainer else VynozaSurfaceDeep,
+              border = BorderStroke(if (selected) 2.dp else 1.dp, if (selected) VynozaPurplePrimary else VynozaBorderSubtle),
+              modifier = Modifier.width(82.dp).testTag("editor_effect_${preset.id}"),
+            ) {
+              Column(
+                modifier = Modifier.padding(8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+              ) {
+                Box(
+                  modifier = Modifier
+                    .size(46.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(
+                      androidx.compose.ui.graphics.Brush.linearGradient(
+                        colors = listOf(accent, accent.copy(alpha = 0.35f), VynozaObsidian)
+                      )
+                    ),
+                  contentAlignment = Alignment.Center,
+                ) {
+                  Text(
+                    text = preset.badge.take(4),
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                    color = Color.White,
+                    maxLines = 1,
+                  )
+                }
+                Text(
+                  text = preset.name,
+                  style = MaterialTheme.typography.labelSmall,
+                  color = if (selected) VynozaLavenderSoft else VynozaTextSecondary,
+                  maxLines = 1,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Clip Transitions Card
     Surface(
       shape = RoundedCornerShape(18.dp),
       color = VynozaSurfaceElevated,
@@ -560,24 +738,21 @@ fun VideoEditorClipAndTrimSection(
         modifier = Modifier.padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
       ) {
+        Text(
+          text = "Clip Transitions",
+          style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+          color = Color.White,
+        )
         Row(
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-          Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = VynozaLavenderSoft, modifier = Modifier.size(18.dp))
-          Text(
-            text = "Color Grade & Effect",
-            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-            color = Color.White,
-          )
-        }
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-          items(StudioEffectCatalog.presets, key = { it.id }) { preset ->
-            val selected = preset.id == uiState.effectPresetId
+          EditorTransitionStyle.entries.forEach { style ->
+            val selected = uiState.transitionStyle == style
             FilterChip(
               selected = selected,
-              onClick = { onSelectEffect(preset.id) },
-              label = { Text(preset.name) },
+              onClick = { onSelectTransition(style) },
+              label = { Text(style.label) },
               colors =
                 FilterChipDefaults.filterChipColors(
                   selectedContainerColor = VynozaVioletContainer,
@@ -585,9 +760,114 @@ fun VideoEditorClipAndTrimSection(
                   containerColor = VynozaSurfaceDeep,
                   labelColor = VynozaTextSecondary,
                 ),
-              modifier = Modifier.testTag("editor_effect_${preset.id}"),
+              modifier = Modifier.testTag("editor_transition_${style.wireValue}"),
             )
           }
+        }
+        Text(
+          text =
+            if (uiState.clips.size > 1) {
+              uiState.transitionStyle.description + " (rendered on MP4 export)."
+            } else {
+              "Add a second clip to apply transitions between cuts on export."
+            },
+          style = MaterialTheme.typography.bodySmall,
+          color = VynozaTextMuted,
+        )
+      }
+    }
+
+    // Text Overlay Card
+    Surface(
+      shape = RoundedCornerShape(18.dp),
+      color = VynozaSurfaceElevated,
+      border = BorderStroke(1.dp, VynozaBorderSubtle),
+      modifier = Modifier.fillMaxWidth(),
+    ) {
+      Column(
+        modifier = Modifier.padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          Icon(Icons.Rounded.TextFields, contentDescription = null, tint = VynozaLavenderSoft, modifier = Modifier.size(18.dp))
+          Text(
+            text = "Text Overlay",
+            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+            color = Color.White,
+          )
+        }
+        OutlinedTextField(
+          value = uiState.textOverlay.text,
+          onValueChange = onUpdateTextOverlayText,
+          placeholder = { Text("Add on-screen text (optional)...", color = VynozaTextMuted) },
+          singleLine = false,
+          maxLines = 3,
+          shape = RoundedCornerShape(12.dp),
+          colors =
+            OutlinedTextFieldDefaults.colors(
+              focusedContainerColor = VynozaSurfaceDeep,
+              unfocusedContainerColor = VynozaSurfaceDeep,
+              focusedBorderColor = VynozaPurplePrimary,
+              unfocusedBorderColor = VynozaBorderSubtle,
+              focusedTextColor = Color.White,
+              unfocusedTextColor = Color.White,
+            ),
+          modifier = Modifier.fillMaxWidth().testTag("editor_text_overlay_input"),
+        )
+        if (uiState.textOverlay.isVisible) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            EditorTextAlignment.entries.forEach { pos ->
+              FilterChip(
+                selected = uiState.textOverlay.position == pos,
+                onClick = { onUpdateTextOverlayPosition(pos) },
+                label = { Text(pos.label) },
+                modifier = Modifier.testTag("editor_text_pos_${pos.wireValue}"),
+              )
+            }
+          }
+          val palette = listOf(0xFFFFFFFFL, 0xFFE9D5FFL, 0xFFFDE047L, 0xFF38BDF8L, 0xFFFB7185L)
+          Row(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            palette.forEach { argb ->
+              val isSelected = uiState.textOverlay.colorArgb == argb
+              Box(
+                modifier = Modifier
+                  .size(34.dp)
+                  .clip(CircleShape)
+                  .background(Color(argb))
+                  .clickable { onUpdateTextOverlayColor(argb) }
+                  .testTag("editor_text_color_${argb.toString(16)}"),
+                contentAlignment = Alignment.Center,
+              ) {
+                if (isSelected) {
+                  Box(
+                    modifier = Modifier.size(12.dp).clip(CircleShape).background(VynozaObsidian)
+                  )
+                }
+              }
+            }
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+              text = "Size ${(uiState.textOverlay.fontScale * 100).toInt()}%",
+              style = MaterialTheme.typography.labelSmall,
+              color = VynozaTextSecondary,
+            )
+          }
+          Slider(
+            value = uiState.textOverlay.fontScale,
+            onValueChange = onUpdateTextOverlayScale,
+            valueRange = 0.7f..1.6f,
+            modifier = Modifier.fillMaxWidth().testTag("editor_text_scale_slider"),
+          )
         }
       }
     }
@@ -599,6 +879,7 @@ fun VideoEditorAudioMixSection(
   uiState: VideoEditorUiState,
   onOpenMusicPicker: () -> Unit,
   onRemoveMusic: () -> Unit,
+  onSelectSuggestedTrack: (MusicTrack) -> Unit = {},
   onOriginalVolumeChange: (Float) -> Unit,
   onMusicVolumeChange: (Float) -> Unit,
   onSyncOffsetChange: (Long) -> Unit,
@@ -655,6 +936,43 @@ fun VideoEditorAudioMixSection(
                 else stringResource(R.string.video_editor_change_music),
               style = MaterialTheme.typography.labelMedium,
             )
+          }
+        }
+      }
+
+      if (uiState.suggestedTracks.isNotEmpty()) {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+          Text(
+            text = "Suggested from VYNOZA Library",
+            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+            color = VynozaLavenderSoft,
+          )
+          LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth().testTag("editor_suggested_music_row"),
+          ) {
+            items(uiState.suggestedTracks, key = { it.id }) { track ->
+              val isSelected = uiState.selectedMusic?.track?.id == track.id
+              FilterChip(
+                selected = isSelected,
+                onClick = { onSelectSuggestedTrack(track) },
+                leadingIcon = {
+                  Icon(
+                    Icons.Rounded.MusicNote,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                  )
+                },
+                label = {
+                  Text(
+                    text = track.title.take(22),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                },
+                modifier = Modifier.testTag("editor_suggested_track_${track.id}"),
+              )
+            }
           }
         }
       }
