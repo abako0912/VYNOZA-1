@@ -6814,6 +6814,76 @@ test("Admin Template Manager endpoints enforce owner-only access, Cloudinary sig
   const listJson = await listRes.json();
   assert.equal(listJson.templates.length, 1);
 
+  // 6. V2 recipeJson validation & round-trip
+  const badRecipeRes = await handleRequest(
+    new Request("https://worker.test/templates/admin/save", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ownerJwt}`,
+        "x-vynoza-installation-id": "inst_owner",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        templateId: "tpl_demo_v2",
+        name: "Bad Recipe",
+        status: "draft",
+        recipeJson: JSON.stringify({ aspectRatio: "21:9", slots: [] }),
+      }),
+    }),
+    env,
+    { fetchImpl: mockFetch }
+  );
+  assert.equal(badRecipeRes.status, 400);
+
+  const validRecipeJson = JSON.stringify({
+    schemaVersion: 2,
+    aspectRatio: "4:5",
+    fps: 30,
+    slots: [
+      { id: "s0", index: 0, mediaType: "photo", durationMs: 2000, fitMode: "crop_fill", animation: "ken_burns_in", transitionOut: "cross_fade" },
+      { id: "s1", index: 1, mediaType: "video", durationMs: 3000, fitMode: "fit_center", animation: "pan_left", transitionOut: "flash_white" },
+    ],
+    textOverlays: [
+      { id: "t0", placeholder: "Hello", fontFamily: "serif_editorial", alignment: "center", animation: "pop_in" },
+    ],
+    music: {
+      trackId: "m_1",
+      title: "Pulse",
+      streamUrl: "https://res.cloudinary.com/idkq3e9l/video/upload/vynoza/music/pulse.mp3",
+      bpm: 120,
+    },
+  });
+  const saveV2Res = await handleRequest(
+    new Request("https://worker.test/templates/admin/save", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ownerJwt}`,
+        "x-vynoza-installation-id": "inst_owner",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        templateId: "tpl_demo_v2",
+        name: "V2 Universal",
+        category: "photo_beat",
+        status: "published",
+        featured: true,
+        requiredPhotoCount: 1,
+        requiredVideoCount: 1,
+        durationMs: 5000,
+        previewVideoUrl: "https://res.cloudinary.com/idkq3e9l/video/upload/v1/vynoza/templates/tpl_demo_v2_preview.mp4",
+        previewVideoPublicId: "vynoza/templates/tpl_demo_v2_preview",
+        schemaVersion: 2,
+        recipeJson: validRecipeJson,
+      }),
+    }),
+    env,
+    { fetchImpl: mockFetch }
+  );
+  assert.equal(saveV2Res.status, 200);
+  const saveV2Json = await saveV2Res.json();
+  assert.equal(saveV2Json.template.schemaVersion, 2);
+  assert.equal(saveV2Json.template.recipeJson, validRecipeJson);
+
   const delRes = await handleRequest(
     new Request("https://worker.test/templates/admin/delete", {
       method: "POST",
@@ -6828,6 +6898,21 @@ test("Admin Template Manager endpoints enforce owner-only access, Cloudinary sig
     { fetchImpl: mockFetch }
   );
   assert.equal(delRes.status, 200);
+
+  const delV2Res = await handleRequest(
+    new Request("https://worker.test/templates/admin/delete", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${ownerJwt}`,
+        "x-vynoza-installation-id": "inst_owner",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ templateId: "tpl_demo_v2" }),
+    }),
+    env,
+    { fetchImpl: mockFetch }
+  );
+  assert.equal(delV2Res.status, 200);
   assert.equal(savedTemplates.size, 0);
 });
 

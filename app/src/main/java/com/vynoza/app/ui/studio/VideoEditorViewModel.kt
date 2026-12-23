@@ -16,6 +16,10 @@ import com.vynoza.app.core.studio.EditorTransitionStyle
 import com.vynoza.app.core.studio.MusicTrack
 import com.vynoza.app.core.studio.MusicTrimSelection
 import com.vynoza.app.core.studio.StudioEffectCatalog
+import com.vynoza.app.core.templates.TemplateRecipe
+import com.vynoza.app.core.templates.TemplateRecipeEngine
+import com.vynoza.app.core.templates.TemplateRecipeMusic
+import com.vynoza.app.core.templates.TemplateTransitionType
 import com.vynoza.app.data.music.AudiusLicenseEvaluator
 import com.vynoza.app.data.music.MusicLicenseDecision
 import com.vynoza.app.data.music.StudioAudioPreviewController
@@ -55,6 +59,7 @@ data class VideoEditorUiState(
   val createdAtMs: Long,
   val title: String = "",
   val templateId: String? = null,
+  val templateRecipe: TemplateRecipe? = null,
   val clips: List<EditorMediaClip> = emptyList(),
   val selectedClipIndex: Int = 0,
   val missingClipIds: Set<String> = emptySet(),
@@ -77,6 +82,7 @@ data class VideoEditorUiState(
   val isMusicSheetOpen: Boolean = false,
   val isPreviewPlaying: Boolean = true,
   val isPreviewingExported: Boolean = false,
+  val isPreviewingTemplateSequence: Boolean = false,
   val previewPositionMs: Long = 0L,
   val exportState: VideoEditorExportState = VideoEditorExportState.Idle,
   val isSavingDraft: Boolean = false,
@@ -142,6 +148,7 @@ class VideoEditorViewModel(
         createdAtMs = initialDraft.createdAtMs,
         title = initialDraft.title,
         templateId = initialDraft.templateId,
+        templateRecipe = initialDraft.templateRecipe,
         clips = initialDraft.clips,
         effectPresetId = initialDraft.effectPresetId,
         transitionStyle = initialDraft.transitionStyle,
@@ -154,6 +161,7 @@ class VideoEditorViewModel(
         caption = initialDraft.caption,
         hashtags = initialDraft.hashtags,
         mentions = initialDraft.mentions,
+        isPreviewingTemplateSequence = initialDraft.templateRecipe != null,
         privacy = initialDraft.privacy,
       )
     )
@@ -247,9 +255,25 @@ class VideoEditorViewModel(
         return@update cur.copy(errorMessage = "Keep at least one clip in the editor.")
       }
       val nextClips = cur.clips.filterNot { it.id == clipId }
+      val removedClip = cur.clips.firstOrNull { it.id == clipId }
       val nextIdx = cur.selectedClipIndex.coerceIn(0, (nextClips.size - 1).coerceAtLeast(0))
+      val nextRecipe =
+        cur.templateRecipe?.let { recipe ->
+          val nextSlots =
+            if (removedClip?.templateSlotId != null) {
+              recipe.slots.filterNot { it.id == removedClip.templateSlotId }
+            } else {
+              recipe.slots
+            }
+          if (nextSlots.isNotEmpty()) {
+            recipe.copy(slots = TemplateRecipeEngine.computeTimeline(nextSlots))
+          } else {
+            recipe
+          }
+        }
       cur.copy(
         clips = nextClips,
+        templateRecipe = nextRecipe,
         selectedClipIndex = nextIdx,
         missingClipIds = cur.missingClipIds - clipId,
         exportState = VideoEditorExportState.Idle,
@@ -286,8 +310,30 @@ class VideoEditorViewModel(
             clip.copy(trimStartMs = safeStart, trimEndMs = safeEnd)
           }
         }
+      val updatedClip = updatedClips.firstOrNull { it.id == clipId }
+      val nextRecipe =
+        cur.templateRecipe?.let { recipe ->
+          if (updatedClip == null) {
+            recipe
+          } else {
+            val nextSlots =
+              recipe.slots.map { slot ->
+                if (slot.id == updatedClip.templateSlotId) {
+                  val newDur = updatedClip.effectiveDurationMs.coerceIn(500L, 60_000L)
+                  slot.copy(
+                    durationMs = newDur,
+                    trimStartMs = if (updatedClip.kind == EditorMediaKind.VIDEO) updatedClip.trimStartMs else 0L,
+                  )
+                } else {
+                  slot
+                }
+              }
+            recipe.copy(slots = TemplateRecipeEngine.computeTimeline(nextSlots))
+          }
+        }
       cur.copy(
         clips = updatedClips,
+        templateRecipe = nextRecipe,
         exportState = VideoEditorExportState.Idle,
         isPreviewingExported = false,
       )
@@ -310,8 +356,17 @@ class VideoEditorViewModel(
           index - 1 -> index
           else -> cur.selectedClipIndex
         }
+      val nextRecipe =
+        cur.templateRecipe?.let { recipe ->
+          if (index < recipe.slots.size && index - 1 < recipe.slots.size) {
+            recipe.copy(slots = TemplateRecipeEngine.reorderSlot(recipe.slots, index, index - 1))
+          } else {
+            recipe
+          }
+        }
       cur.copy(
         clips = mutable,
+        templateRecipe = nextRecipe,
         selectedClipIndex = nextSelected,
         exportState = VideoEditorExportState.Idle,
         isPreviewingExported = false,
@@ -331,8 +386,17 @@ class VideoEditorViewModel(
           index + 1 -> index
           else -> cur.selectedClipIndex
         }
+      val nextRecipe =
+        cur.templateRecipe?.let { recipe ->
+          if (index < recipe.slots.size && index + 1 < recipe.slots.size) {
+            recipe.copy(slots = TemplateRecipeEngine.reorderSlot(recipe.slots, index, index + 1))
+          } else {
+            recipe
+          }
+        }
       cur.copy(
         clips = mutable,
+        templateRecipe = nextRecipe,
         selectedClipIndex = nextSelected,
         exportState = VideoEditorExportState.Idle,
         isPreviewingExported = false,
@@ -344,6 +408,7 @@ class VideoEditorViewModel(
     _uiState.update { cur ->
       cur.copy(
         effectPresetId = effectPresetId,
+        templateRecipe = cur.templateRecipe?.copy(globalEffectPresetId = effectPresetId),
         exportState = VideoEditorExportState.Idle,
         isPreviewingExported = false,
       )
@@ -368,9 +433,26 @@ class VideoEditorViewModel(
   }
 
   fun selectTransition(style: EditorTransitionStyle) {
+    val mapped = TemplateTransitionType.fromLegacy(style)
     _uiState.update { cur ->
+      val nextRecipe =
+        cur.templateRecipe?.let { recipe ->
+          val nextSlots =
+            recipe.slots.mapIndexed { idx, slot ->
+              if (idx < recipe.slots.lastIndex) {
+                slot.copy(
+                  transitionOut = mapped,
+                  transitionDurationMs = if (mapped == TemplateTransitionType.NONE) 0L else slot.transitionDurationMs.coerceAtLeast(350L),
+                )
+              } else {
+                slot
+              }
+            }
+          recipe.copy(slots = nextSlots)
+        }
       cur.copy(
         transitionStyle = style,
+        templateRecipe = nextRecipe,
         exportState = VideoEditorExportState.Idle,
         isPreviewingExported = false,
       )
@@ -378,9 +460,25 @@ class VideoEditorViewModel(
   }
 
   fun updateTextOverlayText(text: String) {
+    val clampedText = text.take(120)
     _uiState.update { cur ->
+      val nextRecipe =
+        cur.templateRecipe?.let { recipe ->
+          val editIdx = recipe.textOverlays.indexOfFirst { it.editable }.takeIf { it >= 0 } ?: -1
+          if (editIdx >= 0) {
+            recipe.copy(
+              textOverlays =
+                recipe.textOverlays.mapIndexed { idx, ov ->
+                  if (idx == editIdx) ov.copy(text = clampedText) else ov
+                }
+            )
+          } else {
+            recipe
+          }
+        }
       cur.copy(
-        textOverlay = cur.textOverlay.copy(text = text.take(120)),
+        textOverlay = cur.textOverlay.copy(text = clampedText),
+        templateRecipe = nextRecipe,
         exportState = VideoEditorExportState.Idle,
         isPreviewingExported = false,
       )
@@ -434,8 +532,27 @@ class VideoEditorViewModel(
     audioPreviewController?.setVolume(_uiState.value.audioMix.musicVolume)
     val decision = AudiusLicenseEvaluator.evaluate(selection.track)
     _uiState.update { cur ->
+      val nextRecipe =
+        cur.templateRecipe?.let { recipe ->
+          recipe.copy(
+            music =
+              TemplateRecipeMusic(
+                trackId = selection.track.id,
+                title = selection.track.title,
+                artistName = selection.track.artistName,
+                streamUrl = selection.track.streamUrl,
+                startOffsetMs = selection.clampedStartMs,
+                volume = cur.audioMix.musicVolume,
+                fadeInMs = recipe.music?.fadeInMs ?: 0L,
+                fadeOutMs = recipe.music?.fadeOutMs ?: 400L,
+                bpm = recipe.music?.bpm ?: 0,
+                beatMarkersMs = recipe.music?.beatMarkersMs ?: emptyList(),
+              )
+          )
+        }
       cur.copy(
         selectedMusic = selection,
+        templateRecipe = nextRecipe,
         musicLicenseDecision = decision,
         isMusicSheetOpen = false,
         exportState = VideoEditorExportState.Idle,
@@ -450,6 +567,7 @@ class VideoEditorViewModel(
     _uiState.update { cur ->
       cur.copy(
         selectedMusic = null,
+        templateRecipe = cur.templateRecipe?.copy(music = null),
         musicLicenseDecision = AudiusLicenseEvaluator.evaluate(null),
         audioMix = cur.audioMix.copy(syncOffsetMs = 0L),
         exportState = VideoEditorExportState.Idle,
@@ -460,9 +578,11 @@ class VideoEditorViewModel(
   }
 
   fun updateOriginalAudioVolume(volume: Float) {
+    val clamped = volume.coerceIn(0f, 1f)
     _uiState.update { cur ->
       cur.copy(
-        audioMix = cur.audioMix.copy(originalAudioVolume = volume.coerceIn(0f, 1f)),
+        audioMix = cur.audioMix.copy(originalAudioVolume = clamped),
+        templateRecipe = cur.templateRecipe?.copy(originalAudioVolume = clamped),
         exportState = VideoEditorExportState.Idle,
         isPreviewingExported = false,
       )
@@ -476,8 +596,16 @@ class VideoEditorViewModel(
       pauseSyncedMusicPreview()
     }
     _uiState.update { cur ->
+      val nextRecipe =
+        cur.templateRecipe?.let { recipe ->
+          recipe.copy(
+            musicVolume = clamped,
+            music = recipe.music?.copy(volume = clamped),
+          )
+        }
       cur.copy(
         audioMix = cur.audioMix.copy(musicVolume = clamped),
+        templateRecipe = nextRecipe,
         exportState = VideoEditorExportState.Idle,
         isPreviewingExported = false,
         errorMessage = null,
@@ -515,6 +643,18 @@ class VideoEditorViewModel(
     _uiState.update { it.copy(isPreviewingExported = previewExported, previewPositionMs = 0L) }
   }
 
+  fun setPreviewingTemplateSequence(enabled: Boolean) {
+    val cur = _uiState.value
+    if (enabled && cur.templateRecipe == null) return
+    _uiState.update {
+      it.copy(
+        isPreviewingTemplateSequence = enabled,
+        isPreviewingExported = if (enabled) false else it.isPreviewingExported,
+        previewPositionMs = 0L,
+      )
+    }
+  }
+
   fun onPreviewProgressTick(globalPositionMs: Long) {
     val cur = _uiState.value
     _uiState.update { it.copy(previewPositionMs = globalPositionMs.coerceAtLeast(0L)) }
@@ -537,7 +677,20 @@ class VideoEditorViewModel(
     }
 
     val previewCtrl = audioPreviewController ?: return
-    previewCtrl.setVolume(cur.audioMix.musicVolume)
+    val recipeMusic = cur.templateRecipe?.music
+    val effectiveTotalMs = cur.totalDurationMs.coerceAtLeast(500L)
+    var fadeEnv = 1f
+    if (recipeMusic != null) {
+      val elapsedMusicMs = (globalPositionMs - offsetMs).coerceAtLeast(0L)
+      if (recipeMusic.fadeInMs > 0L && elapsedMusicMs < recipeMusic.fadeInMs) {
+        fadeEnv = minOf(fadeEnv, (elapsedMusicMs.toFloat() / recipeMusic.fadeInMs.toFloat()).coerceIn(0f, 1f))
+      }
+      val remainingMusicMs = (effectiveTotalMs - offsetMs - elapsedMusicMs).coerceAtLeast(0L)
+      if (recipeMusic.fadeOutMs > 0L && remainingMusicMs < recipeMusic.fadeOutMs) {
+        fadeEnv = minOf(fadeEnv, (remainingMusicMs.toFloat() / recipeMusic.fadeOutMs.toFloat()).coerceIn(0f, 1f))
+      }
+    }
+    previewCtrl.setVolume((cur.audioMix.musicVolume * fadeEnv).coerceIn(0f, 1f))
     val targetAudioMs =
       music.clampedStartMs + ((globalPositionMs - offsetMs) % music.clampedDurationMs)
     val previewState = previewCtrl.state.value
@@ -701,6 +854,7 @@ class VideoEditorViewModel(
               textOverlay = cur.textOverlay,
               selectedMusic = cur.selectedMusic,
               audioMix = cur.audioMix,
+              templateRecipe = cur.templateRecipe,
             )
           val result =
             videoExporter.exportEditedVideo(context.applicationContext, request) { progress ->
@@ -901,6 +1055,7 @@ class VideoEditorViewModel(
       transitionStyle = transitionStyle,
       textOverlay = textOverlay,
       templateId = templateId,
+      templateRecipe = templateRecipe,
       coverFrameUriString = coverFrameUriString,
       coverTimestampMs = coverTimestampMs,
       caption = caption,

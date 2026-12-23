@@ -3646,10 +3646,118 @@ function isValidCloudinaryTemplateUrl(urlString, cloudName, resourceType, expect
   return pattern.test(urlString);
 }
 
+const ALLOWED_TEMPLATE_ASPECT_RATIOS = new Set(["9:16", "4:5", "1:1", "16:9"]);
+const ALLOWED_TEMPLATE_SLOT_TYPES = new Set(["photo", "video", "any"]);
+const ALLOWED_TEMPLATE_FIT_MODES = new Set(["crop_fill", "fit_center"]);
+const ALLOWED_TEMPLATE_ANIMATIONS = new Set([
+  "none",
+  "ken_burns_in",
+  "ken_burns_out",
+  "pan_left",
+  "pan_right",
+  "zoom_punch",
+  "float_up",
+]);
+const ALLOWED_TEMPLATE_RECIPE_TRANSITIONS = new Set([
+  "none",
+  "cross_fade",
+  "dip_to_black",
+  "slide_left",
+  "zoom_in",
+  "flash_white",
+]);
+const ALLOWED_TEMPLATE_TEXT_ANIMATIONS = new Set([
+  "none",
+  "fade_in_out",
+  "slide_up",
+  "pop_in",
+  "typewriter",
+]);
+const ALLOWED_TEMPLATE_TEXT_FONTS = new Set([
+  "sans_bold",
+  "sans_clean",
+  "serif_editorial",
+  "mono_type",
+]);
+const ALLOWED_TEMPLATE_TEXT_ALIGNS = new Set(["left", "center", "right"]);
+const MAX_TEMPLATE_RECIPE_CHARS = 60000;
+const MAX_TEMPLATE_SLOTS = 40;
+const MAX_TEMPLATE_TEXT_OVERLAYS = 16;
+
+function validateTemplateRecipeJson(rawJson) {
+  if (!rawJson) return null;
+  if (typeof rawJson !== "string") return "recipeJson must be a string";
+  if (rawJson.length > MAX_TEMPLATE_RECIPE_CHARS) {
+    return `recipeJson exceeds ${MAX_TEMPLATE_RECIPE_CHARS} characters`;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return "recipeJson must be valid JSON";
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return "recipeJson must be a JSON object";
+  }
+  if (parsed.aspectRatio && !ALLOWED_TEMPLATE_ASPECT_RATIOS.has(String(parsed.aspectRatio))) {
+    return "Invalid recipe aspectRatio";
+  }
+  if (parsed.fps !== undefined && ![24, 30, 60].includes(Number(parsed.fps))) {
+    return "Recipe fps must be 24, 30, or 60";
+  }
+  if (!Array.isArray(parsed.slots) || parsed.slots.length === 0 || parsed.slots.length > MAX_TEMPLATE_SLOTS) {
+    return `Recipe slots must contain 1 to ${MAX_TEMPLATE_SLOTS} items`;
+  }
+  for (const slot of parsed.slots) {
+    if (!slot || typeof slot !== "object") return "Each recipe slot must be an object";
+    if (slot.mediaType && !ALLOWED_TEMPLATE_SLOT_TYPES.has(String(slot.mediaType))) {
+      return "Invalid recipe slot mediaType";
+    }
+    const dur = Number(slot.durationMs ?? 0);
+    if (!Number.isFinite(dur) || dur < 500 || dur > 60000) {
+      return "Each recipe slot durationMs must be between 500 and 60000";
+    }
+    if (slot.fitMode && !ALLOWED_TEMPLATE_FIT_MODES.has(String(slot.fitMode))) {
+      return "Invalid recipe slot fitMode";
+    }
+    if (slot.animation && !ALLOWED_TEMPLATE_ANIMATIONS.has(String(slot.animation))) {
+      return "Invalid recipe slot animation";
+    }
+    if (slot.transitionOut && !ALLOWED_TEMPLATE_RECIPE_TRANSITIONS.has(String(slot.transitionOut))) {
+      return "Invalid recipe slot transitionOut";
+    }
+  }
+  if (parsed.textOverlays !== undefined) {
+    if (!Array.isArray(parsed.textOverlays) || parsed.textOverlays.length > MAX_TEMPLATE_TEXT_OVERLAYS) {
+      return `Recipe textOverlays must contain 0 to ${MAX_TEMPLATE_TEXT_OVERLAYS} items`;
+    }
+    for (const ov of parsed.textOverlays) {
+      if (!ov || typeof ov !== "object") return "Each text overlay must be an object";
+      if (ov.fontFamily && !ALLOWED_TEMPLATE_TEXT_FONTS.has(String(ov.fontFamily))) {
+        return "Invalid text overlay fontFamily";
+      }
+      if (ov.alignment && !ALLOWED_TEMPLATE_TEXT_ALIGNS.has(String(ov.alignment))) {
+        return "Invalid text overlay alignment";
+      }
+      if (ov.animation && !ALLOWED_TEMPLATE_TEXT_ANIMATIONS.has(String(ov.animation))) {
+        return "Invalid text overlay animation";
+      }
+    }
+  }
+  if (parsed.music && typeof parsed.music === "object") {
+    const streamUrl = typeof parsed.music.streamUrl === "string" ? parsed.music.streamUrl.trim() : "";
+    if (streamUrl && !streamUrl.startsWith("https://")) {
+      return "Recipe music streamUrl must use HTTPS";
+    }
+  }
+  return null;
+}
+
 function serializeTemplateDoc(doc) {
   const docId = doc?.name ? doc.name.split("/").pop() : "";
   const createdMs = Date.parse(doc?.fields?.createdAt?.timestampValue || "") || 0;
   const updatedMs = Date.parse(doc?.fields?.updatedAt?.timestampValue || "") || 0;
+  const schemaVersion = readIntegerField(doc, "schemaVersion") || 1;
   return {
     templateId: readStringField(doc, "templateId") || docId,
     name: readStringField(doc, "name") || "",
@@ -3671,6 +3779,8 @@ function serializeTemplateDoc(doc) {
     musicTrackId: readStringField(doc, "musicTrackId") || "",
     musicTitle: readStringField(doc, "musicTitle") || "",
     musicStreamUrl: readStringField(doc, "musicStreamUrl") || "",
+    schemaVersion,
+    recipeJson: readStringField(doc, "recipeJson") || "",
     uploadedByUid: readStringField(doc, "uploadedByUid") || "",
     createdAtMs: createdMs,
     updatedAtMs: updatedMs,
@@ -3835,29 +3945,38 @@ async function handleTemplateAdminSave(request, env, projectId, databaseId, acto
   const musicTrackId = typeof body?.musicTrackId === "string" ? body.musicTrackId.trim().slice(0, 120) : "";
   const musicTitle = typeof body?.musicTitle === "string" ? body.musicTitle.trim().slice(0, 120) : "";
   const musicStreamUrl = typeof body?.musicStreamUrl === "string" ? body.musicStreamUrl.trim().slice(0, 600) : "";
+  const schemaVersion = body?.schemaVersion !== undefined ? Number(body.schemaVersion) : 1;
+  const recipeJson = typeof body?.recipeJson === "string" ? body.recipeJson.trim() : "";
 
   if (!ID_REGEX.test(templateId)) return jsonResponse(400, { error: "Invalid templateId" });
   if (name.length < 1 || name.length > 80) return jsonResponse(400, { error: "Template name must be 1 to 80 characters" });
   if (!ALLOWED_TEMPLATE_CATEGORIES.has(category)) return jsonResponse(400, { error: "Invalid template category" });
   if (!ALLOWED_TEMPLATE_STATUSES.has(status)) return jsonResponse(400, { error: "Invalid template status" });
   if (!ALLOWED_TEMPLATE_TRANSITIONS.has(transitionStyle)) return jsonResponse(400, { error: "Invalid transition style" });
+  if (!Number.isInteger(schemaVersion) || schemaVersion < 1 || schemaVersion > 2) {
+    return jsonResponse(400, { error: "schemaVersion must be 1 or 2" });
+  }
   if (!Number.isInteger(durationMs) || durationMs < 1000 || durationMs > 120000) {
     return jsonResponse(400, { error: "Duration must be between 1000 and 120000 ms" });
   }
-  if (!Number.isInteger(requiredPhotoCount) || requiredPhotoCount < 0 || requiredPhotoCount > 20) {
-    return jsonResponse(400, { error: "requiredPhotoCount must be between 0 and 20" });
+  if (!Number.isInteger(requiredPhotoCount) || requiredPhotoCount < 0 || requiredPhotoCount > MAX_TEMPLATE_SLOTS) {
+    return jsonResponse(400, { error: `requiredPhotoCount must be between 0 and ${MAX_TEMPLATE_SLOTS}` });
   }
-  if (!Number.isInteger(requiredVideoCount) || requiredVideoCount < 0 || requiredVideoCount > 20) {
-    return jsonResponse(400, { error: "requiredVideoCount must be between 0 and 20" });
+  if (!Number.isInteger(requiredVideoCount) || requiredVideoCount < 0 || requiredVideoCount > MAX_TEMPLATE_SLOTS) {
+    return jsonResponse(400, { error: `requiredVideoCount must be between 0 and ${MAX_TEMPLATE_SLOTS}` });
   }
-  if (slotsJson.length > 4000) {
-    return jsonResponse(400, { error: "slotsJson exceeds 4000 characters" });
+  if (slotsJson.length > 8000) {
+    return jsonResponse(400, { error: "slotsJson exceeds 8000 characters" });
   }
   try {
     const parsedSlots = JSON.parse(slotsJson);
     if (!Array.isArray(parsedSlots)) return jsonResponse(400, { error: "slotsJson must be a JSON array" });
   } catch {
     return jsonResponse(400, { error: "slotsJson must be valid JSON" });
+  }
+  if (recipeJson) {
+    const recipeError = validateTemplateRecipeJson(recipeJson);
+    if (recipeError) return jsonResponse(400, { error: recipeError });
   }
 
   const expectedPreviewId = `vynoza/templates/${templateId}_preview`;
@@ -3913,6 +4032,8 @@ async function handleTemplateAdminSave(request, env, projectId, databaseId, acto
     musicTrackId: { stringValue: musicTrackId },
     musicTitle: { stringValue: musicTitle },
     musicStreamUrl: { stringValue: musicStreamUrl },
+    schemaVersion: { integerValue: String(recipeJson ? 2 : schemaVersion) },
+    recipeJson: { stringValue: recipeJson },
     uploadedByUid: { stringValue: actor.uid },
     createdAt: { timestampValue: createdAtIso },
     updatedAt: { timestampValue: nowIso },

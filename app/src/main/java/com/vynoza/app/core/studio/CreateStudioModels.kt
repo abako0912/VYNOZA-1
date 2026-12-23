@@ -526,6 +526,7 @@ data class EditorMediaClip(
   val trimStartMs: Long = 0L,
   val trimEndMs: Long = durationMs,
   val displayName: String = "clip",
+  val templateSlotId: String? = null,
 ) {
   val effectiveDurationMs: Long
     get() =
@@ -606,6 +607,7 @@ data class CreateStudioDraft(
   val transitionStyle: EditorTransitionStyle = EditorTransitionStyle.NONE,
   val textOverlay: EditorTextOverlay = EditorTextOverlay(),
   val templateId: String? = null,
+  val templateRecipe: com.vynoza.app.core.templates.TemplateRecipe? = null,
   val coverFrameUriString: String? = null,
   val coverTimestampMs: Long = 0L,
   val caption: String = "",

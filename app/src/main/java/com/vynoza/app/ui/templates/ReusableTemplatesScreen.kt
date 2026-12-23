@@ -3,9 +3,6 @@ package com.vynoza.app.ui.templates
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -59,7 +56,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -85,15 +81,8 @@ import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import com.vynoza.app.R
 import com.vynoza.app.core.studio.CreateStudioDraft
-import com.vynoza.app.core.studio.EditorTextOverlay
-import com.vynoza.app.core.studio.MusicSource
-import com.vynoza.app.core.studio.MusicTrack
-import com.vynoza.app.core.studio.MusicTrimSelection
-import com.vynoza.app.core.templates.TemplateMediaMatchResult
 import com.vynoza.app.core.templates.VideoTemplateCategory
 import com.vynoza.app.core.templates.VideoTemplateRecord
-import com.vynoza.app.core.templates.VideoTemplateValidator
-import com.vynoza.app.data.studio.StudioMediaProcessor
 import com.vynoza.app.data.templates.VideoTemplateSource
 import com.vynoza.app.ui.theme.VynozaBorderSubtle
 import com.vynoza.app.ui.theme.VynozaError
@@ -191,86 +180,15 @@ fun ReusableTemplatesScreen(
   onUseTemplateDraft: (CreateStudioDraft) -> Unit,
   modifier: Modifier = Modifier,
 ) {
-  val context = LocalContext.current
-  val coroutineScope = rememberCoroutineScope()
   val uiState by viewModel.uiState.collectAsStateWithLifecycle()
-
-  var activeTemplateForPicker by remember { mutableStateOf<VideoTemplateRecord?>(null) }
-
-  val mediaPickerLauncher =
-    rememberLauncherForActivityResult(
-      contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 12)
-    ) { uris ->
-      val template = activeTemplateForPicker ?: return@rememberLauncherForActivityResult
-      activeTemplateForPicker = null
-      if (uris.isEmpty()) return@rememberLauncherForActivityResult
-
-      coroutineScope.launch {
-        val clips = StudioMediaProcessor.inspectGalleryUris(context, uris)
-        when (val matched = VideoTemplateValidator.matchSelectedClipsToTemplate(template, clips)) {
-          is TemplateMediaMatchResult.Invalid -> {
-            viewModel.reportSelectionError(matched.reason)
-          }
-          is TemplateMediaMatchResult.Matched -> {
-            val musicSelection =
-              if (template.musicStreamUrl.startsWith("https://", ignoreCase = true)) {
-                val track =
-                  MusicTrack(
-                    id = template.musicTrackId.ifBlank { "tpl_music_${template.templateId}" },
-                    title = template.musicTitle.ifBlank { "${template.name} Sound" },
-                    artistName = "VYNOZA Library",
-                    artistHandle = "vynoza",
-                    artworkUrl = template.coverImageUrl.takeIf { it.startsWith("https://") },
-                    durationSeconds = (template.durationMs / 1000L).toInt().coerceAtLeast(3),
-                    license = "VYNOZA Library License",
-                    isStreamable = true,
-                    streamUrl = template.musicStreamUrl,
-                    source = MusicSource.VYNOZA_LIBRARY,
-                  )
-                MusicTrimSelection(
-                  track = track,
-                  startMs = 0L,
-                  durationMs = template.durationMs.coerceIn(
-                    MusicTrimSelection.MIN_TRIM_DURATION_MS,
-                    MusicTrimSelection.MAX_TRIM_DURATION_MS,
-                  ),
-                )
-              } else {
-                null
-              }
-            val draft =
-              CreateStudioDraft(
-                title = template.name,
-                clips = matched.orderedClips,
-                selectedMusic = musicSelection,
-                effectPresetId = template.effectPresetId,
-                transitionStyle = template.transitionStyle,
-                textOverlay = EditorTextOverlay(text = template.textPlaceholder),
-                templateId = template.templateId,
-              )
-            viewModel.closePreview()
-            onUseTemplateDraft(draft)
-          }
-        }
-      }
-    }
-
-  fun launchPickerForTemplate(template: VideoTemplateRecord) {
-    viewModel.clearSelectionError()
-    activeTemplateForPicker = template
-    val mediaType =
-      when {
-        template.requiredPhotoCount > 0 && template.requiredVideoCount == 0 ->
-          ActivityResultContracts.PickVisualMedia.ImageOnly
-        template.requiredVideoCount > 0 && template.requiredPhotoCount == 0 ->
-          ActivityResultContracts.PickVisualMedia.VideoOnly
-        else -> ActivityResultContracts.PickVisualMedia.ImageAndVideo
-      }
-    mediaPickerLauncher.launch(PickVisualMediaRequest(mediaType))
-  }
+  var activeTemplateForSlotFiller by remember { mutableStateOf<VideoTemplateRecord?>(null) }
 
   BackHandler {
-    if (uiState.previewingTemplate != null) viewModel.closePreview() else onBack()
+    when {
+      activeTemplateForSlotFiller != null -> activeTemplateForSlotFiller = null
+      uiState.previewingTemplate != null -> viewModel.closePreview()
+      else -> onBack()
+    }
   }
 
   Box(
@@ -490,12 +408,29 @@ fun ReusableTemplatesScreen(
     }
 
     uiState.previewingTemplate?.let { previewTemplate ->
-      TemplateFullScreenPreviewOverlay(
-        template = previewTemplate,
-        selectionError = uiState.selectionError,
-        onDismissError = viewModel::clearSelectionError,
-        onClose = viewModel::closePreview,
-        onUseTemplate = { launchPickerForTemplate(previewTemplate) },
+      if (activeTemplateForSlotFiller == null) {
+        TemplateFullScreenPreviewOverlay(
+          template = previewTemplate,
+          selectionError = uiState.selectionError,
+          onDismissError = viewModel::clearSelectionError,
+          onClose = viewModel::closePreview,
+          onUseTemplate = {
+            viewModel.clearSelectionError()
+            activeTemplateForSlotFiller = previewTemplate
+          },
+        )
+      }
+    }
+
+    activeTemplateForSlotFiller?.let { targetTemplate ->
+      TemplateSlotFillerOverlay(
+        template = targetTemplate,
+        onClose = { activeTemplateForSlotFiller = null },
+        onDraftReady = { draft ->
+          activeTemplateForSlotFiller = null
+          viewModel.closePreview()
+          onUseTemplateDraft(draft)
+        },
       )
     }
   }

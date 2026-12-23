@@ -77,13 +77,21 @@ data class VideoTemplateRecord(
   val uploadedByUid: String = "",
   val createdAtMs: Long = 0L,
   val updatedAtMs: Long = 0L,
+  val schemaVersion: Int = 1,
+  val recipe: TemplateRecipe? = null,
 ) {
+  val effectiveRecipe: TemplateRecipe
+    get() = TemplateRecipeEngine.resolveEffectiveRecipe(this)
+
+  val recipeJson: String
+    get() = recipe?.let { TemplateRecipeCodec.encode(it) }.orEmpty()
+
   val totalRequiredMediaCount: Int
     get() =
-      if (slots.isNotEmpty()) {
-        slots.size
-      } else {
-        (requiredPhotoCount + requiredVideoCount).coerceAtLeast(1)
+      when {
+        recipe != null && recipe.slots.isNotEmpty() -> recipe.slots.size
+        slots.isNotEmpty() -> slots.size
+        else -> (requiredPhotoCount + requiredVideoCount).coerceAtLeast(1)
       }
 
   val mediaRequirementSummary: String
@@ -94,6 +102,7 @@ data class VideoTemplateRecord(
         requiredPhotoCount > 0 -> "$requiredPhotoCount photo(s)"
         requiredVideoCount > 0 -> "$requiredVideoCount video(s)"
         slots.isNotEmpty() -> "${slots.size} clip(s)"
+        recipe != null && recipe.slots.isNotEmpty() -> "${recipe.slots.size} clip(s)"
         else -> "1+ clip"
       }
 

@@ -109,6 +109,7 @@ import com.vynoza.app.core.studio.EditorTransitionStyle
 import com.vynoza.app.core.studio.MusicTrack
 import com.vynoza.app.core.studio.StudioEffectCatalog
 import com.vynoza.app.data.studio.StudioMediaProcessor
+import com.vynoza.app.ui.templates.TemplateRecipePreviewPlayer
 import com.vynoza.app.ui.theme.VynozaWarning
 import com.vynoza.app.ui.theme.VynozaBorderSubtle
 import com.vynoza.app.ui.theme.VynozaLavenderSoft
@@ -131,14 +132,17 @@ fun VideoEditorViewport(
   onTogglePlayPause: () -> Unit,
   onToggleExportedPreview: (Boolean) -> Unit,
   onPreviewProgressTick: (Long) -> Unit,
+  onToggleTemplateSequencePreview: (Boolean) -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
   val activeClip = uiState.selectedClip
   val exported = uiState.exportState as? VideoEditorExportState.Exported
   val showExported = uiState.isPreviewingExported && exported != null
+  val activeRecipe = uiState.templateRecipe
+  val showFullTemplatePreview = !showExported && activeRecipe != null && uiState.isPreviewingTemplateSequence
   val activeUriString = if (showExported) exported.uriString else activeClip?.uriString
-  val isVideoSource = showExported || activeClip?.kind == EditorMediaKind.VIDEO
+  val isVideoSource = !showFullTemplatePreview && (showExported || activeClip?.kind == EditorMediaKind.VIDEO)
   var playerError by remember(activeUriString) { mutableStateOf<String?>(null) }
   var totalClipPlayerMs by remember(activeUriString) { mutableLongStateOf(activeClip?.effectiveDurationMs ?: 1_000L) }
 
@@ -201,8 +205,8 @@ fun VideoEditorViewport(
     }
   }
 
-  LaunchedEffect(isVideoSource, activeClip?.id, uiState.isPreviewPlaying, showExported) {
-    if (!isVideoSource && activeClip != null && !showExported) {
+  LaunchedEffect(isVideoSource, activeClip?.id, uiState.isPreviewPlaying, showExported, showFullTemplatePreview) {
+    if (!isVideoSource && activeClip != null && !showExported && !showFullTemplatePreview) {
       val clipDur = activeClip.effectiveDurationMs
       totalClipPlayerMs = clipDur
       var localMs = 0L
@@ -241,6 +245,73 @@ fun VideoEditorViewport(
     modifier = modifier.fillMaxWidth(),
     verticalArrangement = Arrangement.spacedBy(8.dp),
   ) {
+    if (!showExported && uiState.isPreviewingTemplateSequence && activeRecipe != null) {
+      Column(
+        modifier = Modifier.fillMaxWidth().testTag("editor_full_template_preview"),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+      ) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Surface(
+            shape = RoundedCornerShape(99.dp),
+            color = VynozaVioletContainer.copy(alpha = 0.88f),
+            modifier = Modifier.testTag("editor_recipe_badge"),
+          ) {
+            Text(
+              text = "Template • ${activeRecipe.slots.size} slots • ${activeRecipe.aspectRatio.wireValue}",
+              style = MaterialTheme.typography.labelSmall,
+              color = Color.White,
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            )
+          }
+          Surface(
+            onClick = { onToggleTemplateSequencePreview(false) },
+            shape = RoundedCornerShape(99.dp),
+            color = VynozaSurfaceHigh,
+            modifier = Modifier.testTag("editor_preview_scope_toggle"),
+          ) {
+            Text(
+              text = "Clip Edit",
+              style = MaterialTheme.typography.labelSmall,
+              color = VynozaLavenderSoft,
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            )
+          }
+          if (exported != null) {
+            Surface(
+              onClick = { onToggleExportedPreview(true) },
+              shape = RoundedCornerShape(99.dp),
+              color = VynozaVioletContainer,
+              modifier = Modifier.testTag("editor_preview_mode_toggle"),
+            ) {
+              Text(
+                text = "Preview MP4",
+                style = MaterialTheme.typography.labelSmall,
+                color = Color.White,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+              )
+            }
+          }
+        }
+        TemplateRecipePreviewPlayer(
+          recipe = activeRecipe,
+          clips = uiState.clips,
+          enableMusicPreview = false,
+          isPlayingOverride = uiState.isPreviewPlaying,
+          onPlayingChange = { playing ->
+            if (playing != uiState.isPreviewPlaying) onTogglePlayPause()
+          },
+          onPositionChange = onPreviewProgressTick,
+          fixedViewportHeight = 204.dp,
+          modifier = Modifier.fillMaxWidth(),
+        )
+      }
+      return@Column
+    }
+
     Box(
       modifier =
         Modifier
@@ -342,6 +413,21 @@ fun VideoEditorViewport(
             color = if (showExported) VynozaSuccess else VynozaLavenderSoft,
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
           )
+        }
+        if (!showExported && activeRecipe != null) {
+          Surface(
+            onClick = { onToggleTemplateSequencePreview(true) },
+            shape = RoundedCornerShape(99.dp),
+            color = VynozaVioletContainer.copy(alpha = 0.88f),
+            modifier = Modifier.testTag("editor_recipe_badge"),
+          ) {
+            Text(
+              text = "Full Preview (${activeRecipe.slots.size})",
+              style = MaterialTheme.typography.labelSmall,
+              color = Color.White,
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            )
+          }
         }
         if (exported != null) {
           Surface(

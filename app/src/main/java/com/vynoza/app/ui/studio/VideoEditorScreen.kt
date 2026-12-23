@@ -312,6 +312,7 @@ fun VideoEditorScreen(
         onTogglePlayPause = viewModel::togglePreviewPlayPause,
         onToggleExportedPreview = viewModel::setPreviewingExported,
         onPreviewProgressTick = viewModel::onPreviewProgressTick,
+        onToggleTemplateSequencePreview = viewModel::setPreviewingTemplateSequence,
       )
 
       // Tab Switcher

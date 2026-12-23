@@ -55,11 +55,11 @@ class AppUpdateTest {
   @get:Rule val composeTestRule = createComposeRule()
 
   @Test
-  fun `build config and manifest declare version 1_0_20 build 21 and install permission`() {
+  fun `build config and manifest declare version 1_0_21 build 22 and install permission`() {
     val context = ApplicationProvider.getApplicationContext<Context>()
     assertEquals("com.vynoza.app", BuildConfig.APPLICATION_ID)
-    assertEquals(21, BuildConfig.VERSION_CODE)
-    assertEquals("1.0.20", BuildConfig.VERSION_NAME)
+    assertEquals(22, BuildConfig.VERSION_CODE)
+    assertEquals("1.0.21", BuildConfig.VERSION_NAME)
     assertEquals(
       "https://github.com/abako0912/VYNOZA-1",
       GitHubAppUpdateRepository.GITHUB_REPO_WEB_URL,
@@ -79,8 +79,8 @@ class AppUpdateTest {
         @Suppress("DEPRECATION")
         context.packageManager.getPackageInfo(context.packageName, PackageManager.GET_PERMISSIONS)
       }
-    assertEquals(21L, pkgInfo.longVersionCode)
-    assertEquals("1.0.20", pkgInfo.versionName)
+    assertEquals(22L, pkgInfo.longVersionCode)
+    assertEquals("1.0.21", pkgInfo.versionName)
     val permissions = pkgInfo.requestedPermissions?.toList().orEmpty()
     assertTrue(
       "Missing REQUEST_INSTALL_PACKAGES permission",

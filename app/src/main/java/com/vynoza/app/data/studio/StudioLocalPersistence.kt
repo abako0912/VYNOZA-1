@@ -15,6 +15,7 @@ import com.vynoza.app.core.studio.EditorMediaKind
 import com.vynoza.app.core.studio.MusicTrack
 import com.vynoza.app.core.studio.MusicTrimSelection
 import com.vynoza.app.core.studio.StudioEffectCatalog
+import com.vynoza.app.core.templates.TemplateRecipeCodec
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -293,6 +294,7 @@ object StudioStoreJson {
                 put("trimStartMs", clip.trimStartMs)
                 put("trimEndMs", clip.trimEndMs)
                 put("displayName", clip.displayName)
+                put("templateSlotId", clip.templateSlotId ?: JSONObject.NULL)
               }
             )
           }
@@ -326,6 +328,10 @@ object StudioStoreJson {
       )
       put("effectPresetId", draft.effectPresetId)
       put("templateId", draft.templateId ?: JSONObject.NULL)
+      put(
+        "templateRecipeJson",
+        draft.templateRecipe?.let { TemplateRecipeCodec.encode(it) } ?: JSONObject.NULL,
+      )
       put("coverFrameUriString", draft.coverFrameUriString ?: JSONObject.NULL)
       put("coverTimestampMs", draft.coverTimestampMs)
       put("caption", draft.caption)
@@ -354,6 +360,7 @@ object StudioStoreJson {
               trimStartMs = c.optLong("trimStartMs", 0L),
               trimEndMs = c.optLong("trimEndMs", EditorMediaClip.DEFAULT_PHOTO_CLIP_DURATION_MS),
               displayName = c.optString("displayName", "clip"),
+              templateSlotId = c.optNullableString("templateSlotId"),
             )
           )
         }
@@ -406,6 +413,7 @@ object StudioStoreJson {
       audioMix = audioMix,
       effectPresetId = obj.optString("effectPresetId", StudioEffectCatalog.EFFECT_NONE_ID),
       templateId = obj.optNullableString("templateId"),
+      templateRecipe = TemplateRecipeCodec.decode(obj.optNullableString("templateRecipeJson")),
       coverFrameUriString = obj.optNullableString("coverFrameUriString"),
       coverTimestampMs = obj.optLong("coverTimestampMs", 0L),
       caption = obj.optString("caption", ""),

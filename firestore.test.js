@@ -3486,8 +3486,52 @@ test("Reusable Video Templates (/video_templates): published readable publicly, 
     )
   );
   await assertSucceeds(ownerDb.collection("video_templates").doc("tpl_new_1").delete());
+
+  // Schema v2 recipeJson & schemaVersion: valid owner write allowed, bad schemaVersion or oversized rejected, non-owner denied
+  const v2Template = {
+    ...baseTemplate(
+      "tpl_v2_1",
+      "published",
+      "https://res.cloudinary.com/idkq3e9l/video/upload/v1/vynoza/templates/tpl_v2_1_preview.mp4"
+    ),
+    schemaVersion: 2,
+    recipeJson: JSON.stringify({
+      schemaVersion: 2,
+      aspectRatio: "9:16",
+      fps: 30,
+      slots: [
+        { id: "s0", index: 0, mediaType: "photo", durationMs: 2500 },
+        { id: "s1", index: 1, mediaType: "video", durationMs: 3000 },
+      ],
+      textOverlays: [],
+    }),
+  };
+  await assertSucceeds(ownerDb.collection("video_templates").doc("tpl_v2_1").set(v2Template));
+  await assertSucceeds(guestDb.collection("video_templates").doc("tpl_v2_1").get());
+  await assertFails(
+    ownerDb.collection("video_templates").doc("tpl_v2_bad").set({
+      ...v2Template,
+      templateId: "tpl_v2_bad",
+      previewVideoUrl: "https://res.cloudinary.com/idkq3e9l/video/upload/v1/vynoza/templates/tpl_v2_bad_preview.mp4",
+      previewVideoPublicId: "vynoza/templates/tpl_v2_bad_preview",
+      schemaVersion: 99,
+    })
+  );
+  await assertFails(
+    ownerDb.collection("video_templates").doc("tpl_v2_huge").set({
+      ...v2Template,
+      templateId: "tpl_v2_huge",
+      previewVideoUrl: "https://res.cloudinary.com/idkq3e9l/video/upload/v1/vynoza/templates/tpl_v2_huge_preview.mp4",
+      previewVideoPublicId: "vynoza/templates/tpl_v2_huge_preview",
+      recipeJson: "x".repeat(60001),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("video_templates").doc("tpl_v2_alice").set({
+      ...v2Template,
+      templateId: "tpl_v2_alice",
+      uploadedByUid: ALICE_UID,
+    })
+  );
+  await assertSucceeds(ownerDb.collection("video_templates").doc("tpl_v2_1").delete());
 });
-
-
-
-

@@ -204,9 +204,9 @@ service cloud.firestore {
              (data.coverImagePublicId == '' || data.coverImagePublicId == 'vynoza/templates/' + templateId + '_cover') &&
              (data.status != 'published' || data.previewVideoUrl != '') &&
              data.durationMs is int && data.durationMs >= 1000 && data.durationMs <= 120000 &&
-             data.requiredPhotoCount is int && data.requiredPhotoCount >= 0 && data.requiredPhotoCount <= 20 &&
-             data.requiredVideoCount is int && data.requiredVideoCount >= 0 && data.requiredVideoCount <= 20 &&
-             data.slotsJson is string && data.slotsJson.size() <= 4000 &&
+             data.requiredPhotoCount is int && data.requiredPhotoCount >= 0 && data.requiredPhotoCount <= 40 &&
+             data.requiredVideoCount is int && data.requiredVideoCount >= 0 && data.requiredVideoCount <= 40 &&
+             data.slotsJson is string && data.slotsJson.size() <= 8000 &&
              data.effectPresetId is string && data.effectPresetId.size() <= 50 &&
              data.transitionStyle in ['none', 'cross_fade', 'dip_to_black'] &&
              data.textPlaceholder is string && data.textPlaceholder.size() <= 120 &&
@@ -214,6 +214,8 @@ service cloud.firestore {
              data.musicTitle is string && data.musicTitle.size() <= 120 &&
              data.musicStreamUrl is string && data.musicStreamUrl.size() <= 600 &&
              (data.musicStreamUrl == '' || data.musicStreamUrl.matches('^https://.*')) &&
+             (!('schemaVersion' in data) || (data.schemaVersion is int && data.schemaVersion >= 1 && data.schemaVersion <= 2)) &&
+             (!('recipeJson' in data) || (data.recipeJson is string && data.recipeJson.size() <= 60000)) &&
              data.uploadedByUid is string && data.uploadedByUid.size() >= 1 && data.uploadedByUid.size() <= 128 &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
@@ -1070,6 +1072,7 @@ service cloud.firestore {
                          'durationMs', 'requiredPhotoCount', 'requiredVideoCount', 'slotsJson',
                          'effectPresetId', 'transitionStyle', 'textPlaceholder',
                          'musicTrackId', 'musicTitle', 'musicStreamUrl',
+                         'schemaVersion', 'recipeJson',
                          'uploadedByUid', 'createdAt', 'updatedAt'
                        ]) &&
                        isValidVideoTemplate(incoming(), templateId);
@@ -1093,6 +1096,7 @@ service cloud.firestore {
                          'durationMs', 'requiredPhotoCount', 'requiredVideoCount', 'slotsJson',
                          'effectPresetId', 'transitionStyle', 'textPlaceholder',
                          'musicTrackId', 'musicTitle', 'musicStreamUrl',
+                         'schemaVersion', 'recipeJson',
                          'uploadedByUid', 'createdAt', 'updatedAt'
                        ]) &&
                        isValidVideoTemplate(incoming(), templateId);

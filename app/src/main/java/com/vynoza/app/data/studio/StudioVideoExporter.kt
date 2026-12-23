@@ -43,7 +43,11 @@ import com.vynoza.app.core.studio.MusicSource
 import com.vynoza.app.core.studio.MusicTrack
 import com.vynoza.app.core.studio.MusicTrimSelection
 import com.vynoza.app.core.studio.StudioEffectCatalog
+import com.vynoza.app.core.templates.TemplateFitMode
 import com.vynoza.app.core.templates.TemplateParameters
+import com.vynoza.app.core.templates.TemplateRecipe
+import com.vynoza.app.core.templates.TemplateRecipeEngine
+import com.vynoza.app.core.templates.TemplateTransitionType
 import com.vynoza.app.data.music.AudiusLicenseEvaluator
 import com.vynoza.app.data.music.AudiusMusicRepository
 import com.vynoza.app.data.music.MusicLicenseDecision
@@ -72,6 +76,7 @@ data class StudioExportRequest(
   val selectedMusic: MusicTrimSelection? = null,
   val audioMix: AudioMixSettings = AudioMixSettings(),
   val outputPrefix: String = "vynoza_edit",
+  val templateRecipe: TemplateRecipe? = null,
 )
 
 data class PlannedClipMix(
@@ -328,34 +333,78 @@ class StudioVideoExporter(
       require(request.clips.isNotEmpty()) { "Select or record at least one clip before exporting." }
       val mix = request.audioMix.normalized()
 
-      val plannedClips =
-        request.clips.map { clip ->
-          when (clip.kind) {
-            EditorMediaKind.PHOTO -> {
-              val dur = clip.durationMs.coerceIn(1_000L, 15_000L)
-              PlannedClipMix(
-                clipId = clip.id,
-                kind = EditorMediaKind.PHOTO,
-                trimStartMs = 0L,
-                trimEndMs = dur,
-                includeOriginalAudio = false,
-                originalAudioVolume = 0f,
-              )
-            }
+      val recipe = request.templateRecipe?.normalized()
+      val compiledSpecs =
+        if (recipe != null && recipe.slots.isNotEmpty()) {
+          TemplateRecipeEngine.compileClipRenderSpecs(
+            clips = request.clips,
+            recipe = recipe,
+            originalAudioVolumeFallback = mix.originalAudioVolume,
+            clipHasAudioProvider = clipHasAudioProvider,
+          )
+        } else {
+          null
+        }
 
-            EditorMediaKind.VIDEO -> {
-              val safeStart = clip.trimStartMs.coerceIn(0L, (clip.durationMs - 500L).coerceAtLeast(0L))
-              val safeEnd = clip.trimEndMs.coerceIn((safeStart + 500L).coerceAtMost(clip.durationMs), clip.durationMs)
-              val sourceHasAudio = clipHasAudioProvider(clip)
-              val keepOriginalAudio = sourceHasAudio && mix.originalAudioVolume > 0.001f
-              PlannedClipMix(
-                clipId = clip.id,
-                kind = EditorMediaKind.VIDEO,
-                trimStartMs = safeStart,
-                trimEndMs = safeEnd,
-                includeOriginalAudio = keepOriginalAudio,
-                originalAudioVolume = if (keepOriginalAudio) mix.originalAudioVolume else 0f,
-              )
+      val plannedClips =
+        if (compiledSpecs != null) {
+          compiledSpecs.map { spec ->
+            val clip = spec.clip
+            when (clip.kind) {
+              EditorMediaKind.PHOTO -> {
+                val dur = spec.slot.durationMs.coerceIn(500L, 60_000L)
+                PlannedClipMix(
+                  clipId = clip.id,
+                  kind = EditorMediaKind.PHOTO,
+                  trimStartMs = 0L,
+                  trimEndMs = dur,
+                  includeOriginalAudio = false,
+                  originalAudioVolume = 0f,
+                )
+              }
+              EditorMediaKind.VIDEO -> {
+                val safeStart = clip.trimStartMs.coerceIn(0L, (clip.durationMs - 500L).coerceAtLeast(0L))
+                val safeEnd = clip.trimEndMs.coerceIn((safeStart + 500L).coerceAtMost(clip.durationMs), clip.durationMs)
+                PlannedClipMix(
+                  clipId = clip.id,
+                  kind = EditorMediaKind.VIDEO,
+                  trimStartMs = safeStart,
+                  trimEndMs = safeEnd,
+                  includeOriginalAudio = spec.includeOriginalAudio,
+                  originalAudioVolume = spec.resolvedAudioVolume,
+                )
+              }
+            }
+          }
+        } else {
+          request.clips.map { clip ->
+            when (clip.kind) {
+              EditorMediaKind.PHOTO -> {
+                val dur = clip.durationMs.coerceIn(1_000L, 15_000L)
+                PlannedClipMix(
+                  clipId = clip.id,
+                  kind = EditorMediaKind.PHOTO,
+                  trimStartMs = 0L,
+                  trimEndMs = dur,
+                  includeOriginalAudio = false,
+                  originalAudioVolume = 0f,
+                )
+              }
+
+              EditorMediaKind.VIDEO -> {
+                val safeStart = clip.trimStartMs.coerceIn(0L, (clip.durationMs - 500L).coerceAtLeast(0L))
+                val safeEnd = clip.trimEndMs.coerceIn((safeStart + 500L).coerceAtMost(clip.durationMs), clip.durationMs)
+                val sourceHasAudio = clipHasAudioProvider(clip)
+                val keepOriginalAudio = sourceHasAudio && mix.originalAudioVolume > 0.001f
+                PlannedClipMix(
+                  clipId = clip.id,
+                  kind = EditorMediaKind.VIDEO,
+                  trimStartMs = safeStart,
+                  trimEndMs = safeEnd,
+                  includeOriginalAudio = keepOriginalAudio,
+                  originalAudioVolume = if (keepOriginalAudio) mix.originalAudioVolume else 0f,
+                )
+              }
             }
           }
         }
@@ -499,47 +548,398 @@ class StudioVideoExporter(
     plan: StudioExportPlan,
     transientMusicUri: Uri?,
   ): Composition {
-    val baseVideoEffects = buildStudioVideoEffects(request.effectPresetId)
-    val overlayEffects: List<Effect> =
-      if (request.textOverlay.isVisible) {
-        val overlays: List<TextureOverlay> = listOf(StudioTextBitmapOverlay(request.textOverlay))
-        listOf(OverlayEffect(ImmutableList.copyOf(overlays)))
+    val recipe = request.templateRecipe?.normalized()
+    val compiledSpecs =
+      if (recipe != null && recipe.slots.isNotEmpty()) {
+        TemplateRecipeEngine.compileClipRenderSpecs(
+          clips = request.clips,
+          recipe = recipe,
+          originalAudioVolumeFallback = request.audioMix.normalized().originalAudioVolume,
+          clipHasAudioProvider = { true },
+        )
       } else {
-        emptyList()
+        null
       }
 
-    val totalClips = request.clips.size
-    val editedVideoItems =
-      request.clips.zip(plan.clips).mapIndexed { index, (clip, planned) ->
-        val uri = Uri.parse(clip.uriString)
-        val clipDurationUs =
-          when (clip.kind) {
-            EditorMediaKind.PHOTO -> planned.trimEndMs.coerceAtLeast(1_000L) * 1_000L
-            EditorMediaKind.VIDEO -> (planned.trimEndMs - planned.trimStartMs).coerceAtLeast(500L) * 1_000L
-          }
-        val transitionEffects: List<Effect> =
-          if (totalClips > 1 && request.transitionStyle != EditorTransitionStyle.NONE) {
-            val fadeIn = index > 0
-            val fadeOut = index < totalClips - 1
-            val fadeDurationUs =
-              when (request.transitionStyle) {
-                EditorTransitionStyle.CROSS_FADE -> 350_000L
-                EditorTransitionStyle.DIP_TO_BLACK -> 280_000L
-                EditorTransitionStyle.NONE -> 0L
-              }
+    fun buildMusicSequence(): EditedMediaItemSequence? {
+      if (!plan.includeBackgroundMusic || transientMusicUri == null) return null
+      fun buildMusicItem(startMs: Long, endMs: Long): EditedMediaItem {
+        val clipped =
+          MediaItem.Builder()
+            .setUri(transientMusicUri)
+            .setClippingConfiguration(
+              MediaItem.ClippingConfiguration.Builder()
+                .setStartPositionMs(startMs)
+                .setEndPositionMs(endMs)
+                .build()
+            )
+            .build()
+        val musicFadeInMs = recipe?.music?.fadeInMs ?: 0L
+        val musicFadeOutMs = recipe?.music?.fadeOutMs ?: 0L
+        val processors: List<AudioProcessor> =
+          if (musicFadeInMs > 0L || musicFadeOutMs > 0L) {
             listOf(
-              StudioClipFadeGlEffect(
-                clipDurationUs = clipDurationUs,
-                fadeDurationUs = fadeDurationUs,
-                fadeIn = fadeIn,
-                fadeOut = fadeOut,
-                softAlphaBlend = request.transitionStyle == EditorTransitionStyle.CROSS_FADE,
+              FadeVolumeAudioProcessor(
+                baseVolume = plan.musicVolume,
+                totalDurationMs = (plan.totalVideoDurationMs - plan.musicSyncOffsetMs).coerceAtLeast(500L),
+                fadeInMs = musicFadeInMs,
+                fadeOutMs = musicFadeOutMs,
               )
             )
+          } else if (plan.musicVolume < 0.999f) {
+            listOf(VolumeAudioProcessor(plan.musicVolume))
           } else {
             emptyList()
           }
-        val clipVideoEffects = baseVideoEffects + transitionEffects + overlayEffects
+        return EditedMediaItem.Builder(clipped)
+          .setRemoveVideo(true)
+          .setEffects(Effects(processors, emptyList()))
+          .build()
+      }
+
+      val musicSequenceBuilder =
+        EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_AUDIO))
+      if (plan.musicSyncOffsetMs > 0L) {
+        musicSequenceBuilder.addGap(plan.musicSyncOffsetMs * 1_000L)
+      }
+
+      if (plan.loopMusic) {
+        if (plan.musicSyncOffsetMs == 0L) {
+          musicSequenceBuilder.addItem(buildMusicItem(plan.musicStartMs, plan.musicEndMs))
+          musicSequenceBuilder.setIsLooping(true)
+        } else {
+          val windowMs = (plan.musicEndMs - plan.musicStartMs).coerceAtLeast(500L)
+          val remainingMs = (plan.totalVideoDurationMs - plan.musicSyncOffsetMs).coerceAtLeast(500L)
+          val fullLoops = (remainingMs / windowMs).toInt()
+          val tailMs = remainingMs % windowMs
+          repeat(fullLoops) {
+            musicSequenceBuilder.addItem(buildMusicItem(plan.musicStartMs, plan.musicEndMs))
+          }
+          if (tailMs > 0L) {
+            musicSequenceBuilder.addItem(buildMusicItem(plan.musicStartMs, plan.musicStartMs + tailMs))
+          }
+        }
+      } else {
+        musicSequenceBuilder.addItem(buildMusicItem(plan.musicStartMs, plan.musicEndMs))
+      }
+      return musicSequenceBuilder.build()
+    }
+
+    // Dual-track overlapping Composition for genuine two-stream CROSS_FADE, SLIDE_LEFT, and ZOOM_IN transitions
+    if (recipe != null && compiledSpecs != null && request.clips.size > 1) {
+      val plannedDurationsMs =
+        request.clips.zip(plan.clips).map { (clip, planned) ->
+          when (clip.kind) {
+            EditorMediaKind.PHOTO -> planned.trimEndMs.coerceAtLeast(500L)
+            EditorMediaKind.VIDEO -> (planned.trimEndMs - planned.trimStartMs).coerceAtLeast(500L)
+          }
+        }
+      val overlapPlan =
+        TemplateRecipeEngine.buildOverlapTimeline(
+          clips = request.clips,
+          recipe = recipe,
+          originalAudioVolumeFallback = request.audioMix.normalized().originalAudioVolume,
+          clipHasAudioProvider = { true },
+          plannedDurationsOverrideMs = plannedDurationsMs,
+          plannedVideoTrimStartOverrideMs = plan.clips.map { it.trimStartMs },
+          plannedVideoTrimEndOverrideMs = plan.clips.map { it.trimEndMs },
+        )
+
+      if (overlapPlan.usesDualTrackOverlap) {
+        val videoSequences =
+          (0..1).map { trackIdx ->
+            val seqBuilder = EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_VIDEO))
+            var cursorMs = 0L
+            overlapPlan.scheduledClips
+              .filter { it.trackIndex == trackIdx }
+              .forEach { scheduled ->
+                if (scheduled.renderStartMs > cursorMs) {
+                  seqBuilder.addGap((scheduled.renderStartMs - cursorMs) * 1_000L)
+                }
+                val clip = scheduled.clip
+                val planned = plan.clips[scheduled.clipIndex]
+                val spec = scheduled.spec
+                val uri = Uri.parse(clip.uriString)
+                val renderDurationMs = scheduled.renderDurationMs
+                val renderDurationUs = renderDurationMs * 1_000L
+
+                val layoutMode =
+                  if (spec.slot.fitMode == TemplateFitMode.CROP_FILL) {
+                    Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP
+                  } else {
+                    Presentation.LAYOUT_SCALE_TO_FIT
+                  }
+                val presentationEffect: Effect =
+                  Presentation.createForWidthAndHeight(recipe.outputWidth, recipe.outputHeight, layoutMode)
+                val motionEffect: Effect =
+                  RecipeSlotMotionTransformation(spec.slot, renderDurationUs)
+                val colorEffects = buildStyleEffectsForPreset(spec.resolvedEffectPresetId)
+
+                // Apply single-stream GL shader only on non-overlapping boundaries (DIP_TO_BLACK / FLASH_WHITE)
+                val nonOverlapFadeIn =
+                  if (!scheduled.usesOverlapForFadeIn && !spec.fadeInTransition.supportsTrueOverlap) {
+                    spec.fadeInTransition
+                  } else {
+                    TemplateTransitionType.NONE
+                  }
+                val nonOverlapFadeOut =
+                  if (!scheduled.usesOverlapForFadeOut && !spec.fadeOutTransition.supportsTrueOverlap) {
+                    spec.fadeOutTransition
+                  } else {
+                    TemplateTransitionType.NONE
+                  }
+                val boundaryEffects: List<Effect> =
+                  if (nonOverlapFadeIn != TemplateTransitionType.NONE || nonOverlapFadeOut != TemplateTransitionType.NONE) {
+                    listOf(
+                      RecipeSlotTransitionGlEffect(
+                        clipDurationUs = renderDurationUs,
+                        fadeInTransition = nonOverlapFadeIn,
+                        fadeInDurationUs = spec.fadeInDurationMs * 1_000L,
+                        fadeOutTransition = nonOverlapFadeOut,
+                        fadeOutDurationUs = spec.fadeOutDurationMs * 1_000L,
+                      )
+                    )
+                  } else {
+                    emptyList()
+                  }
+
+                val clipVideoEffects = listOf(presentationEffect, motionEffect) + colorEffects + boundaryEffects
+                val item =
+                  when (clip.kind) {
+                    EditorMediaKind.PHOTO -> {
+                      val mediaItem =
+                        MediaItem.Builder()
+                          .setUri(uri)
+                          .setImageDurationMs(renderDurationMs)
+                          .build()
+                      EditedMediaItem.Builder(mediaItem)
+                        .setFrameRate(recipe.fps.coerceIn(24, 60))
+                        .setRemoveAudio(true)
+                        .setEffects(Effects(emptyList(), clipVideoEffects))
+                        .build()
+                    }
+                    EditorMediaKind.VIDEO -> {
+                      val mediaItem =
+                        MediaItem.Builder()
+                          .setUri(uri)
+                          .setClippingConfiguration(
+                            MediaItem.ClippingConfiguration.Builder()
+                              .setStartPositionMs(planned.trimStartMs)
+                              .setEndPositionMs(planned.trimEndMs + scheduled.outgoingOverlapMs)
+                              .build()
+                          )
+                          .build()
+                      EditedMediaItem.Builder(mediaItem)
+                        .setRemoveAudio(true)
+                        .setEffects(Effects(emptyList(), clipVideoEffects))
+                        .build()
+                    }
+                  }
+                seqBuilder.addItem(item)
+                cursorMs = scheduled.renderEndMs
+              }
+            if (cursorMs < overlapPlan.totalDurationMs) {
+              seqBuilder.addGap((overlapPlan.totalDurationMs - cursorMs) * 1_000L)
+            }
+            seqBuilder.build()
+          }
+
+        val allSequences = mutableListOf<EditedMediaItemSequence>()
+        allSequences.addAll(videoSequences)
+
+        // Separate dedicated audio track for original clip audio so overlaps never duplicate audio
+        if (plan.clips.any { it.includeOriginalAudio }) {
+          val origAudioBuilder = EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_AUDIO))
+          var audioCursorMs = 0L
+          overlapPlan.scheduledClips.forEach { scheduled ->
+            val planned = plan.clips[scheduled.clipIndex]
+            if (planned.includeOriginalAudio && scheduled.clip.kind == EditorMediaKind.VIDEO) {
+              if (scheduled.baseStartMs > audioCursorMs) {
+                origAudioBuilder.addGap((scheduled.baseStartMs - audioCursorMs) * 1_000L)
+              }
+              val mediaItem =
+                MediaItem.Builder()
+                  .setUri(Uri.parse(scheduled.clip.uriString))
+                  .setClippingConfiguration(
+                    MediaItem.ClippingConfiguration.Builder()
+                      .setStartPositionMs(planned.trimStartMs)
+                      .setEndPositionMs(planned.trimEndMs)
+                      .build()
+                  )
+                  .build()
+              val procs: List<AudioProcessor> =
+                if (planned.originalAudioVolume < 0.999f) {
+                  listOf(VolumeAudioProcessor(planned.originalAudioVolume))
+                } else {
+                  emptyList()
+                }
+              origAudioBuilder.addItem(
+                EditedMediaItem.Builder(mediaItem)
+                  .setRemoveVideo(true)
+                  .setEffects(Effects(procs, emptyList()))
+                  .build()
+              )
+              audioCursorMs = scheduled.baseStartMs + scheduled.baseDurationMs
+            }
+          }
+          if (audioCursorMs < overlapPlan.totalDurationMs) {
+            origAudioBuilder.addGap((overlapPlan.totalDurationMs - audioCursorMs) * 1_000L)
+          }
+          allSequences.add(origAudioBuilder.build())
+        }
+
+        buildMusicSequence()?.let { allSequences.add(it) }
+
+        val compositionVideoEffects: List<Effect> =
+          if (recipe.textOverlays.isNotEmpty()) {
+            val activeOverlays = recipe.textOverlays.filter { it.displayText.isNotBlank() }
+            if (activeOverlays.isNotEmpty()) {
+              val textureOverlays: List<TextureOverlay> =
+                activeOverlays.map { ov ->
+                  RecipeTimedTextBitmapOverlay(
+                    overlay = ov,
+                    clipStartTimeMs = 0L,
+                    outputWidth = recipe.outputWidth,
+                    outputHeight = recipe.outputHeight,
+                  )
+                }
+              listOf(OverlayEffect(ImmutableList.copyOf(textureOverlays)))
+            } else {
+              emptyList()
+            }
+          } else if (request.textOverlay.isVisible) {
+            val overlays: List<TextureOverlay> = listOf(StudioTextBitmapOverlay(request.textOverlay))
+            listOf(OverlayEffect(ImmutableList.copyOf(overlays)))
+          } else {
+            emptyList()
+          }
+
+        val compositionBuilder =
+          Composition.Builder(allSequences)
+            .setVideoCompositorSettings(
+              RecipeOverlapVideoCompositorSettings(
+                overlapPlan = overlapPlan,
+                outputWidth = recipe.outputWidth,
+                outputHeight = recipe.outputHeight,
+              )
+            )
+        if (compositionVideoEffects.isNotEmpty()) {
+          compositionBuilder.setEffects(Effects(emptyList(), compositionVideoEffects))
+        }
+        return compositionBuilder.build()
+      }
+    }
+
+    val totalClips = request.clips.size
+    var timelineCursorMs = 0L
+    val editedVideoItems =
+      request.clips.zip(plan.clips).mapIndexed { index, (clip, planned) ->
+        val uri = Uri.parse(clip.uriString)
+        val clipDurationMs =
+          when (clip.kind) {
+            EditorMediaKind.PHOTO ->
+              if (recipe != null) planned.trimEndMs.coerceAtLeast(500L)
+              else planned.trimEndMs.coerceAtLeast(1_000L)
+            EditorMediaKind.VIDEO -> (planned.trimEndMs - planned.trimStartMs).coerceAtLeast(500L)
+          }
+        val clipDurationUs = clipDurationMs * 1_000L
+        val clipStartMs = timelineCursorMs
+        timelineCursorMs += clipDurationMs
+
+        val spec = compiledSpecs?.getOrNull(index)
+        val clipVideoEffects: List<Effect> =
+          if (recipe != null && spec != null) {
+            val layoutMode =
+              if (spec.slot.fitMode == TemplateFitMode.CROP_FILL) {
+                Presentation.LAYOUT_SCALE_TO_FIT_WITH_CROP
+              } else {
+                Presentation.LAYOUT_SCALE_TO_FIT
+              }
+            val presentationEffect: Effect =
+              Presentation.createForWidthAndHeight(recipe.outputWidth, recipe.outputHeight, layoutMode)
+            val colorEffects = buildStyleEffectsForPreset(spec.resolvedEffectPresetId)
+            val motionEffect: Effect =
+              RecipeSlotMotionTransformation(spec.slot, clipDurationUs)
+            val transitionEffects: List<Effect> =
+              if (
+                spec.fadeInTransition != TemplateTransitionType.NONE ||
+                spec.fadeOutTransition != TemplateTransitionType.NONE
+              ) {
+                listOf(
+                  RecipeSlotTransitionGlEffect(
+                    clipDurationUs = clipDurationUs,
+                    fadeInTransition = spec.fadeInTransition,
+                    fadeInDurationUs = spec.fadeInDurationMs * 1_000L,
+                    fadeOutTransition = spec.fadeOutTransition,
+                    fadeOutDurationUs = spec.fadeOutDurationMs * 1_000L,
+                  )
+                )
+              } else {
+                emptyList()
+              }
+            val recipeOverlayEffects: List<Effect> =
+              if (recipe.textOverlays.isNotEmpty()) {
+                val activeOverlays =
+                  recipe.textOverlays.filter { ov ->
+                    ov.displayText.isNotBlank() &&
+                      ov.endTimeMs >= clipStartMs &&
+                      ov.startTimeMs <= clipStartMs + clipDurationMs
+                  }
+                if (activeOverlays.isNotEmpty()) {
+                  val textureOverlays: List<TextureOverlay> =
+                    activeOverlays.map { ov ->
+                      RecipeTimedTextBitmapOverlay(
+                        overlay = ov,
+                        clipStartTimeMs = clipStartMs,
+                        outputWidth = recipe.outputWidth,
+                        outputHeight = recipe.outputHeight,
+                      )
+                    }
+                  listOf(OverlayEffect(ImmutableList.copyOf(textureOverlays)))
+                } else {
+                  emptyList()
+                }
+              } else if (request.textOverlay.isVisible) {
+                val overlays: List<TextureOverlay> = listOf(StudioTextBitmapOverlay(request.textOverlay))
+                listOf(OverlayEffect(ImmutableList.copyOf(overlays)))
+              } else {
+                emptyList()
+              }
+            listOf(presentationEffect, motionEffect) + colorEffects + transitionEffects + recipeOverlayEffects
+          } else {
+            val baseVideoEffects = buildStudioVideoEffects(request.effectPresetId)
+            val overlayEffects: List<Effect> =
+              if (request.textOverlay.isVisible) {
+                val overlays: List<TextureOverlay> = listOf(StudioTextBitmapOverlay(request.textOverlay))
+                listOf(OverlayEffect(ImmutableList.copyOf(overlays)))
+              } else {
+                emptyList()
+              }
+            val transitionEffects: List<Effect> =
+              if (totalClips > 1 && request.transitionStyle != EditorTransitionStyle.NONE) {
+                val fadeIn = index > 0
+                val fadeOut = index < totalClips - 1
+                val fadeDurationUs =
+                  when (request.transitionStyle) {
+                    EditorTransitionStyle.CROSS_FADE -> 350_000L
+                    EditorTransitionStyle.DIP_TO_BLACK -> 280_000L
+                    EditorTransitionStyle.NONE -> 0L
+                  }
+                listOf(
+                  StudioClipFadeGlEffect(
+                    clipDurationUs = clipDurationUs,
+                    fadeDurationUs = fadeDurationUs,
+                    fadeIn = fadeIn,
+                    fadeOut = fadeOut,
+                    softAlphaBlend = request.transitionStyle == EditorTransitionStyle.CROSS_FADE,
+                  )
+                )
+              } else {
+                emptyList()
+              }
+            baseVideoEffects + transitionEffects + overlayEffects
+          }
+
         val audioProcessors: List<AudioProcessor> =
           if (planned.includeOriginalAudio && planned.originalAudioVolume < 0.999f) {
             listOf(VolumeAudioProcessor(planned.originalAudioVolume))
@@ -555,7 +955,7 @@ class StudioVideoExporter(
                 .setImageDurationMs(planned.trimEndMs)
                 .build()
             EditedMediaItem.Builder(mediaItem)
-              .setFrameRate(30)
+              .setFrameRate(recipe?.fps?.coerceIn(24, 60) ?: 30)
               .setRemoveAudio(true)
               .setEffects(Effects(emptyList(), clipVideoEffects))
               .build()
@@ -591,58 +991,9 @@ class StudioVideoExporter(
         EditedMediaItemSequence.withVideoFrom(editedVideoItems)
       }
 
-    if (plan.includeBackgroundMusic && transientMusicUri != null) {
-      fun buildMusicItem(startMs: Long, endMs: Long): EditedMediaItem {
-        val clipped =
-          MediaItem.Builder()
-            .setUri(transientMusicUri)
-            .setClippingConfiguration(
-              MediaItem.ClippingConfiguration.Builder()
-                .setStartPositionMs(startMs)
-                .setEndPositionMs(endMs)
-                .build()
-            )
-            .build()
-        val processors: List<AudioProcessor> =
-          if (plan.musicVolume < 0.999f) {
-            listOf(VolumeAudioProcessor(plan.musicVolume))
-          } else {
-            emptyList()
-          }
-        return EditedMediaItem.Builder(clipped)
-          .setRemoveVideo(true)
-          .setEffects(Effects(processors, emptyList()))
-          .build()
-      }
-
-      val musicSequenceBuilder =
-        EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_AUDIO))
-      if (plan.musicSyncOffsetMs > 0L) {
-        musicSequenceBuilder.addGap(plan.musicSyncOffsetMs * 1_000L)
-      }
-
-      if (plan.loopMusic) {
-        if (plan.musicSyncOffsetMs == 0L) {
-          musicSequenceBuilder.addItem(buildMusicItem(plan.musicStartMs, plan.musicEndMs))
-          musicSequenceBuilder.setIsLooping(true)
-        } else {
-          // Avoid setIsLooping(true) when an initial delay gap exists, otherwise Media3 repeats the gap on each loop.
-          val windowMs = (plan.musicEndMs - plan.musicStartMs).coerceAtLeast(500L)
-          val remainingMs = (plan.totalVideoDurationMs - plan.musicSyncOffsetMs).coerceAtLeast(500L)
-          val fullLoops = (remainingMs / windowMs).toInt()
-          val tailMs = remainingMs % windowMs
-          repeat(fullLoops) {
-            musicSequenceBuilder.addItem(buildMusicItem(plan.musicStartMs, plan.musicEndMs))
-          }
-          if (tailMs > 0L) {
-            musicSequenceBuilder.addItem(buildMusicItem(plan.musicStartMs, plan.musicStartMs + tailMs))
-          }
-        }
-      } else {
-        musicSequenceBuilder.addItem(buildMusicItem(plan.musicStartMs, plan.musicEndMs))
-      }
-
-      return Composition.Builder(primarySequence, musicSequenceBuilder.build()).build()
+    val musicSeq = buildMusicSequence()
+    if (musicSeq != null) {
+      return Composition.Builder(primarySequence, musicSeq).build()
     }
 
     return Composition.Builder(primarySequence).build()
@@ -650,28 +1001,29 @@ class StudioVideoExporter(
 
   private fun buildStudioVideoEffects(effectPresetId: String): List<Effect> {
     val baseScaling = Presentation.createForShortSide(720)
-    val styleEffects: List<Effect> =
-      when (effectPresetId) {
-        StudioEffectCatalog.EFFECT_NONE_ID -> emptyList()
-        "cinematic_noir" ->
-          listOf(StudioColorMatrixGlEffect(saturation = 0f, contrast = 1.24f, rBias = 0f, gBias = 0f, bBias = 0f))
-        "violet_aura" ->
-          listOf(StudioColorMatrixGlEffect(saturation = 1.12f, contrast = 1.06f, rBias = 0.04f, gBias = -0.02f, bBias = 0.09f))
-        "golden_hour" ->
-          listOf(StudioColorMatrixGlEffect(saturation = 1.12f, contrast = 1.04f, rBias = 0.07f, gBias = 0.03f, bBias = -0.05f))
-        "cyber_prism" ->
-          listOf(StudioColorMatrixGlEffect(saturation = 1.25f, contrast = 1.14f, rBias = 0.03f, gBias = -0.01f, bBias = 0.08f))
-        "vhs_memories" ->
-          listOf(StudioColorMatrixGlEffect(saturation = 0.88f, contrast = 0.96f, rBias = 0.05f, gBias = 0.03f, bBias = -0.03f))
-        "polaroid_fade" ->
-          listOf(StudioColorMatrixGlEffect(saturation = 0.90f, contrast = 0.90f, rBias = 0.06f, gBias = 0.05f, bBias = 0.07f))
-        "clone_echo" -> listOf(CloneEchoGlEffect(TemplateParameters()))
-        "motion_streak" -> listOf(MotionBlurGlEffect(TemplateParameters()))
-        "double_exposure" -> listOf(MultipleExposureGlEffect(TemplateParameters()))
-        else -> listOf(CinematicPortraitGlEffect(TemplateParameters()))
-      }
-    return listOf(baseScaling) + styleEffects
+    return listOf(baseScaling) + buildStyleEffectsForPreset(effectPresetId)
   }
+
+  private fun buildStyleEffectsForPreset(effectPresetId: String): List<Effect> =
+    when (effectPresetId) {
+      StudioEffectCatalog.EFFECT_NONE_ID, "" -> emptyList()
+      "cinematic_noir" ->
+        listOf(StudioColorMatrixGlEffect(saturation = 0f, contrast = 1.24f, rBias = 0f, gBias = 0f, bBias = 0f))
+      "violet_aura" ->
+        listOf(StudioColorMatrixGlEffect(saturation = 1.12f, contrast = 1.06f, rBias = 0.04f, gBias = -0.02f, bBias = 0.09f))
+      "golden_hour" ->
+        listOf(StudioColorMatrixGlEffect(saturation = 1.12f, contrast = 1.04f, rBias = 0.07f, gBias = 0.03f, bBias = -0.05f))
+      "cyber_prism" ->
+        listOf(StudioColorMatrixGlEffect(saturation = 1.25f, contrast = 1.14f, rBias = 0.03f, gBias = -0.01f, bBias = 0.08f))
+      "vhs_memories" ->
+        listOf(StudioColorMatrixGlEffect(saturation = 0.88f, contrast = 0.96f, rBias = 0.05f, gBias = 0.03f, bBias = -0.03f))
+      "polaroid_fade" ->
+        listOf(StudioColorMatrixGlEffect(saturation = 0.90f, contrast = 0.90f, rBias = 0.06f, gBias = 0.05f, bBias = 0.07f))
+      "clone_echo" -> listOf(CloneEchoGlEffect(TemplateParameters()))
+      "motion_streak" -> listOf(MotionBlurGlEffect(TemplateParameters()))
+      "double_exposure" -> listOf(MultipleExposureGlEffect(TemplateParameters()))
+      else -> listOf(CinematicPortraitGlEffect(TemplateParameters()))
+    }
 
   companion object {
     internal fun isLocalAudioTrack(track: MusicTrack): Boolean =

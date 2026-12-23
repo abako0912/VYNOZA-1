@@ -8,6 +8,8 @@ import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
 import com.vynoza.app.BuildConfig
 import com.vynoza.app.core.studio.EditorTransitionStyle
+import com.vynoza.app.core.templates.MAX_RECIPE_SLOTS
+import com.vynoza.app.core.templates.TemplateRecipeCodec
 import com.vynoza.app.core.templates.VideoTemplateCategory
 import com.vynoza.app.core.templates.VideoTemplateRecord
 import com.vynoza.app.core.templates.VideoTemplateStatus
@@ -188,8 +190,8 @@ class AdminTemplateRepository(
           put("coverImageUrl", record.coverImageUrl.trim())
           put("coverImagePublicId", record.coverImagePublicId.trim())
           put("durationMs", record.durationMs.coerceIn(1_000L, 120_000L))
-          put("requiredPhotoCount", record.requiredPhotoCount.coerceIn(0, 20))
-          put("requiredVideoCount", record.requiredVideoCount.coerceIn(0, 20))
+          put("requiredPhotoCount", record.requiredPhotoCount.coerceIn(0, MAX_RECIPE_SLOTS))
+          put("requiredVideoCount", record.requiredVideoCount.coerceIn(0, MAX_RECIPE_SLOTS))
           put("slotsJson", record.slotsJson)
           put("effectPresetId", record.effectPresetId)
           put("transitionStyle", record.transitionStyle.wireValue)
@@ -197,6 +199,9 @@ class AdminTemplateRepository(
           put("musicTrackId", record.musicTrackId.trim())
           put("musicTitle", record.musicTitle.trim())
           put("musicStreamUrl", record.musicStreamUrl.trim())
+          val encodedRecipe = record.recipeJson
+          put("schemaVersion", if (encodedRecipe.isNotBlank()) 2 else record.schemaVersion.coerceIn(1, 2))
+          put("recipeJson", encodedRecipe)
         }
         val raw = postAuthorizedJson("/templates/admin/save", body)
         val json = JSONObject(raw)
@@ -249,6 +254,9 @@ class AdminTemplateRepository(
 
   private fun parseTemplateJson(obj: JSONObject): VideoTemplateRecord {
     val slotsJson = obj.optString("slotsJson", "[]")
+    val recipeJson = obj.optString("recipeJson", "")
+    val decodedRecipe = TemplateRecipeCodec.decode(recipeJson)
+    val schemaVersion = obj.optInt("schemaVersion", if (decodedRecipe != null) 2 else 1).coerceIn(1, 2)
     return VideoTemplateRecord(
       templateId = obj.optString("templateId", ""),
       name = obj.optString("name", ""),
@@ -261,8 +269,8 @@ class AdminTemplateRepository(
       coverImageUrl = obj.optString("coverImageUrl", ""),
       coverImagePublicId = obj.optString("coverImagePublicId", ""),
       durationMs = obj.optLong("durationMs", 5_000L).coerceAtLeast(1_000L),
-      requiredPhotoCount = obj.optInt("requiredPhotoCount", 0),
-      requiredVideoCount = obj.optInt("requiredVideoCount", 0),
+      requiredPhotoCount = obj.optInt("requiredPhotoCount", 0).coerceIn(0, MAX_RECIPE_SLOTS),
+      requiredVideoCount = obj.optInt("requiredVideoCount", 0).coerceIn(0, MAX_RECIPE_SLOTS),
       slots = VideoTemplateValidator.decodeSlots(slotsJson),
       effectPresetId = obj.optString("effectPresetId", "none"),
       transitionStyle = EditorTransitionStyle.fromWire(obj.optString("transitionStyle", "none")),
@@ -273,6 +281,8 @@ class AdminTemplateRepository(
       uploadedByUid = obj.optString("uploadedByUid", ""),
       createdAtMs = obj.optLong("createdAtMs", 0L),
       updatedAtMs = obj.optLong("updatedAtMs", 0L),
+      schemaVersion = schemaVersion,
+      recipe = decodedRecipe,
     )
   }
 

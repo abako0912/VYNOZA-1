@@ -23,7 +23,6 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -66,8 +65,6 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.vynoza.app.R
-import com.vynoza.app.core.studio.EditorTransitionStyle
-import com.vynoza.app.core.studio.StudioEffectCatalog
 import com.vynoza.app.core.templates.VideoTemplateCategory
 import com.vynoza.app.core.templates.VideoTemplateRecord
 import com.vynoza.app.core.templates.VideoTemplateStatus
@@ -259,96 +256,21 @@ fun AdminTemplateManagerScreen(
             }
           }
 
-          Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-          ) {
-            Column {
-              Text("Required Photos: ${form.requiredPhotoCount}", style = MaterialTheme.typography.bodyMedium, color = Color.White)
-              Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(
-                  onClick = { viewModel.updateForm { it.copy(requiredPhotoCount = (it.requiredPhotoCount - 1).coerceAtLeast(0)) } },
-                  modifier = Modifier.height(48.dp),
-                ) { Text("-") }
-                OutlinedButton(
-                  onClick = { viewModel.updateForm { it.copy(requiredPhotoCount = (it.requiredPhotoCount + 1).coerceAtMost(20)) } },
-                  modifier = Modifier.height(48.dp),
-                ) { Text("+") }
-              }
-            }
-            Column {
-              Text("Required Videos: ${form.requiredVideoCount}", style = MaterialTheme.typography.bodyMedium, color = Color.White)
-              Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(
-                  onClick = { viewModel.updateForm { it.copy(requiredVideoCount = (it.requiredVideoCount - 1).coerceAtLeast(0)) } },
-                  modifier = Modifier.height(48.dp),
-                ) { Text("-") }
-                OutlinedButton(
-                  onClick = { viewModel.updateForm { it.copy(requiredVideoCount = (it.requiredVideoCount + 1).coerceAtMost(20)) } },
-                  modifier = Modifier.height(48.dp),
-                ) { Text("+") }
-              }
-            }
-          }
-
-          Text("Filter / Effect", style = MaterialTheme.typography.labelLarge, color = VynozaLavenderSoft)
-          LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(StudioEffectCatalog.presets, key = { it.id }) { preset ->
-              FilterChip(
-                selected = form.effectPresetId == preset.id,
-                onClick = { viewModel.updateForm { it.copy(effectPresetId = preset.id) } },
-                label = { Text(preset.name) },
-              )
-            }
-          }
-
-          Text("Transition", style = MaterialTheme.typography.labelLarge, color = VynozaLavenderSoft)
-          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            EditorTransitionStyle.entries.forEach { style ->
-              FilterChip(
-                selected = form.transitionStyle == style,
-                onClick = { viewModel.updateForm { it.copy(transitionStyle = style) } },
-                label = { Text(style.label) },
-              )
-            }
-          }
-
-          OutlinedTextField(
-            value = form.textPlaceholder,
-            onValueChange = { v -> viewModel.updateForm { it.copy(textPlaceholder = v.take(120)) } },
-            label = { Text("Default Text Placeholder (Optional)") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
+          AdminTemplateRecipeBuilderSection(
+            recipe = form.recipe,
+            libraryTracks = uiState.libraryTracks,
+            onUpdateRecipe = viewModel::updateRecipe,
+            onAddSlot = viewModel::addSlot,
+            onDuplicateSlot = viewModel::duplicateSlot,
+            onRemoveSlot = viewModel::removeSlot,
+            onMoveSlot = viewModel::moveSlot,
+            onUpdateSlot = viewModel::updateSlot,
+            onAddTextOverlay = viewModel::addTextOverlay,
+            onRemoveTextOverlay = viewModel::removeTextOverlay,
+            onUpdateTextOverlay = viewModel::updateTextOverlay,
+            onSelectMusic = viewModel::selectLibraryMusic,
+            onApplyBeatSync = viewModel::applyBeatSync,
           )
-
-          if (uiState.libraryTracks.isNotEmpty()) {
-            Text("Music Reference (VYNOZA Library)", style = MaterialTheme.typography.labelLarge, color = VynozaLavenderSoft)
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-              item {
-                FilterChip(
-                  selected = form.musicTrackId.isBlank(),
-                  onClick = { viewModel.updateForm { it.copy(musicTrackId = "", musicTitle = "", musicStreamUrl = "") } },
-                  label = { Text("None") },
-                )
-              }
-              items(uiState.libraryTracks, key = { it.id }) { track ->
-                FilterChip(
-                  selected = form.musicTrackId == track.id,
-                  onClick = {
-                    viewModel.updateForm {
-                      it.copy(
-                        musicTrackId = track.id,
-                        musicTitle = track.title,
-                        musicStreamUrl = track.streamUrl,
-                      )
-                    }
-                  },
-                  label = { Text(track.title.take(20)) },
-                )
-              }
-            }
-          }
 
           Row(
             modifier = Modifier.fillMaxWidth(),
@@ -468,8 +390,9 @@ private fun AdminTemplateCard(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
           )
+          val r = template.effectiveRecipe
           Text(
-            text = "${template.category.label} • ${template.mediaRequirementSummary} • ${template.durationSeconds}s",
+            text = "${template.category.label} • ${r.slots.size} slots • ${r.aspectRatio.wireValue} • ${template.durationSeconds}s",
             style = MaterialTheme.typography.labelSmall,
             color = VynozaTextSecondary,
           )
