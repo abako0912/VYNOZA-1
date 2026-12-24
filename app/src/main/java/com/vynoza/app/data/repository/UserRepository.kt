@@ -19,6 +19,7 @@ import com.vynoza.app.core.model.DeviceSession
 import com.vynoza.app.core.model.FollowEdge
 import com.vynoza.app.core.model.FollowerEdge
 import com.vynoza.app.core.model.MessagePrivacy
+import com.vynoza.app.core.model.UserInterestsPreference
 import com.vynoza.app.core.model.UserPrivateAccount
 import com.vynoza.app.core.model.UserPublicProfile
 import com.vynoza.app.push.NoOpPushDispatchScheduler
@@ -108,6 +109,15 @@ interface VynozaUserSource {
   suspend fun updateAllowVideoDownloads(
     userId: String,
     allowVideoDownloads: Boolean,
+  ): Result<Unit> = Result.success(Unit)
+
+  suspend fun fetchUserInterests(userId: String): Result<UserInterestsPreference?> =
+    Result.success(null)
+
+  suspend fun saveUserInterests(
+    userId: String,
+    interests: List<String>,
+    onboardingCompleted: Boolean,
   ): Result<Unit> = Result.success(Unit)
 
   suspend fun touchPresence(userId: String) {}
@@ -1721,6 +1731,83 @@ class UserRepository(
       throw e
     } catch (e: Exception) {
       handleFirestoreError(e, OperationType.DELETE, path)
+      Result.failure(e)
+    }
+  }
+
+  override suspend fun fetchUserInterests(userId: String): Result<UserInterestsPreference?> {
+    val cleanUserId = userId.trim()
+    val path = "users/$cleanUserId/preferences/interests"
+    return try {
+      val uid = requireUserId()
+      check(uid == cleanUserId) { "Authenticated user mismatch while reading interests." }
+      val snap =
+        db.collection("users")
+          .document(uid)
+          .collection("preferences")
+          .document("interests")
+          .get()
+          .await()
+      if (!snap.exists()) {
+        Result.success(null)
+      } else {
+        val rawInterests =
+          (snap.get("interests") as? List<*>)
+            ?.mapNotNull { (it as? String)?.trim()?.takeIf { s -> s.isNotEmpty() && s.length <= 40 } }
+            ?.distinct()
+            ?.take(25)
+            .orEmpty()
+        val completed = snap.getBoolean("onboardingCompleted") ?: false
+        val updatedAt = snap.getTimestamp("updatedAt")
+        Result.success(
+          UserInterestsPreference(
+            interests = rawInterests,
+            onboardingCompleted = completed,
+            updatedAt = updatedAt,
+          )
+        )
+      }
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.GET, path)
+      Result.failure(e)
+    }
+  }
+
+  override suspend fun saveUserInterests(
+    userId: String,
+    interests: List<String>,
+    onboardingCompleted: Boolean,
+  ): Result<Unit> {
+    val cleanUserId = userId.trim()
+    val path = "users/$cleanUserId/preferences/interests"
+    return try {
+      val uid = requireUserId()
+      check(uid == cleanUserId) { "Authenticated user mismatch while saving interests." }
+      val sanitized =
+        interests
+          .map { it.trim() }
+          .filter { it.isNotEmpty() && it.length <= 40 }
+          .distinct()
+          .take(25)
+      val payload =
+        mapOf(
+          "interests" to sanitized,
+          "onboardingCompleted" to onboardingCompleted,
+          "updatedAt" to FieldValue.serverTimestamp(),
+        )
+      db.collection("users")
+        .document(uid)
+        .collection("preferences")
+        .document("interests")
+        .set(payload)
+        .await()
+      Result.success(Unit)
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: Exception) {
+      handleFirestoreError(e, OperationType.WRITE, path)
       Result.failure(e)
     }
   }

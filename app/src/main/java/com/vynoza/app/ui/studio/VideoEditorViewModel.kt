@@ -8,8 +8,11 @@ import com.vynoza.app.core.studio.AudioMixSettings
 import com.vynoza.app.core.studio.CameraCaptureOutput
 import com.vynoza.app.core.studio.CreateStudioDraft
 import com.vynoza.app.core.studio.DraftPrivacy
+import com.vynoza.app.core.studio.EditorCaptionOverlay
+import com.vynoza.app.core.studio.EditorCaptionStyle
 import com.vynoza.app.core.studio.EditorMediaClip
 import com.vynoza.app.core.studio.EditorMediaKind
+import com.vynoza.app.core.studio.EditorStickerOverlay
 import com.vynoza.app.core.studio.EditorTextAlignment
 import com.vynoza.app.core.studio.EditorTextOverlay
 import com.vynoza.app.core.studio.EditorTransitionStyle
@@ -54,6 +57,17 @@ enum class VideoEditorTab(val label: String) {
   COVER_AND_PUBLISH("Cover & Publish"),
 }
 
+enum class VideoEditorTool(val label: String) {
+  NONE("None"),
+  TEXT("Text"),
+  STICKERS("Stickers"),
+  EFFECTS("Effects"),
+  FILTERS("Filters"),
+  VOICE("Voice"),
+  CAPTIONS("Captions"),
+  TIMELINE("Clips"),
+}
+
 data class VideoEditorUiState(
   val draftId: String,
   val createdAtMs: Long,
@@ -66,6 +80,8 @@ data class VideoEditorUiState(
   val effectPresetId: String = StudioEffectCatalog.EFFECT_NONE_ID,
   val transitionStyle: EditorTransitionStyle = EditorTransitionStyle.NONE,
   val textOverlay: EditorTextOverlay = EditorTextOverlay(),
+  val stickerOverlay: EditorStickerOverlay = EditorStickerOverlay(),
+  val captionOverlay: EditorCaptionOverlay = EditorCaptionOverlay(),
   val suggestedTracks: List<MusicTrack> = emptyList(),
   val isLoadingSuggestions: Boolean = false,
   val selectedMusic: MusicTrimSelection? = null,
@@ -74,11 +90,18 @@ data class VideoEditorUiState(
   val coverFrameUriString: String? = null,
   val coverTimestampMs: Long = 0L,
   val isExtractingCover: Boolean = false,
+  val isEditCoverSheetOpen: Boolean = false,
   val caption: String = "",
   val hashtags: List<String> = emptyList(),
   val mentions: List<String> = emptyList(),
+  val locationLabel: String = "",
+  val includeLocationInCaption: Boolean = true,
+  val attachedLinkUrl: String = "",
+  val includeLinkInCaption: Boolean = true,
+  val shareAfterPublish: Boolean = false,
   val privacy: DraftPrivacy = DraftPrivacy.PUBLIC,
   val activeTab: VideoEditorTab = VideoEditorTab.EDIT_AND_AUDIO,
+  val activeTool: VideoEditorTool = VideoEditorTool.NONE,
   val isMusicSheetOpen: Boolean = false,
   val isPreviewPlaying: Boolean = true,
   val isPreviewingExported: Boolean = false,
@@ -107,6 +130,10 @@ data class VideoEditorUiState(
         caption = caption,
         hashtags = hashtags,
         mentions = mentions,
+        locationLabel = locationLabel,
+        includeLocationInCaption = includeLocationInCaption,
+        attachedLinkUrl = attachedLinkUrl,
+        includeLinkInCaption = includeLinkInCaption,
       ).buildPublishCaption()
 
   val exportedFile: File?
@@ -153,6 +180,8 @@ class VideoEditorViewModel(
         effectPresetId = initialDraft.effectPresetId,
         transitionStyle = initialDraft.transitionStyle,
         textOverlay = initialDraft.textOverlay,
+        stickerOverlay = initialDraft.stickerOverlay,
+        captionOverlay = initialDraft.captionOverlay,
         selectedMusic = initialDraft.selectedMusic,
         musicLicenseDecision = AudiusLicenseEvaluator.evaluate(initialDraft.selectedMusic?.track),
         audioMix = initialDraft.audioMix.normalized(),
@@ -161,6 +190,11 @@ class VideoEditorViewModel(
         caption = initialDraft.caption,
         hashtags = initialDraft.hashtags,
         mentions = initialDraft.mentions,
+        locationLabel = initialDraft.locationLabel,
+        includeLocationInCaption = initialDraft.includeLocationInCaption,
+        attachedLinkUrl = initialDraft.attachedLinkUrl,
+        includeLinkInCaption = initialDraft.includeLinkInCaption,
+        shareAfterPublish = initialDraft.shareAfterPublish,
         isPreviewingTemplateSequence = initialDraft.templateRecipe != null,
         privacy = initialDraft.privacy,
       )
@@ -214,7 +248,26 @@ class VideoEditorViewModel(
   }
 
   fun selectTab(tab: VideoEditorTab) {
-    _uiState.update { it.copy(activeTab = tab) }
+    _uiState.update {
+      it.copy(
+        activeTab = tab,
+        activeTool = if (tab == VideoEditorTab.COVER_AND_PUBLISH) VideoEditorTool.NONE else it.activeTool,
+      )
+    }
+  }
+
+  fun toggleTool(tool: VideoEditorTool) {
+    _uiState.update { cur ->
+      cur.copy(activeTool = if (cur.activeTool == tool) VideoEditorTool.NONE else tool)
+    }
+  }
+
+  fun selectTool(tool: VideoEditorTool) {
+    _uiState.update { it.copy(activeTool = tool) }
+  }
+
+  fun setEditCoverSheetOpen(open: Boolean) {
+    _uiState.update { it.copy(isEditCoverSheetOpen = open) }
   }
 
   fun selectClip(index: Int) {
@@ -515,6 +568,66 @@ class VideoEditorViewModel(
     }
   }
 
+  fun selectSticker(symbol: String) {
+    _uiState.update { cur ->
+      cur.copy(
+        stickerOverlay = cur.stickerOverlay.copy(symbol = symbol),
+        exportState = VideoEditorExportState.Idle,
+        isPreviewingExported = false,
+      )
+    }
+  }
+
+  fun clearSticker() {
+    _uiState.update { cur ->
+      cur.copy(
+        stickerOverlay = EditorStickerOverlay(),
+        exportState = VideoEditorExportState.Idle,
+        isPreviewingExported = false,
+      )
+    }
+  }
+
+  fun updateStickerPosition(position: EditorTextAlignment) {
+    _uiState.update { cur ->
+      cur.copy(
+        stickerOverlay = cur.stickerOverlay.copy(position = position),
+        exportState = VideoEditorExportState.Idle,
+        isPreviewingExported = false,
+      )
+    }
+  }
+
+  fun updateStickerScale(scale: Float) {
+    _uiState.update { cur ->
+      cur.copy(
+        stickerOverlay = cur.stickerOverlay.copy(scale = scale.coerceIn(0.7f, 1.8f)),
+        exportState = VideoEditorExportState.Idle,
+        isPreviewingExported = false,
+      )
+    }
+  }
+
+  fun updateCaptionOverlayText(text: String) {
+    _uiState.update { cur ->
+      cur.copy(
+        captionOverlay = cur.captionOverlay.copy(text = text.take(120)),
+        exportState = VideoEditorExportState.Idle,
+        isPreviewingExported = false,
+      )
+    }
+  }
+
+  fun updateCaptionOverlayStyle(style: EditorCaptionStyle) {
+    _uiState.update { cur ->
+      cur.copy(
+        captionOverlay = cur.captionOverlay.copy(style = style),
+        exportState = VideoEditorExportState.Idle,
+        isPreviewingExported = false,
+      )
+    }
+  }
+
   fun openMusicStudio() {
     pauseSyncedMusicPreview()
     audioPreviewController?.setVolume(1f)
@@ -759,6 +872,26 @@ class VideoEditorViewModel(
     }
   }
 
+  fun updateLocation(label: String) {
+    _uiState.update { it.copy(locationLabel = label.take(48)) }
+  }
+
+  fun setIncludeLocationInCaption(include: Boolean) {
+    _uiState.update { it.copy(includeLocationInCaption = include) }
+  }
+
+  fun updateAttachedLink(url: String) {
+    _uiState.update { it.copy(attachedLinkUrl = url.take(120)) }
+  }
+
+  fun setIncludeLinkInCaption(include: Boolean) {
+    _uiState.update { it.copy(includeLinkInCaption = include) }
+  }
+
+  fun setShareAfterPublish(enabled: Boolean) {
+    _uiState.update { it.copy(shareAfterPublish = enabled) }
+  }
+
   fun selectPrivacy(privacy: DraftPrivacy) {
     _uiState.update { it.copy(privacy = privacy) }
   }
@@ -852,6 +985,8 @@ class VideoEditorViewModel(
               effectPresetId = cur.effectPresetId,
               transitionStyle = cur.transitionStyle,
               textOverlay = cur.textOverlay,
+              stickerOverlay = cur.stickerOverlay,
+              captionOverlay = cur.captionOverlay,
               selectedMusic = cur.selectedMusic,
               audioMix = cur.audioMix,
               templateRecipe = cur.templateRecipe,
@@ -969,6 +1104,9 @@ class VideoEditorViewModel(
 
   fun publishToVynoza(context: Context) {
     val cur = _uiState.value
+    if (cur.exportState is VideoEditorExportState.Exporting || createViewModel?.uiState?.value?.isPublishing == true) {
+      return
+    }
     if (cur.hasMusicLicenseConflict) {
       _uiState.update {
         it.copy(
@@ -993,6 +1131,10 @@ class VideoEditorViewModel(
     } else {
       exportEditedVideo(context, thenPublish = true)
     }
+  }
+
+  fun retryPublish(context: Context) {
+    publishToVynoza(context)
   }
 
   private fun submitExportedToPipeline(context: Context, exportedUri: Uri) {
@@ -1054,6 +1196,8 @@ class VideoEditorViewModel(
       effectPresetId = effectPresetId,
       transitionStyle = transitionStyle,
       textOverlay = textOverlay,
+      stickerOverlay = stickerOverlay,
+      captionOverlay = captionOverlay,
       templateId = templateId,
       templateRecipe = templateRecipe,
       coverFrameUriString = coverFrameUriString,
@@ -1061,6 +1205,11 @@ class VideoEditorViewModel(
       caption = caption,
       hashtags = hashtags,
       mentions = mentions,
+      locationLabel = locationLabel,
+      includeLocationInCaption = includeLocationInCaption,
+      attachedLinkUrl = attachedLinkUrl,
+      includeLinkInCaption = includeLinkInCaption,
+      shareAfterPublish = shareAfterPublish,
       privacy = privacy,
     )
   }

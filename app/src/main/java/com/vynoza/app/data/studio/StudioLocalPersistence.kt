@@ -10,8 +10,14 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import com.vynoza.app.core.studio.AudioMixSettings
 import com.vynoza.app.core.studio.CreateStudioDraft
 import com.vynoza.app.core.studio.DraftPrivacy
+import com.vynoza.app.core.studio.EditorCaptionOverlay
+import com.vynoza.app.core.studio.EditorCaptionStyle
 import com.vynoza.app.core.studio.EditorMediaClip
 import com.vynoza.app.core.studio.EditorMediaKind
+import com.vynoza.app.core.studio.EditorStickerOverlay
+import com.vynoza.app.core.studio.EditorTextAlignment
+import com.vynoza.app.core.studio.EditorTextOverlay
+import com.vynoza.app.core.studio.EditorTransitionStyle
 import com.vynoza.app.core.studio.MusicTrack
 import com.vynoza.app.core.studio.MusicTrimSelection
 import com.vynoza.app.core.studio.StudioEffectCatalog
@@ -327,6 +333,31 @@ object StudioStoreJson {
         },
       )
       put("effectPresetId", draft.effectPresetId)
+      put("transitionStyle", draft.transitionStyle.wireValue)
+      put(
+        "textOverlay",
+        JSONObject().apply {
+          put("text", draft.textOverlay.text)
+          put("colorArgb", draft.textOverlay.colorArgb)
+          put("position", draft.textOverlay.position.wireValue)
+          put("fontScale", draft.textOverlay.fontScale.toDouble())
+        },
+      )
+      put(
+        "stickerOverlay",
+        JSONObject().apply {
+          put("symbol", draft.stickerOverlay.symbol)
+          put("position", draft.stickerOverlay.position.wireValue)
+          put("scale", draft.stickerOverlay.scale.toDouble())
+        },
+      )
+      put(
+        "captionOverlay",
+        JSONObject().apply {
+          put("text", draft.captionOverlay.text)
+          put("style", draft.captionOverlay.style.wireValue)
+        },
+      )
       put("templateId", draft.templateId ?: JSONObject.NULL)
       put(
         "templateRecipeJson",
@@ -337,6 +368,11 @@ object StudioStoreJson {
       put("caption", draft.caption)
       put("hashtags", JSONArray(draft.hashtags))
       put("mentions", JSONArray(draft.mentions))
+      put("locationLabel", draft.locationLabel)
+      put("includeLocationInCaption", draft.includeLocationInCaption)
+      put("attachedLinkUrl", draft.attachedLinkUrl)
+      put("includeLinkInCaption", draft.includeLinkInCaption)
+      put("shareAfterPublish", draft.shareAfterPublish)
       put("privacy", draft.privacy.name)
     }
 
@@ -403,6 +439,41 @@ object StudioStoreJson {
       runCatching { DraftPrivacy.valueOf(obj.optString("privacy", DraftPrivacy.PUBLIC.name)) }
         .getOrDefault(DraftPrivacy.PUBLIC)
 
+    val transitionStyle = EditorTransitionStyle.fromWire(obj.optString("transitionStyle", "none"))
+    val textOverlayObj = obj.optJSONObject("textOverlay")
+    val textOverlay =
+      if (textOverlayObj != null) {
+        EditorTextOverlay(
+          text = textOverlayObj.optString("text", ""),
+          colorArgb = textOverlayObj.optLong("colorArgb", 0xFFFFFFFFL),
+          position = EditorTextAlignment.fromWire(textOverlayObj.optString("position", "center")),
+          fontScale = textOverlayObj.optDouble("fontScale", 1.0).toFloat().coerceIn(0.7f, 1.6f),
+        )
+      } else {
+        EditorTextOverlay()
+      }
+    val stickerObj = obj.optJSONObject("stickerOverlay")
+    val stickerOverlay =
+      if (stickerObj != null) {
+        EditorStickerOverlay(
+          symbol = stickerObj.optString("symbol", ""),
+          position = EditorTextAlignment.fromWire(stickerObj.optString("position", "top")),
+          scale = stickerObj.optDouble("scale", 1.0).toFloat().coerceIn(0.7f, 1.8f),
+        )
+      } else {
+        EditorStickerOverlay()
+      }
+    val captionOverlayObj = obj.optJSONObject("captionOverlay")
+    val captionOverlay =
+      if (captionOverlayObj != null) {
+        EditorCaptionOverlay(
+          text = captionOverlayObj.optString("text", ""),
+          style = EditorCaptionStyle.fromWire(captionOverlayObj.optString("style", "dark")),
+        )
+      } else {
+        EditorCaptionOverlay()
+      }
+
     return CreateStudioDraft(
       id = id,
       title = obj.optString("title", ""),
@@ -412,6 +483,10 @@ object StudioStoreJson {
       selectedMusic = selectedMusic,
       audioMix = audioMix,
       effectPresetId = obj.optString("effectPresetId", StudioEffectCatalog.EFFECT_NONE_ID),
+      transitionStyle = transitionStyle,
+      textOverlay = textOverlay,
+      stickerOverlay = stickerOverlay,
+      captionOverlay = captionOverlay,
       templateId = obj.optNullableString("templateId"),
       templateRecipe = TemplateRecipeCodec.decode(obj.optNullableString("templateRecipeJson")),
       coverFrameUriString = obj.optNullableString("coverFrameUriString"),
@@ -419,6 +494,11 @@ object StudioStoreJson {
       caption = obj.optString("caption", ""),
       hashtags = hashtags,
       mentions = mentions,
+      locationLabel = obj.optString("locationLabel", ""),
+      includeLocationInCaption = obj.optBoolean("includeLocationInCaption", true),
+      attachedLinkUrl = obj.optString("attachedLinkUrl", ""),
+      includeLinkInCaption = obj.optBoolean("includeLinkInCaption", true),
+      shareAfterPublish = obj.optBoolean("shareAfterPublish", false),
       privacy = privacy,
     )
   }

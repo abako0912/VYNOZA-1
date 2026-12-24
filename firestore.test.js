@@ -3535,3 +3535,95 @@ test("Reusable Video Templates (/video_templates): published readable publicly, 
   );
   await assertSucceeds(ownerDb.collection("video_templates").doc("tpl_v2_1").delete());
 });
+
+test("User Interests preferences (/users/{uid}/preferences/interests): owner-only, strict validation, and guest/cross-user denial", async () => {
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const now = new Date(Date.now() - 500);
+
+  // 1. Owner can create and read their own interests preferences
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("preferences").doc("interests").set({
+      interests: ["Comedy", "Music", "Gaming"],
+      onboardingCompleted: true,
+      updatedAt: now,
+    })
+  );
+  const snap = await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("preferences").doc("interests").get()
+  );
+  if (snap.data().onboardingCompleted !== true || snap.data().interests.length !== 3) {
+    throw new Error("Expected saved interests preferences to round-trip accurately");
+  }
+
+  // 2. Owner can update their interests
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("preferences").doc("interests").update({
+      interests: ["Travel", "Food"],
+      onboardingCompleted: true,
+      updatedAt: new Date(Date.now() - 100),
+    })
+  );
+
+  // 3. Cross-user and unauthenticated reads/writes are denied
+  await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("preferences").doc("interests").get());
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("preferences").doc("interests").set({
+      interests: ["Sports"],
+      onboardingCompleted: true,
+      updatedAt: now,
+    })
+  );
+  await assertFails(unauthDb.collection("users").doc(ALICE_UID).collection("preferences").doc("interests").get());
+  await assertFails(
+    unauthDb.collection("users").doc(ALICE_UID).collection("preferences").doc("interests").set({
+      interests: ["Sports"],
+      onboardingCompleted: true,
+      updatedAt: now,
+    })
+  );
+
+  // 4. Invalid payloads are rejected: >25 items, extra fields, missing fields, future timestamp
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("preferences").doc("interests").set({
+      interests: Array.from({ length: 26 }, (_, i) => `Cat${i}`),
+      onboardingCompleted: true,
+      updatedAt: now,
+    })
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("preferences").doc("interests").set({
+      interests: ["Music"],
+      onboardingCompleted: true,
+      extraField: "disallowed",
+      updatedAt: now,
+    })
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("preferences").doc("interests").set({
+      interests: ["Music"],
+      updatedAt: now,
+    })
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("preferences").doc("interests").set({
+      interests: ["Music"],
+      onboardingCompleted: "yes",
+      updatedAt: now,
+    })
+  );
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("preferences").doc("interests").set({
+      interests: ["Music"],
+      onboardingCompleted: true,
+      updatedAt: new Date(Date.now() + 60_000),
+    })
+  );
+
+  // 5. Owner can delete their own interests preferences
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("preferences").doc("interests").delete()
+  );
+});
+

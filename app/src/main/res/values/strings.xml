@@ -616,6 +616,46 @@
     <string name="templates_empty_subtitle">When the VYNOZA owner publishes reusable templates, they will appear here ready to preview and use.</string>
     <string name="admin_templates_title">Template Manager</string>
     <string name="admin_templates_subtitle">Upload MP4 previews, covers, and manage reusable video templates</string>
+
+    <!-- Interests Onboarding & Settings -->
+    <string name="onboarding_selected_count">%1$d selected</string>
+    <string name="onboarding_guest_note">Saved on this device only while browsing as a guest. Sign in anytime to sync with your account.</string>
+    <string name="onboarding_edit_title">Your Interests</string>
+    <string name="onboarding_edit_subtitle">Update the topics you love to personalize your VYNOZA experience.</string>
+    <string name="onboarding_save_changes">Save Interests</string>
+    <string name="onboarding_saving">Saving...</string>
+    <string name="settings_interests_title">Interests</string>
+    <string name="settings_interests_subtitle">Choose topics to personalize your feed</string>
+    <string name="settings_interests_none">None</string>
+
+    <!-- Redesigned Video Editor & Cover & Publish -->
+    <string name="editor_tool_text">Text</string>
+    <string name="editor_tool_stickers">Stickers</string>
+    <string name="editor_tool_effects">Effects</string>
+    <string name="editor_tool_filters">Filters</string>
+    <string name="editor_tool_voice">Voice</string>
+    <string name="editor_tool_captions">Captions</string>
+    <string name="editor_next_to_publish">Next</string>
+    <string name="editor_edit_cover">Edit cover</string>
+    <string name="editor_cover_done">Done</string>
+    <string name="publish_screen_title">Post</string>
+    <string name="publish_description_placeholder">Describe your video, share a story, or add #hashtags and @mentions...</string>
+    <string name="publish_location_title">Location</string>
+    <string name="publish_add_link_title">Add Link</string>
+    <string name="publish_visibility_title">Who can watch this video</string>
+    <string name="publish_more_options_title">More options</string>
+    <string name="publish_share_to_title">Share to</string>
+    <string name="publish_drafts_button">Drafts</string>
+    <string name="publish_post_button">Post</string>
+    <string name="publish_view_post_button">View Post</string>
+    <string name="publish_go_home_button">Go to Home</string>
+    <string name="publish_retry_button">Retry Post</string>
+    <string name="publish_success_title">Posted to VYNOZA</string>
+    <string name="publish_success_subtitle">Your video is live and confirmed on the server.</string>
+    <string name="publish_error_title">Upload interrupted</string>
+    <string name="publish_share_now">Share post</string>
+    <string name="publish_share_after_post">Open share sheet after posting</string>
+    <string name="publish_include_in_caption">Include in caption when posting</string>
 </resources>
 
 

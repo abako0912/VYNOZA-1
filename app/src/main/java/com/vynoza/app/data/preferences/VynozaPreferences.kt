@@ -53,6 +53,7 @@ data class VynozaAppPreferences(
   val isGuestMode: Boolean = false,
   val onboardingCompleted: Boolean = false,
   val selectedInterests: List<String> = emptyList(),
+  val interestsSynced: Boolean = false,
 )
 
 data class PendingFcmTokenRemoval(
@@ -137,6 +138,21 @@ interface VynozaPreferencesSource {
   suspend fun setGuestMode(isGuest: Boolean) {}
   suspend fun setOnboardingCompleted(completed: Boolean) {}
   suspend fun setSelectedInterests(interests: List<String>) {}
+  suspend fun setOnboardingCompletedForUser(userId: String, completed: Boolean) {
+    setOnboardingCompleted(completed)
+  }
+  suspend fun setSelectedInterestsForUser(userId: String, interests: List<String>) {
+    setSelectedInterests(interests)
+  }
+  suspend fun setInterestsStateForUser(
+    userId: String,
+    interests: List<String>,
+    completed: Boolean,
+    synced: Boolean,
+  ) {
+    setSelectedInterestsForUser(userId, interests)
+    setOnboardingCompletedForUser(userId, completed)
+  }
   suspend fun setVideoCacheLimitMb(limitMb: Int) {}
   suspend fun markVideoNotInterested(videoId: String) {}
   suspend fun unmarkVideoNotInterested(videoId: String) {}
@@ -240,8 +256,24 @@ class DataStoreVynozaPreferences(
           ),
       notInterestedVideoIds = decodeInterests(prefs[KEY_NOT_INTERESTED_VIDEOS_JSON]).toSet(),
       isGuestMode = prefs[KEY_IS_GUEST_MODE] ?: false,
-      onboardingCompleted = prefs[KEY_ONBOARDING_COMPLETED] ?: false,
-      selectedInterests = decodeInterests(prefs[KEY_SELECTED_INTERESTS_JSON]),
+      onboardingCompleted =
+        if (userId != null) {
+          prefs[userBoolPrefKey(userId, "onboarding_completed")] ?: false
+        } else {
+          prefs[KEY_ONBOARDING_COMPLETED] ?: false
+        },
+      selectedInterests =
+        if (userId != null) {
+          decodeInterests(prefs[userStringPrefKey(userId, "selected_interests_json")])
+        } else {
+          decodeInterests(prefs[KEY_SELECTED_INTERESTS_JSON])
+        },
+      interestsSynced =
+        if (userId != null) {
+          prefs[userBoolPrefKey(userId, "interests_synced")] ?: false
+        } else {
+          false
+        },
     )
   }
 
@@ -510,6 +542,49 @@ class DataStoreVynozaPreferences(
     }
   }
 
+  override suspend fun setOnboardingCompletedForUser(userId: String, completed: Boolean) {
+    val cleanUid = sanitizeUid(userId)
+    if (cleanUid.isEmpty()) {
+      setOnboardingCompleted(completed)
+      return
+    }
+    dataStore.edit { prefs ->
+      prefs[userBoolPrefKey(cleanUid, "onboarding_completed")] = completed
+    }
+  }
+
+  override suspend fun setSelectedInterestsForUser(userId: String, interests: List<String>) {
+    val cleanUid = sanitizeUid(userId)
+    if (cleanUid.isEmpty()) {
+      setSelectedInterests(interests)
+      return
+    }
+    dataStore.edit { prefs ->
+      prefs[userStringPrefKey(cleanUid, "selected_interests_json")] = encodeInterests(interests)
+    }
+  }
+
+  override suspend fun setInterestsStateForUser(
+    userId: String,
+    interests: List<String>,
+    completed: Boolean,
+    synced: Boolean,
+  ) {
+    val cleanUid = sanitizeUid(userId)
+    if (cleanUid.isEmpty()) {
+      dataStore.edit { prefs ->
+        prefs[KEY_SELECTED_INTERESTS_JSON] = encodeInterests(interests)
+        prefs[KEY_ONBOARDING_COMPLETED] = completed
+      }
+      return
+    }
+    dataStore.edit { prefs ->
+      prefs[userStringPrefKey(cleanUid, "selected_interests_json")] = encodeInterests(interests)
+      prefs[userBoolPrefKey(cleanUid, "onboarding_completed")] = completed
+      prefs[userBoolPrefKey(cleanUid, "interests_synced")] = synced
+    }
+  }
+
   override suspend fun setVideoCacheLimitMb(limitMb: Int) {
     val clamped =
       limitMb.coerceIn(
@@ -637,6 +712,12 @@ class DataStoreVynozaPreferences(
   private fun userPrefKey(safeUid: String, suffix: String): Preferences.Key<Boolean> =
     booleanPreferencesKey("u_${safeUid}_$suffix")
 
+  private fun userBoolPrefKey(userId: String, suffix: String) =
+    booleanPreferencesKey("u_${sanitizeUid(userId)}_$suffix")
+
+  private fun userStringPrefKey(userId: String, suffix: String) =
+    stringPreferencesKey("u_${sanitizeUid(userId)}_$suffix")
+
   private companion object {
     val KEY_START_FEED_MUTED = booleanPreferencesKey("start_feed_muted")
     val KEY_AUTO_CHECK_UPDATES_ON_LAUNCH = booleanPreferencesKey("auto_check_updates_on_launch")
@@ -691,6 +772,9 @@ class InMemoryVynozaPreferences(
           messagesNotificationsEnabled = true,
           announcementsNotificationsEnabled = true,
           securityAlertsEnabled = true,
+          onboardingCompleted = false,
+          selectedInterests = emptyList(),
+          interestsSynced = false,
         )
       } else {
         global.copy(
@@ -703,6 +787,9 @@ class InMemoryVynozaPreferences(
           messagesNotificationsEnabled = userPrefs.messagesNotificationsEnabled,
           announcementsNotificationsEnabled = userPrefs.announcementsNotificationsEnabled,
           securityAlertsEnabled = true,
+          onboardingCompleted = userPrefs.onboardingCompleted,
+          selectedInterests = userPrefs.selectedInterests,
+          interestsSynced = userPrefs.interestsSynced,
         )
       }
     }
@@ -904,6 +991,50 @@ class InMemoryVynozaPreferences(
 
   override suspend fun setSelectedInterests(interests: List<String>) {
     state.value = state.value.copy(selectedInterests = interests)
+  }
+
+  override suspend fun setOnboardingCompletedForUser(userId: String, completed: Boolean) {
+    val cleanUid = userId.trim()
+    if (cleanUid.isBlank()) {
+      setOnboardingCompleted(completed)
+      return
+    }
+    val cur = perUserNotificationOverrides.value[cleanUid] ?: VynozaAppPreferences()
+    perUserNotificationOverrides.value =
+      perUserNotificationOverrides.value + (cleanUid to cur.copy(onboardingCompleted = completed))
+  }
+
+  override suspend fun setSelectedInterestsForUser(userId: String, interests: List<String>) {
+    val cleanUid = userId.trim()
+    if (cleanUid.isBlank()) {
+      setSelectedInterests(interests)
+      return
+    }
+    val cur = perUserNotificationOverrides.value[cleanUid] ?: VynozaAppPreferences()
+    perUserNotificationOverrides.value =
+      perUserNotificationOverrides.value + (cleanUid to cur.copy(selectedInterests = interests))
+  }
+
+  override suspend fun setInterestsStateForUser(
+    userId: String,
+    interests: List<String>,
+    completed: Boolean,
+    synced: Boolean,
+  ) {
+    val cleanUid = userId.trim()
+    if (cleanUid.isBlank()) {
+      state.value = state.value.copy(selectedInterests = interests, onboardingCompleted = completed, interestsSynced = synced)
+      return
+    }
+    val cur = perUserNotificationOverrides.value[cleanUid] ?: VynozaAppPreferences()
+    perUserNotificationOverrides.value =
+      perUserNotificationOverrides.value + (
+        cleanUid to cur.copy(
+          selectedInterests = interests,
+          onboardingCompleted = completed,
+          interestsSynced = synced,
+        )
+      )
   }
 
   override suspend fun setVideoCacheLimitMb(limitMb: Int) {

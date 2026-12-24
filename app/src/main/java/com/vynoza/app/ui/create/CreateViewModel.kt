@@ -322,6 +322,12 @@ class CreateViewModel private constructor(
     _uiState.value = CreateUiState()
   }
 
+  fun dismissPublishError() {
+    if (_uiState.value.publishState is PublishPostState.Error) {
+      _uiState.update { it.copy(publishState = PublishPostState.Idle) }
+    }
+  }
+
   private companion object {
     const val MAX_CAPTION_LENGTH = 300
   }

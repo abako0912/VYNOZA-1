@@ -73,6 +73,8 @@ data class StudioExportRequest(
   val effectPresetId: String = StudioEffectCatalog.EFFECT_NONE_ID,
   val transitionStyle: EditorTransitionStyle = EditorTransitionStyle.NONE,
   val textOverlay: EditorTextOverlay = EditorTextOverlay(),
+  val stickerOverlay: com.vynoza.app.core.studio.EditorStickerOverlay = com.vynoza.app.core.studio.EditorStickerOverlay(),
+  val captionOverlay: com.vynoza.app.core.studio.EditorCaptionOverlay = com.vynoza.app.core.studio.EditorCaptionOverlay(),
   val selectedMusic: MusicTrimSelection? = null,
   val audioMix: AudioMixSettings = AudioMixSettings(),
   val outputPrefix: String = "vynoza_edit",
@@ -807,11 +809,8 @@ class StudioVideoExporter(
             } else {
               emptyList()
             }
-          } else if (request.textOverlay.isVisible) {
-            val overlays: List<TextureOverlay> = listOf(StudioTextBitmapOverlay(request.textOverlay))
-            listOf(OverlayEffect(ImmutableList.copyOf(overlays)))
           } else {
-            emptyList()
+            buildEditorOverlayEffects(request)
           }
 
         val compositionBuilder =
@@ -899,22 +898,13 @@ class StudioVideoExporter(
                 } else {
                   emptyList()
                 }
-              } else if (request.textOverlay.isVisible) {
-                val overlays: List<TextureOverlay> = listOf(StudioTextBitmapOverlay(request.textOverlay))
-                listOf(OverlayEffect(ImmutableList.copyOf(overlays)))
               } else {
-                emptyList()
+                buildEditorOverlayEffects(request)
               }
             listOf(presentationEffect, motionEffect) + colorEffects + transitionEffects + recipeOverlayEffects
           } else {
             val baseVideoEffects = buildStudioVideoEffects(request.effectPresetId)
-            val overlayEffects: List<Effect> =
-              if (request.textOverlay.isVisible) {
-                val overlays: List<TextureOverlay> = listOf(StudioTextBitmapOverlay(request.textOverlay))
-                listOf(OverlayEffect(ImmutableList.copyOf(overlays)))
-              } else {
-                emptyList()
-              }
+            val overlayEffects: List<Effect> = buildEditorOverlayEffects(request)
             val transitionEffects: List<Effect> =
               if (totalClips > 1 && request.transitionStyle != EditorTransitionStyle.NONE) {
                 val fadeIn = index > 0
@@ -1002,6 +992,25 @@ class StudioVideoExporter(
   private fun buildStudioVideoEffects(effectPresetId: String): List<Effect> {
     val baseScaling = Presentation.createForShortSide(720)
     return listOf(baseScaling) + buildStyleEffectsForPreset(effectPresetId)
+  }
+
+  private fun buildEditorOverlayEffects(request: StudioExportRequest): List<Effect> {
+    val overlays = buildList<TextureOverlay> {
+      if (request.textOverlay.isVisible) {
+        add(StudioTextBitmapOverlay(request.textOverlay))
+      }
+      if (request.stickerOverlay.isVisible) {
+        add(StudioStickerBitmapOverlay(request.stickerOverlay))
+      }
+      if (request.captionOverlay.isVisible) {
+        add(StudioCaptionBitmapOverlay(request.captionOverlay))
+      }
+    }
+    return if (overlays.isNotEmpty()) {
+      listOf(OverlayEffect(ImmutableList.copyOf(overlays)))
+    } else {
+      emptyList()
+    }
   }
 
   private fun buildStyleEffectsForPreset(effectPresetId: String): List<Effect> =
@@ -1118,6 +1127,118 @@ private class StudioTextBitmapOverlay(
     }
     if (current.isNotEmpty()) out.add(current.toString())
     return out
+  }
+}
+
+@OptIn(UnstableApi::class)
+private class StudioStickerBitmapOverlay(
+  private val overlay: com.vynoza.app.core.studio.EditorStickerOverlay,
+) : BitmapOverlay() {
+  private val bitmap: android.graphics.Bitmap by lazy { renderStickerBitmap(overlay) }
+
+  override fun getBitmap(presentationTimeUs: Long): android.graphics.Bitmap = bitmap
+
+  override fun getOverlaySettings(presentationTimeUs: Long): StaticOverlaySettings {
+    val anchorY =
+      when (overlay.position) {
+        EditorTextAlignment.TOP -> 0.58f
+        EditorTextAlignment.CENTER -> 0f
+        EditorTextAlignment.BOTTOM -> -0.50f
+      }
+    return StaticOverlaySettings.Builder()
+      .setBackgroundFrameAnchor(0.55f, anchorY)
+      .build()
+  }
+
+  private fun renderStickerBitmap(config: com.vynoza.app.core.studio.EditorStickerOverlay): android.graphics.Bitmap {
+    val textSizePx = 112f * config.scale.coerceIn(0.7f, 1.8f)
+    val paint =
+      android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = textSizePx
+        textAlign = android.graphics.Paint.Align.CENTER
+      }
+    val size = (textSizePx * 1.45f).toInt().coerceIn(96, 260)
+    val bmp = android.graphics.Bitmap.createBitmap(size, size, android.graphics.Bitmap.Config.ARGB_8888)
+    val canvas = android.graphics.Canvas(bmp)
+    val y = (size / 2f) - ((paint.descent() + paint.ascent()) / 2f)
+    canvas.drawText(config.symbol, size / 2f, y, paint)
+    return bmp
+  }
+}
+
+@OptIn(UnstableApi::class)
+private class StudioCaptionBitmapOverlay(
+  private val overlay: com.vynoza.app.core.studio.EditorCaptionOverlay,
+) : BitmapOverlay() {
+  private val bitmap: android.graphics.Bitmap by lazy { renderCaptionBitmap(overlay) }
+
+  override fun getBitmap(presentationTimeUs: Long): android.graphics.Bitmap = bitmap
+
+  override fun getOverlaySettings(presentationTimeUs: Long): StaticOverlaySettings =
+    StaticOverlaySettings.Builder()
+      .setBackgroundFrameAnchor(0f, -0.78f)
+      .build()
+
+  private fun renderCaptionBitmap(config: com.vynoza.app.core.studio.EditorCaptionOverlay): android.graphics.Bitmap {
+    val text = config.text.trim().take(120)
+    val textColor =
+      when (config.style) {
+        com.vynoza.app.core.studio.EditorCaptionStyle.DARK -> android.graphics.Color.WHITE
+        com.vynoza.app.core.studio.EditorCaptionStyle.PURPLE -> android.graphics.Color.WHITE
+        com.vynoza.app.core.studio.EditorCaptionStyle.LIGHT -> android.graphics.Color.rgb(18, 14, 28)
+      }
+    val bgColor =
+      when (config.style) {
+        com.vynoza.app.core.studio.EditorCaptionStyle.DARK -> android.graphics.Color.argb(205, 12, 10, 20)
+        com.vynoza.app.core.studio.EditorCaptionStyle.PURPLE -> android.graphics.Color.argb(220, 123, 44, 191)
+        com.vynoza.app.core.studio.EditorCaptionStyle.LIGHT -> android.graphics.Color.argb(232, 248, 245, 255)
+      }
+    val paint =
+      android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        color = textColor
+        textSize = 36f
+        textAlign = android.graphics.Paint.Align.CENTER
+        typeface = android.graphics.Typeface.create(android.graphics.Typeface.DEFAULT, android.graphics.Typeface.BOLD)
+      }
+    val words = text.split(" ")
+    val lines = mutableListOf<String>()
+    var cur = StringBuilder()
+    for (word in words) {
+      val candidate = if (cur.isEmpty()) word else "$cur $word"
+      if (paint.measureText(candidate) <= 580f) {
+        cur = StringBuilder(candidate)
+      } else {
+        if (cur.isNotEmpty()) lines.add(cur.toString())
+        cur = StringBuilder(word)
+      }
+    }
+    if (cur.isNotEmpty()) lines.add(cur.toString())
+    val clippedLines = lines.take(3)
+    val lineHeight = (paint.descent() - paint.ascent()) * 1.25f
+    val maxWidth = clippedLines.maxOfOrNull { paint.measureText(it) } ?: 120f
+    val padX = 28f
+    val padY = 16f
+    val bmpW = (maxWidth + padX * 2f).toInt().coerceIn(80, 680)
+    val bmpH = (clippedLines.size * lineHeight + padY * 2f).toInt().coerceIn(52, 320)
+
+    val bmp = android.graphics.Bitmap.createBitmap(bmpW, bmpH, android.graphics.Bitmap.Config.ARGB_8888)
+    val canvas = android.graphics.Canvas(bmp)
+    val bgPaint =
+      android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        color = bgColor
+      }
+    canvas.drawRoundRect(
+      android.graphics.RectF(0f, 0f, bmpW.toFloat(), bmpH.toFloat()),
+      22f,
+      22f,
+      bgPaint,
+    )
+    var y = padY - paint.ascent()
+    for (line in clippedLines) {
+      canvas.drawText(line, bmpW / 2f, y, paint)
+      y += lineHeight
+    }
+    return bmp
   }
 }
 

@@ -158,13 +158,13 @@ class GuestModeTest {
     composeTestRule.onNodeWithTag("onboarding_chip_Gaming").performScrollTo().performClick()
     // Toggle Gaming off to verify multi-select toggle
     composeTestRule.onNodeWithTag("onboarding_chip_Gaming").performScrollTo().performClick()
-    composeTestRule.onNodeWithTag("onboarding_next_button").performScrollTo().performClick()
+    composeTestRule.onNodeWithTag("onboarding_next_button").performClick()
 
     assertEquals(setOf("Comedy", "Music"), received?.toSet())
 
     // Verify Skip sends empty list
     received = null
-    composeTestRule.onNodeWithTag("onboarding_skip_button").performScrollTo().performClick()
+    composeTestRule.onNodeWithTag("onboarding_skip_button").performClick()
     assertEquals(emptyList<String>(), received)
   }
 

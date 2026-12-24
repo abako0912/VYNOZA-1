@@ -231,13 +231,62 @@ fun VynozaAppRoot(
   }
 
   val authPrefsSource = remember(appContext) { VynozaPreferencesProvider.get(appContext) }
-  val authPrefs by authPrefsSource.preferencesFlow.collectAsStateWithLifecycle(VynozaAppPreferences())
+  val globalPrefsLoaded by authPrefsSource.preferencesFlow.collectAsStateWithLifecycle(initialValue = null)
+  val signedInUid = user?.uid
+  val scopedPrefsFlow =
+    remember(authPrefsSource, signedInUid) {
+      if (signedInUid != null) authPrefsSource.preferencesFlowForUser(signedInUid)
+      else authPrefsSource.preferencesFlow
+    }
+  val scopedPrefsLoaded by scopedPrefsFlow.collectAsStateWithLifecycle(initialValue = null)
   val scope = rememberCoroutineScope()
 
-  LaunchedEffect(user != null) {
-    if (user != null && authPrefs.isGuestMode) {
+  var isCheckingRemoteInterests by remember(signedInUid) { mutableStateOf(signedInUid != null) }
+  var isSavingInterests by remember(signedInUid) { mutableStateOf(false) }
+  var interestsError by remember(signedInUid) { mutableStateOf<String?>(null) }
+
+  LaunchedEffect(user != null, globalPrefsLoaded?.isGuestMode) {
+    if (user != null && globalPrefsLoaded?.isGuestMode == true) {
       authPrefsSource.setGuestMode(false)
     }
+  }
+
+  LaunchedEffect(signedInUid, scopedPrefsLoaded?.onboardingCompleted) {
+    val uid = signedInUid ?: run {
+      isCheckingRemoteInterests = false
+      return@LaunchedEffect
+    }
+    val loaded = scopedPrefsLoaded ?: return@LaunchedEffect
+    if (loaded.onboardingCompleted) {
+      isCheckingRemoteInterests = false
+      return@LaunchedEffect
+    }
+    isCheckingRemoteInterests = true
+    val remote = userRepository.fetchUserInterests(uid).getOrNull()
+    if (remote != null && remote.onboardingCompleted) {
+      authPrefsSource.setInterestsStateForUser(
+        userId = uid,
+        interests = remote.interests,
+        completed = true,
+        synced = true,
+      )
+    }
+    isCheckingRemoteInterests = false
+  }
+
+  val authPrefs = globalPrefsLoaded
+  val activeUserPrefs = scopedPrefsLoaded
+
+  if (authPrefs == null || (user != null && activeUserPrefs == null)) {
+    Box(
+      modifier = Modifier.fillMaxSize().background(VynozaObsidian),
+      contentAlignment = androidx.compose.ui.Alignment.Center,
+    ) {
+      androidx.compose.material3.CircularProgressIndicator(
+        color = com.vynoza.app.ui.theme.VynozaPurplePrimary,
+      )
+    }
+    return
   }
 
   if (user == null && !authPrefs.isGuestMode) {
@@ -267,14 +316,81 @@ fun VynozaAppRoot(
         }
       },
     )
-  } else if (!authPrefs.onboardingCompleted) {
+  } else if (user != null && !(activeUserPrefs?.onboardingCompleted ?: false) && isCheckingRemoteInterests) {
+    Box(
+      modifier = Modifier.fillMaxSize().background(VynozaObsidian),
+      contentAlignment = androidx.compose.ui.Alignment.Center,
+    ) {
+      androidx.compose.material3.CircularProgressIndicator(
+        color = com.vynoza.app.ui.theme.VynozaPurplePrimary,
+      )
+    }
+  } else if (
+    (user != null && !(activeUserPrefs?.onboardingCompleted ?: false)) ||
+    (user == null && !authPrefs.onboardingCompleted)
+  ) {
+    val isGuestOnboarding = user == null
     InterestSelectionScreen(
-      onComplete = { interests ->
+      initialSelectedInterests =
+        if (isGuestOnboarding) authPrefs.selectedInterests
+        else activeUserPrefs?.selectedInterests.orEmpty(),
+      isGuest = isGuestOnboarding,
+      isSaving = isSavingInterests,
+      errorMessage = interestsError,
+      onSkip = {
+        if (isSavingInterests) return@InterestSelectionScreen
         scope.launch {
-          authPrefsSource.setSelectedInterests(interests)
-          authPrefsSource.setOnboardingCompleted(true)
+          interestsError = null
+          if (user != null) {
+            isSavingInterests = true
+            userRepository.saveUserInterests(user.uid, emptyList(), onboardingCompleted = true)
+              .onSuccess {
+                authPrefsSource.setInterestsStateForUser(
+                  userId = user.uid,
+                  interests = emptyList(),
+                  completed = true,
+                  synced = true,
+                )
+              }
+              .onFailure { err ->
+                interestsError =
+                  err.localizedMessage
+                    ?: "Couldn't save to your account. Check your connection and try again."
+              }
+            isSavingInterests = false
+          } else {
+            authPrefsSource.setSelectedInterests(emptyList())
+            authPrefsSource.setOnboardingCompleted(true)
+          }
         }
-      }
+      },
+      onComplete = { interests ->
+        if (isSavingInterests) return@InterestSelectionScreen
+        scope.launch {
+          interestsError = null
+          if (user != null) {
+            isSavingInterests = true
+            userRepository.saveUserInterests(user.uid, interests, onboardingCompleted = true)
+              .onSuccess {
+                authPrefsSource.setInterestsStateForUser(
+                  userId = user.uid,
+                  interests = interests,
+                  completed = true,
+                  synced = true,
+                )
+              }
+              .onFailure { err ->
+                interestsError =
+                  err.localizedMessage
+                    ?: "Couldn't save your interests to your account. Check your connection and try again."
+              }
+            isSavingInterests = false
+          } else {
+            authPrefsSource.setSelectedInterests(interests)
+            authPrefsSource.setOnboardingCompleted(true)
+          }
+        }
+      },
     )
   } else {
     val currentUserId = user?.uid ?: "guest_user"
@@ -1363,6 +1479,14 @@ internal fun VynozaMainShell(
                       sharedCreateVm.clearSelection()
                     }
                     pendingEditorDraft = null
+                    navigateTo(VynozaDestination.HOME.route)
+                  },
+                  onViewPublishedPost = { videoId ->
+                    if (!sharedCreateVm.uiState.value.isPublishing) {
+                      sharedCreateVm.clearSelection()
+                    }
+                    pendingEditorDraft = null
+                    localTargetVideoId = videoId.takeIf { it.isNotBlank() }
                     navigateTo(VynozaDestination.HOME.route)
                   },
                   userId = currentUserId,

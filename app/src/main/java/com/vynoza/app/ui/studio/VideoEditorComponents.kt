@@ -36,11 +36,15 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Casino
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ClosedCaption
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.EmojiEmotions
+import androidx.compose.material.icons.rounded.FilterVintage
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -133,6 +137,7 @@ fun VideoEditorViewport(
   onToggleExportedPreview: (Boolean) -> Unit,
   onPreviewProgressTick: (Long) -> Unit,
   onToggleTemplateSequencePreview: (Boolean) -> Unit = {},
+  fillViewport: Boolean = false,
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
@@ -247,7 +252,11 @@ fun VideoEditorViewport(
   ) {
     if (!showExported && uiState.isPreviewingTemplateSequence && activeRecipe != null) {
       Column(
-        modifier = Modifier.fillMaxWidth().testTag("editor_full_template_preview"),
+        modifier =
+          Modifier
+            .fillMaxWidth()
+            .then(if (fillViewport) Modifier.weight(1f) else Modifier)
+            .testTag("editor_full_template_preview"),
         verticalArrangement = Arrangement.spacedBy(6.dp),
       ) {
         Row(
@@ -305,7 +314,7 @@ fun VideoEditorViewport(
             if (playing != uiState.isPreviewPlaying) onTogglePlayPause()
           },
           onPositionChange = onPreviewProgressTick,
-          fixedViewportHeight = 204.dp,
+          fixedViewportHeight = if (fillViewport) 380.dp else 204.dp,
           modifier = Modifier.fillMaxWidth(),
         )
       }
@@ -316,7 +325,7 @@ fun VideoEditorViewport(
       modifier =
         Modifier
           .fillMaxWidth()
-          .height(204.dp)
+          .then(if (fillViewport) Modifier.weight(1f) else Modifier.height(204.dp))
           .clip(RoundedCornerShape(20.dp))
           .background(VynozaSurfaceDeep)
           .clickable { onTogglePlayPause() }
@@ -377,6 +386,56 @@ fun VideoEditorViewport(
                 fontSize = MaterialTheme.typography.titleMedium.fontSize * uiState.textOverlay.fontScale.coerceIn(0.7f, 1.6f),
               ),
             maxLines = 4,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+          )
+        }
+      }
+
+      if (!showExported && uiState.stickerOverlay.isVisible) {
+        val stickerAlignment =
+          when (uiState.stickerOverlay.position) {
+            EditorTextAlignment.TOP -> Alignment.TopEnd
+            EditorTextAlignment.CENTER -> Alignment.CenterEnd
+            EditorTextAlignment.BOTTOM -> Alignment.BottomEnd
+          }
+        Text(
+          text = uiState.stickerOverlay.symbol,
+          fontSize = MaterialTheme.typography.displaySmall.fontSize * uiState.stickerOverlay.scale.coerceIn(0.7f, 1.8f),
+          modifier =
+            Modifier
+              .align(stickerAlignment)
+              .padding(end = 68.dp, top = 56.dp, bottom = 72.dp)
+              .testTag("editor_preview_sticker_overlay"),
+        )
+      }
+
+      if (!showExported && uiState.captionOverlay.isVisible) {
+        val bgColor =
+          when (uiState.captionOverlay.style) {
+            com.vynoza.app.core.studio.EditorCaptionStyle.DARK -> Color(0xCC0C0A14)
+            com.vynoza.app.core.studio.EditorCaptionStyle.PURPLE -> VynozaPurplePrimary.copy(alpha = 0.88f)
+            com.vynoza.app.core.studio.EditorCaptionStyle.LIGHT -> Color(0xEBFAF7FF)
+          }
+        val fgColor =
+          when (uiState.captionOverlay.style) {
+            com.vynoza.app.core.studio.EditorCaptionStyle.LIGHT -> Color(0xFF14101E)
+            else -> Color.White
+          }
+        Surface(
+          shape = RoundedCornerShape(10.dp),
+          color = bgColor,
+          modifier =
+            Modifier
+              .align(Alignment.BottomCenter)
+              .padding(start = 18.dp, end = 64.dp, bottom = 52.dp)
+              .testTag("editor_preview_caption_overlay"),
+        ) {
+          Text(
+            text = uiState.captionOverlay.text,
+            color = fgColor,
+            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+            maxLines = 3,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
           )
@@ -1566,4 +1625,245 @@ internal fun formatEditorMs(ms: Long): String {
   val minutes = totalSeconds / 60
   val seconds = totalSeconds % 60
   return "%02d:%02d".format(minutes, seconds)
+}
+
+@Composable
+fun VideoEditorVerticalToolRail(
+  uiState: VideoEditorUiState,
+  onSelectTool: (VideoEditorTool) -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  Column(
+    modifier = modifier.testTag("editor_vertical_tool_rail"),
+    horizontalAlignment = Alignment.CenterHorizontally,
+    verticalArrangement = Arrangement.spacedBy(6.dp),
+  ) {
+    EditorRailToolItem(
+      icon = Icons.Rounded.TextFields,
+      label = stringResource(R.string.editor_tool_text),
+      active = uiState.activeTool == VideoEditorTool.TEXT,
+      hasIndicator = uiState.textOverlay.isVisible,
+      onClick = { onSelectTool(VideoEditorTool.TEXT) },
+      testTag = "editor_rail_text",
+    )
+    EditorRailToolItem(
+      icon = Icons.Rounded.EmojiEmotions,
+      label = stringResource(R.string.editor_tool_stickers),
+      active = uiState.activeTool == VideoEditorTool.STICKERS,
+      hasIndicator = uiState.stickerOverlay.isVisible,
+      onClick = { onSelectTool(VideoEditorTool.STICKERS) },
+      testTag = "editor_rail_stickers",
+    )
+    EditorRailToolItem(
+      icon = Icons.Rounded.AutoAwesome,
+      label = stringResource(R.string.editor_tool_effects),
+      active = uiState.activeTool == VideoEditorTool.EFFECTS,
+      hasIndicator = uiState.effectPresetId != StudioEffectCatalog.EFFECT_NONE_ID,
+      onClick = { onSelectTool(VideoEditorTool.EFFECTS) },
+      testTag = "editor_rail_effects",
+    )
+    EditorRailToolItem(
+      icon = Icons.Rounded.FilterVintage,
+      label = stringResource(R.string.editor_tool_filters),
+      active = uiState.activeTool == VideoEditorTool.FILTERS,
+      hasIndicator = uiState.transitionStyle != EditorTransitionStyle.NONE,
+      onClick = { onSelectTool(VideoEditorTool.FILTERS) },
+      testTag = "editor_rail_filters",
+    )
+    EditorRailToolItem(
+      icon = Icons.Rounded.Mic,
+      label = stringResource(R.string.editor_tool_voice),
+      active = uiState.activeTool == VideoEditorTool.VOICE,
+      hasIndicator = uiState.selectedMusic != null || uiState.audioMix.originalAudioVolume < 0.99f,
+      onClick = { onSelectTool(VideoEditorTool.VOICE) },
+      testTag = "editor_rail_voice",
+    )
+    EditorRailToolItem(
+      icon = Icons.Rounded.ClosedCaption,
+      label = stringResource(R.string.editor_tool_captions),
+      active = uiState.activeTool == VideoEditorTool.CAPTIONS,
+      hasIndicator = uiState.captionOverlay.isVisible,
+      onClick = { onSelectTool(VideoEditorTool.CAPTIONS) },
+      testTag = "editor_rail_captions",
+    )
+  }
+}
+
+@Composable
+private fun EditorRailToolItem(
+  icon: androidx.compose.ui.graphics.vector.ImageVector,
+  label: String,
+  active: Boolean,
+  hasIndicator: Boolean,
+  onClick: () -> Unit,
+  testTag: String,
+) {
+  Surface(
+    onClick = onClick,
+    shape = RoundedCornerShape(14.dp),
+    color = if (active) VynozaPurplePrimary.copy(alpha = 0.88f) else VynozaObsidian.copy(alpha = 0.56f),
+    border =
+      if (active) BorderStroke(1.dp, VynozaLavenderSoft.copy(alpha = 0.8f))
+      else BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+    modifier = Modifier.size(width = 58.dp, height = 54.dp).testTag(testTag),
+  ) {
+    Box(contentAlignment = Alignment.Center) {
+      Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+      ) {
+        Icon(
+          imageVector = icon,
+          contentDescription = label,
+          tint = Color.White,
+          modifier = Modifier.size(20.dp),
+        )
+        Text(
+          text = label,
+          style = MaterialTheme.typography.labelSmall,
+          color = Color.White,
+          maxLines = 1,
+        )
+      }
+      if (hasIndicator && !active) {
+        Box(
+          modifier =
+            Modifier
+              .align(Alignment.TopEnd)
+              .padding(6.dp)
+              .size(7.dp)
+              .clip(CircleShape)
+              .background(VynozaLavenderSoft),
+        )
+      }
+    }
+  }
+}
+
+@Composable
+fun VideoEditorStickerPanel(
+  uiState: VideoEditorUiState,
+  onSelectSticker: (String) -> Unit,
+  onClearSticker: () -> Unit,
+  onUpdatePosition: (EditorTextAlignment) -> Unit,
+  onUpdateScale: (Float) -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  Surface(
+    shape = RoundedCornerShape(18.dp),
+    color = VynozaSurfaceElevated,
+    border = BorderStroke(1.dp, VynozaBorderSubtle),
+    modifier = modifier.fillMaxWidth().testTag("editor_sticker_panel"),
+  ) {
+    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Text(
+          text = "Stickers",
+          style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+          color = Color.White,
+        )
+        if (uiState.stickerOverlay.isVisible) {
+          TextButton(
+            onClick = onClearSticker,
+            modifier = Modifier.testTag("editor_clear_sticker_button"),
+          ) {
+            Text("Remove", color = VynozaRoseAccent)
+          }
+        }
+      }
+      LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        items(com.vynoza.app.core.studio.StudioStickerCatalog.stickers) { symbol ->
+          val selected = uiState.stickerOverlay.symbol == symbol
+          Surface(
+            onClick = { onSelectSticker(symbol) },
+            shape = RoundedCornerShape(12.dp),
+            color = if (selected) VynozaVioletContainer else VynozaSurfaceDeep,
+            border = BorderStroke(1.dp, if (selected) VynozaPurplePrimary else VynozaBorderSubtle),
+            modifier = Modifier.size(48.dp).testTag("editor_sticker_item_$symbol"),
+          ) {
+            Box(contentAlignment = Alignment.Center) {
+              Text(text = symbol, style = MaterialTheme.typography.titleLarge)
+            }
+          }
+        }
+      }
+      if (uiState.stickerOverlay.isVisible) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+          EditorTextAlignment.entries.forEach { pos ->
+            FilterChip(
+              selected = uiState.stickerOverlay.position == pos,
+              onClick = { onUpdatePosition(pos) },
+              label = { Text(pos.label) },
+              modifier = Modifier.testTag("editor_sticker_pos_${pos.wireValue}"),
+            )
+          }
+        }
+        Text(
+          text = "Size ${(uiState.stickerOverlay.scale * 100).toInt()}%",
+          style = MaterialTheme.typography.labelSmall,
+          color = VynozaTextSecondary,
+        )
+        Slider(
+          value = uiState.stickerOverlay.scale,
+          onValueChange = onUpdateScale,
+          valueRange = 0.7f..1.8f,
+          modifier = Modifier.fillMaxWidth().testTag("editor_sticker_scale_slider"),
+        )
+      }
+    }
+  }
+}
+
+@Composable
+fun VideoEditorCaptionOverlayPanel(
+  uiState: VideoEditorUiState,
+  onUpdateText: (String) -> Unit,
+  onUpdateStyle: (com.vynoza.app.core.studio.EditorCaptionStyle) -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  Surface(
+    shape = RoundedCornerShape(18.dp),
+    color = VynozaSurfaceElevated,
+    border = BorderStroke(1.dp, VynozaBorderSubtle),
+    modifier = modifier.fillMaxWidth().testTag("editor_caption_overlay_panel"),
+  ) {
+    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+      Text(
+        text = "On-Screen Subtitles",
+        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+        color = Color.White,
+      )
+      OutlinedTextField(
+        value = uiState.captionOverlay.text,
+        onValueChange = onUpdateText,
+        placeholder = { Text("Type subtitle text burned into video...", color = VynozaTextMuted) },
+        maxLines = 3,
+        shape = RoundedCornerShape(12.dp),
+        colors =
+          OutlinedTextFieldDefaults.colors(
+            focusedContainerColor = VynozaSurfaceDeep,
+            unfocusedContainerColor = VynozaSurfaceDeep,
+            focusedBorderColor = VynozaPurplePrimary,
+            unfocusedBorderColor = VynozaBorderSubtle,
+            focusedTextColor = Color.White,
+            unfocusedTextColor = Color.White,
+          ),
+        modifier = Modifier.fillMaxWidth().testTag("editor_caption_overlay_input"),
+      )
+      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        com.vynoza.app.core.studio.EditorCaptionStyle.entries.forEach { style ->
+          FilterChip(
+            selected = uiState.captionOverlay.style == style,
+            onClick = { onUpdateStyle(style) },
+            label = { Text(style.label) },
+            modifier = Modifier.testTag("editor_caption_style_${style.wireValue}"),
+          )
+        }
+      }
+    }
+  }
 }

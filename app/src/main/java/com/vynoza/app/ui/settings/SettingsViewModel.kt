@@ -240,6 +240,12 @@ class SettingsViewModel(
   private val _isLibraryAdmin = MutableStateFlow(false)
   val isLibraryAdmin: StateFlow<Boolean> = _isLibraryAdmin.asStateFlow()
 
+  private val _isInterestsBusy = MutableStateFlow(false)
+  val isInterestsBusy: StateFlow<Boolean> = _isInterestsBusy.asStateFlow()
+
+  private val _interestsErrorMessage = MutableStateFlow<String?>(null)
+  val interestsErrorMessage: StateFlow<String?> = _interestsErrorMessage.asStateFlow()
+
   private var adminStatusJob: Job? = null
   private var adminTapCount: Int = 0
   private var lastAdminTapAtMs: Long = Long.MIN_VALUE
@@ -360,6 +366,67 @@ class SettingsViewModel(
     viewModelScope.launch {
       preferencesSource.setVideoDownloadEnabled(enabled)
     }
+  }
+
+  fun refreshInterestsFromAccount() {
+    val uid = uidOrNull ?: return
+    val repo = userRepository ?: return
+    viewModelScope.launch {
+      repo.fetchUserInterests(uid).onSuccess { remote ->
+        if (remote != null) {
+          preferencesSource.setInterestsStateForUser(
+            userId = uid,
+            interests = remote.interests,
+            completed = remote.onboardingCompleted,
+            synced = true,
+          )
+        }
+      }
+    }
+  }
+
+  fun saveInterests(
+    interests: List<String>,
+    onSuccess: () -> Unit = {},
+  ) {
+    if (_isInterestsBusy.value) return
+    val sanitized = interests.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(25)
+    val uid = uidOrNull
+    val repo = userRepository
+    _isInterestsBusy.value = true
+    _interestsErrorMessage.value = null
+    viewModelScope.launch {
+      try {
+        if (uid != null && repo != null) {
+          val remoteResult = repo.saveUserInterests(uid, sanitized, onboardingCompleted = true)
+          remoteResult.fold(
+            onSuccess = {
+              preferencesSource.setInterestsStateForUser(
+                userId = uid,
+                interests = sanitized,
+                completed = true,
+                synced = true,
+              )
+              onSuccess()
+            },
+            onFailure = { err ->
+              _interestsErrorMessage.value =
+                err.localizedMessage ?: "Couldn't save your interests to your account. Check your connection and try again."
+            },
+          )
+        } else {
+          preferencesSource.setSelectedInterests(sanitized)
+          preferencesSource.setOnboardingCompleted(true)
+          onSuccess()
+        }
+      } finally {
+        _isInterestsBusy.value = false
+      }
+    }
+  }
+
+  fun clearInterestsError() {
+    _interestsErrorMessage.value = null
   }
 
   fun setVideoCacheLimitMb(

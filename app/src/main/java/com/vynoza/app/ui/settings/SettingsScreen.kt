@@ -35,6 +35,7 @@ import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.automirrored.outlined.Logout
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Block
 import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.DeleteOutline
@@ -102,6 +103,7 @@ import com.vynoza.app.core.model.MessagePrivacy
 import com.vynoza.app.core.model.UiState
 import com.vynoza.app.core.update.AppUpdateUiState
 import com.vynoza.app.push.VynozaNotificationDisplayHelper
+import com.vynoza.app.ui.auth.InterestSelectionScreen
 import com.vynoza.app.ui.components.launchProfileShareSheet
 import com.vynoza.app.ui.notifications.PushNotificationPreferencesDialog
 import com.vynoza.app.ui.profile.EditProfileDialog
@@ -141,6 +143,7 @@ private enum class SettingsSubScreen {
   BLOCKED_ACCOUNTS,
   MANAGE_DEVICES,
   SECURITY_ALERTS,
+  INTERESTS,
 }
 
 @Composable
@@ -192,6 +195,8 @@ fun SettingsScreen(
   val isClearingCache by settingsViewModel.isClearingCache.collectAsStateWithLifecycle()
   val storageActionMessage by settingsViewModel.storageActionMessage.collectAsStateWithLifecycle()
   val isLibraryAdmin by settingsViewModel.isLibraryAdmin.collectAsStateWithLifecycle()
+  val isInterestsBusy by settingsViewModel.isInterestsBusy.collectAsStateWithLifecycle()
+  val interestsErrorMessage by settingsViewModel.interestsErrorMessage.collectAsStateWithLifecycle()
 
   val currentProfile = (profileState as? UiState.Success)?.data?.profile ?: settingsProfile
   val resolvedEmail = liveAccountEmail?.takeIf { it.isNotBlank() } ?: accountEmail
@@ -294,6 +299,25 @@ fun SettingsScreen(
         alerts = securityAlerts,
         onOpenManageDevices = { activeSubScreen = SettingsSubScreen.MANAGE_DEVICES },
         onBack = { activeSubScreen = SettingsSubScreen.NONE },
+      )
+      return
+    }
+
+    SettingsSubScreen.INTERESTS -> {
+      InterestSelectionScreen(
+        initialSelectedInterests = preferences.selectedInterests,
+        isEditMode = true,
+        isSaving = isInterestsBusy,
+        errorMessage = interestsErrorMessage,
+        onComplete = { chosen ->
+          settingsViewModel.saveInterests(chosen) {
+            activeSubScreen = SettingsSubScreen.NONE
+          }
+        },
+        onBack = {
+          settingsViewModel.clearInterestsError()
+          activeSubScreen = SettingsSubScreen.NONE
+        },
       )
       return
     }
@@ -767,6 +791,24 @@ fun SettingsScreen(
               title = stringResource(R.string.settings_preferences_title),
               onClick = { activeDialog = SettingsDialogType.APP_PREFERENCES },
               testTag = "settings_item_app_preferences",
+            )
+            SettingsRowDivider()
+            SettingsMenuRow(
+              icon = Icons.Outlined.AutoAwesome,
+              title = stringResource(R.string.settings_interests_title),
+              subtitle = stringResource(R.string.settings_interests_subtitle),
+              trailingText =
+                if (preferences.selectedInterests.isNotEmpty()) {
+                  stringResource(R.string.onboarding_selected_count, preferences.selectedInterests.size)
+                } else {
+                  stringResource(R.string.settings_interests_none)
+                },
+              onClick = {
+                settingsViewModel.clearInterestsError()
+                settingsViewModel.refreshInterestsFromAccount()
+                activeSubScreen = SettingsSubScreen.INTERESTS
+              },
+              testTag = "settings_item_interests",
             )
             SettingsRowDivider()
             SettingsMenuRow(

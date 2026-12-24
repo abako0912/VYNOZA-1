@@ -595,6 +595,43 @@ data class EditorTextOverlay(
     get() = text.isNotBlank()
 }
 
+data class EditorStickerOverlay(
+  val symbol: String = "",
+  val position: EditorTextAlignment = EditorTextAlignment.TOP,
+  val scale: Float = 1.0f,
+) {
+  val isVisible: Boolean
+    get() = symbol.isNotBlank()
+}
+
+enum class EditorCaptionStyle(val wireValue: String, val label: String) {
+  DARK("dark", "Dark"),
+  PURPLE("purple", "Purple"),
+  LIGHT("light", "Light");
+
+  companion object {
+    fun fromWire(raw: String?): EditorCaptionStyle =
+      entries.firstOrNull { it.wireValue.equals(raw?.trim(), ignoreCase = true) } ?: DARK
+  }
+}
+
+data class EditorCaptionOverlay(
+  val text: String = "",
+  val style: EditorCaptionStyle = EditorCaptionStyle.DARK,
+) {
+  val isVisible: Boolean
+    get() = text.isNotBlank()
+}
+
+object StudioStickerCatalog {
+  val stickers: List<String> =
+    listOf(
+      "🔥", "✨", "💜", "😂", "🎵", "💯",
+      "🚀", "👏", "😍", "🎉", "⚡", "👑",
+      "🌟", "🫶", "🤩", "🎬", "📸", "💥",
+    )
+}
+
 data class CreateStudioDraft(
   val id: String = "draft_${UUID.randomUUID().toString().replace("-", "").take(12)}",
   val title: String = "",
@@ -606,6 +643,8 @@ data class CreateStudioDraft(
   val effectPresetId: String = StudioEffectCatalog.EFFECT_NONE_ID,
   val transitionStyle: EditorTransitionStyle = EditorTransitionStyle.NONE,
   val textOverlay: EditorTextOverlay = EditorTextOverlay(),
+  val stickerOverlay: EditorStickerOverlay = EditorStickerOverlay(),
+  val captionOverlay: EditorCaptionOverlay = EditorCaptionOverlay(),
   val templateId: String? = null,
   val templateRecipe: com.vynoza.app.core.templates.TemplateRecipe? = null,
   val coverFrameUriString: String? = null,
@@ -613,11 +652,17 @@ data class CreateStudioDraft(
   val caption: String = "",
   val hashtags: List<String> = emptyList(),
   val mentions: List<String> = emptyList(),
+  val locationLabel: String = "",
+  val includeLocationInCaption: Boolean = true,
+  val attachedLinkUrl: String = "",
+  val includeLinkInCaption: Boolean = true,
+  val shareAfterPublish: Boolean = false,
   val privacy: DraftPrivacy = DraftPrivacy.PUBLIC,
 ) {
   /**
    * Composes a Firestore-safe caption string respecting `firestore.rules` (`caption.size() <= 300`),
-   * appending unique normalized `#hashtags` and `@mentions` without exceeding the limit.
+   * appending unique normalized `@mentions`, `#hashtags`, optional location tag, and valid https:// link
+   * without exceeding the limit.
    */
   fun buildPublishCaption(maxLength: Int = MAX_FIRESTORE_CAPTION_LENGTH): String {
     val cleanBase = caption.trim()
@@ -625,12 +670,20 @@ data class CreateStudioDraft(
       hashtags.mapNotNull(::normalizeHashtag).distinctBy { it.lowercase() }
     val normalizedMentions =
       mentions.mapNotNull(::normalizeMention).distinctBy { it.lowercase() }
+    val cleanLocation =
+      if (includeLocationInCaption) normalizeLocation(locationLabel) else null
+    val cleanLink =
+      if (includeLinkInCaption) normalizeHttpsLink(attachedLinkUrl) else null
 
     val builder = StringBuilder(cleanBase)
-    val tokensToAppend =
-      (normalizedMentions + normalizedTags).filter { token ->
-        !cleanBase.contains(token, ignoreCase = true)
-      }
+    val tokensToAppend = buildList {
+      addAll(normalizedMentions)
+      addAll(normalizedTags)
+      if (cleanLocation != null) add("📍 $cleanLocation")
+      if (cleanLink != null) add(cleanLink)
+    }.filter { token ->
+      !cleanBase.contains(token, ignoreCase = true)
+    }
 
     for (token in tokensToAppend) {
       val separator = if (builder.isEmpty()) "" else " "
@@ -663,6 +716,23 @@ data class CreateStudioDraft(
           .filter { it.isLetterOrDigit() || it == '_' || it == '.' }
           .take(32)
       return if (cleaned.isBlank()) null else "@$cleaned"
+    }
+
+    fun normalizeLocation(raw: String): String? {
+      val cleaned = raw.trim().replace(Regex("\\s+"), " ").take(48)
+      return cleaned.takeIf { it.isNotEmpty() }
+    }
+
+    fun normalizeHttpsLink(raw: String): String? {
+      val trimmed = raw.trim().take(120)
+      if (trimmed.isEmpty()) return null
+      val candidate =
+        if (trimmed.startsWith("https://", ignoreCase = true)) trimmed
+        else if (trimmed.startsWith("http://", ignoreCase = true)) return null
+        else "https://$trimmed"
+      val uriOk =
+        Regex("^https://[A-Za-z0-9.-]+\\.[A-Za-z]{2,}(/[^\\s]*)?$").matches(candidate)
+      return candidate.takeIf { uriOk }
     }
   }
 }

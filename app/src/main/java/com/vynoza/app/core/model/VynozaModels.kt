@@ -42,6 +42,14 @@ data class UserPrivateAccount(
 
 @Keep
 @IgnoreExtraProperties
+data class UserInterestsPreference(
+  val interests: List<String> = emptyList(),
+  val onboardingCompleted: Boolean = false,
+  @ServerTimestamp val updatedAt: Timestamp? = null,
+)
+
+@Keep
+@IgnoreExtraProperties
 data class UserPublicProfile(
   @DocumentId val id: String = "",
   val userId: String = "",

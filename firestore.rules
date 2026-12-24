@@ -315,6 +315,13 @@ service cloud.firestore {
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
 
+    function isValidInterestsPreferences(data) {
+      return data.interests is list &&
+             data.interests.size() <= 25 &&
+             data.onboardingCompleted is bool &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
     function isValidBlockedAccount(data, blockedUserId) {
       return data.blockedUserId is string && data.blockedUserId == blockedUserId && isValidId(data.blockedUserId) &&
              data.blockedUsername is string && data.blockedUsername.size() >= 1 && data.blockedUsername.size() <= 30 &&
@@ -527,17 +534,23 @@ service cloud.firestore {
                          incoming().diff(existing()).affectedKeys().hasOnly(['token', 'appVersion', 'updatedAt']);
       }
 
-      // 1a-iii. User Notification Preferences Subcollection (Strict owner-only)
+      // 1a-iii. User Preferences Subcollection (Strict owner-only: notifications & interests)
       match /preferences/{prefId} {
         allow list: if isValidId(userId) && isOwner(userId);
-        allow get, delete: if isValidId(userId) && prefId == 'notifications' && isOwner(userId);
+        allow get, delete: if isValidId(userId) && prefId in ['notifications', 'interests'] && isOwner(userId);
 
         allow create, update: if isValidId(userId) &&
-                                 prefId == 'notifications' &&
                                  isOwner(userId) &&
-                                 incoming().keys().hasAll(['pushEnabled', 'likesEnabled', 'commentsEnabled', 'followsEnabled', 'updatedAt']) &&
-                                 incoming().keys().hasOnly(['pushEnabled', 'likesEnabled', 'commentsEnabled', 'repliesEnabled', 'followsEnabled', 'mentionsEnabled', 'messagesEnabled', 'announcementsEnabled', 'securityAlertsEnabled', 'updatedAt']) &&
-                                 isValidNotificationPreferences(incoming());
+                                 (
+                                   (prefId == 'notifications' &&
+                                    incoming().keys().hasAll(['pushEnabled', 'likesEnabled', 'commentsEnabled', 'followsEnabled', 'updatedAt']) &&
+                                    incoming().keys().hasOnly(['pushEnabled', 'likesEnabled', 'commentsEnabled', 'repliesEnabled', 'followsEnabled', 'mentionsEnabled', 'messagesEnabled', 'announcementsEnabled', 'securityAlertsEnabled', 'updatedAt']) &&
+                                    isValidNotificationPreferences(incoming())) ||
+                                   (prefId == 'interests' &&
+                                    incoming().keys().hasAll(['interests', 'onboardingCompleted', 'updatedAt']) &&
+                                    incoming().keys().hasOnly(['interests', 'onboardingCompleted', 'updatedAt']) &&
+                                    isValidInterestsPreferences(incoming()))
+                                 );
       }
 
       // 1a-iv. User Blocked Accounts Subcollection (Strict owner-only)
