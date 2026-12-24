@@ -2169,7 +2169,9 @@ class VynozaAppTest {
           )
         store1.setStartFeedMuted(true)
         store1.setAutoCheckUpdatesOnLaunch(false)
-        assertTrue(store1.preferencesFlow.first().startFeedMuted)
+        val saved = store1.preferencesFlow.first()
+        assertTrue(saved.startFeedMuted)
+        assertFalse(saved.autoCheckUpdatesOnLaunch)
       } finally {
         dsScope1.coroutineContext.job.cancelAndJoin()
       }
@@ -2313,7 +2315,11 @@ class VynozaAppTest {
       composeTestRule.waitForIdle()
 
       // autoCheckUpdatesOnLaunch = false must NOT fire an automatic update check on reopen
-      assertEquals(0, updateCheckCalls)
+      assertEquals(
+        "autoCheckUpdatesOnLaunch=false must not auto-check on reopen (lastForceArg=$lastForceArg)",
+        0,
+        updateCheckCalls,
+      )
       // startFeedMuted = true must start Home video muted
       composeTestRule.onNodeWithTag("video_mute_toggle").assertContentDescriptionEquals("Unmute video")
 
@@ -2350,7 +2356,9 @@ class VynozaAppTest {
       kotlinx.coroutines.runBlocking {
         assertEquals("vynoza_star", backend.observePublicProfile("creator_1").first()?.username)
         assertEquals(1, backend.observeUserVideos("creator_1").first().size)
-        assertTrue(reopenedStore.preferencesFlow.first().startFeedMuted)
+        val afterLogoutPrefs = reopenedStore.preferencesFlow.first()
+        assertTrue(afterLogoutPrefs.startFeedMuted)
+        assertFalse(afterLogoutPrefs.autoCheckUpdatesOnLaunch)
       }
     } finally {
       dsScope2.cancel()

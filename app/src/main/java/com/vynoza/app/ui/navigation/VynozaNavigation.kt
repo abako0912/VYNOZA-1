@@ -1020,8 +1020,11 @@ internal fun VynozaMainShell(
   val isUpdateDialogVisible by appUpdateVm.isDialogVisible.collectAsStateWithLifecycle()
   val updateReportSubmitState by appUpdateVm.reportSubmitState.collectAsStateWithLifecycle()
 
-  LaunchedEffect(checkAppUpdatesOnStart, loadedPreferences) {
+  var hasEvaluatedLaunchUpdateCheck by remember(currentUserId) { mutableStateOf(false) }
+  LaunchedEffect(checkAppUpdatesOnStart, loadedPreferences, hasEvaluatedLaunchUpdateCheck) {
+    if (hasEvaluatedLaunchUpdateCheck) return@LaunchedEffect
     val prefs = loadedPreferences ?: return@LaunchedEffect
+    hasEvaluatedLaunchUpdateCheck = true
     if (checkAppUpdatesOnStart && prefs.autoCheckUpdatesOnLaunch) {
       appUpdateVm.checkForUpdates(appContext, force = false)
     }

@@ -12,12 +12,14 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.retryWhen
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -191,8 +193,16 @@ class DataStoreVynozaPreferences(
   private val dataStore: DataStore<Preferences>,
 ) : VynozaPreferencesSource {
 
-  override val preferencesFlow: Flow<VynozaAppPreferences> =
+  private val safePreferencesData: Flow<Preferences> =
     dataStore.data
+      .retryWhen { error, attempt ->
+        if (error is IOException && attempt < 2L) {
+          delay(25L * (attempt + 1L))
+          true
+        } else {
+          false
+        }
+      }
       .catch { error ->
         if (error is IOException) {
           emit(emptyPreferences())
@@ -200,24 +210,18 @@ class DataStoreVynozaPreferences(
           throw error
         }
       }
-      .map { prefs ->
-        decodeAppPreferences(prefs, userId = null)
-      }
+
+  override val preferencesFlow: Flow<VynozaAppPreferences> =
+    safePreferencesData.map { prefs ->
+      decodeAppPreferences(prefs, userId = null)
+    }
 
   override fun preferencesFlowForUser(userId: String): Flow<VynozaAppPreferences> {
     val cleanUid = sanitizeUid(userId)
     if (cleanUid.isEmpty()) return preferencesFlow
-    return dataStore.data
-      .catch { error ->
-        if (error is IOException) {
-          emit(emptyPreferences())
-        } else {
-          throw error
-        }
-      }
-      .map { prefs ->
-        decodeAppPreferences(prefs, userId = cleanUid)
-      }
+    return safePreferencesData.map { prefs ->
+      decodeAppPreferences(prefs, userId = cleanUid)
+    }
   }
 
   private fun decodeAppPreferences(prefs: Preferences, userId: String?): VynozaAppPreferences {
