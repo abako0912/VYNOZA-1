@@ -27,6 +27,7 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.AdminPanelSettings
 import androidx.compose.material.icons.outlined.Analytics
 import androidx.compose.material.icons.outlined.Article
+import androidx.compose.material.icons.outlined.Celebration
 import androidx.compose.material.icons.outlined.GppGood
 import androidx.compose.material.icons.outlined.Group
 import androidx.compose.material.icons.outlined.LibraryMusic
@@ -86,6 +87,7 @@ fun AdminDashboardScreen(
   onOpenUpdateDiagnostics: (() -> Unit)? = null,
   onOpenVerifiedAccounts: (() -> Unit)? = null,
   onOpenTemplateManager: (() -> Unit)? = null,
+  onOpenFestivalEvents: (() -> Unit)? = null,
   modifier: Modifier = Modifier,
 ) {
   val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -415,6 +417,18 @@ fun AdminDashboardScreen(
                       badgeColor = VynozaSuccess,
                       onClick = onOpenTemplateManager,
                       testTag = "admin_module_templates",
+                    )
+                  }
+                  if (onOpenFestivalEvents != null) {
+                    AdminConsoleDivider()
+                    AdminConsoleRow(
+                      icon = Icons.Outlined.Celebration,
+                      title = stringResource(R.string.admin_events_title),
+                      subtitle = stringResource(R.string.admin_events_subtitle),
+                      badge = "Live",
+                      badgeColor = VynozaSuccess,
+                      onClick = onOpenFestivalEvents,
+                      testTag = "admin_module_events",
                     )
                   }
                   AdminConsoleDivider()

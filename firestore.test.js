@@ -3627,3 +3627,138 @@ test("User Interests preferences (/users/{uid}/preferences/interests): owner-onl
   );
 });
 
+test("Festival & Events Manager (/app_events/{eventId}): admin-only writes, enabled-only public reads, and strict validation", async () => {
+  const OWNER_UID = "owner_events_uid";
+  const CLAIM_OWNER_UID = "claim_owner_events_uid";
+
+  await testEnv.withSecurityRulesDisabled(async (ctx) => {
+    await ctx.firestore().collection("library_admins").doc(OWNER_UID).set({
+      role: "owner",
+      active: true,
+    });
+  });
+
+  const unauthDb = testEnv.unauthenticatedContext().firestore();
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const ownerDb = testEnv.authenticatedContext(OWNER_UID).firestore();
+  const claimOwnerDb = testEnv.authenticatedContext(CLAIM_OWNER_UID, { vynozaAdmin: true }).firestore();
+
+  const now = new Date(Date.now() - 1000);
+  const startAt = new Date(Date.now() + 60_000);
+  const endAt = new Date(Date.now() + 2 * 86_400_000);
+
+  const validEvent = (overrides = {}) => ({
+    eventId: "new_year_2027",
+    title: "Happy New Year 2027",
+    greetingMessage: "Wishing you a dazzling 2027 on VYNOZA!",
+    bannerUrl: "https://res.cloudinary.com/idkq3e9l/image/upload/v1735689600/vynoza/events/ny2027_banner.jpg",
+    festiveLogoUrl: "https://res.cloudinary.com/idkq3e9l/image/upload/v1735689600/vynoza/events/ny2027_logo.png",
+    bannerPublicId: "vynoza/events/ny2027_banner",
+    festiveLogoPublicId: "vynoza/events/ny2027_logo",
+    themeKey: "purple_gold",
+    launcherIconKey: "new_year_2027",
+    startAt,
+    endAt,
+    enabled: false,
+    updatedByUid: OWNER_UID,
+    createdAt: now,
+    updatedAt: now,
+    ...overrides,
+  });
+
+  // 1. Admin can create disabled event (New Year 2027 preset starts disabled)
+  await assertSucceeds(ownerDb.collection("app_events").doc("new_year_2027").set(validEvent()));
+
+  // 2. Ordinary users and unauthenticated users CANNOT read or list disabled events
+  await assertFails(aliceDb.collection("app_events").doc("new_year_2027").get());
+  await assertFails(unauthDb.collection("app_events").doc("new_year_2027").get());
+  await assertFails(aliceDb.collection("app_events").get());
+
+  // 3. Admins (roster & custom claim) CAN read disabled events and list all events
+  await assertSucceeds(ownerDb.collection("app_events").doc("new_year_2027").get());
+  await assertSucceeds(claimOwnerDb.collection("app_events").get());
+
+  // 4. Ordinary users and unauthenticated users CANNOT create, update, or delete events
+  await assertFails(
+    aliceDb.collection("app_events").doc("alice_event").set(
+      validEvent({ eventId: "alice_event", updatedByUid: ALICE_UID, enabled: true })
+    )
+  );
+  await assertFails(
+    unauthDb.collection("app_events").doc("anon_event").set(
+      validEvent({ eventId: "anon_event", updatedByUid: "anon", enabled: true })
+    )
+  );
+  await assertFails(ownerDb.collection("app_events").doc("new_year_2027").update({
+    endAt: startAt,
+    updatedAt: new Date(Date.now() - 200),
+  }));
+
+  // 5. Validation rejects bad URLs, bad publicId, bad dates, extra fields, missing fields, future timestamps
+  await assertFails(
+    ownerDb.collection("app_events").doc("bad_url").set(
+      validEvent({ eventId: "bad_url", bannerUrl: "https://evil.example.com/banner.jpg" })
+    )
+  );
+  await assertFails(
+    ownerDb.collection("app_events").doc("bad_folder").set(
+      validEvent({
+        eventId: "bad_folder",
+        bannerUrl: "https://res.cloudinary.com/idkq3e9l/image/upload/v1/vynoza/avatars/x.jpg",
+      })
+    )
+  );
+  await assertFails(
+    ownerDb.collection("app_events").doc("bad_pubid").set(
+      validEvent({ eventId: "bad_pubid", bannerPublicId: "vynoza/avatars/not_events" })
+    )
+  );
+  await assertFails(
+    ownerDb.collection("app_events").doc("bad_dates").set(
+      validEvent({ eventId: "bad_dates", startAt: endAt, endAt: startAt })
+    )
+  );
+  await assertFails(
+    ownerDb.collection("app_events").doc("extra_field").set(
+      validEvent({ eventId: "extra_field", extraField: "nope" })
+    )
+  );
+  await assertFails(
+    ownerDb.collection("app_events").doc("future_ts").set(
+      validEvent({ eventId: "future_ts", updatedAt: new Date(Date.now() + 60_000) })
+    )
+  );
+  await assertFails(
+    ownerDb.collection("app_events").doc("wrong_uid").set(
+      validEvent({ eventId: "wrong_uid", updatedByUid: ALICE_UID })
+    )
+  );
+
+  // 6. Admin enables the event (with empty optional image URLs also allowed) -> public can read & query enabled==true
+  await assertSucceeds(
+    claimOwnerDb.collection("app_events").doc("new_year_2027").update({
+      enabled: true,
+      bannerUrl: "",
+      festiveLogoUrl: "",
+      bannerPublicId: "",
+      festiveLogoPublicId: "",
+      updatedByUid: CLAIM_OWNER_UID,
+      updatedAt: new Date(Date.now() - 100),
+    })
+  );
+  const publicSnap = await assertSucceeds(aliceDb.collection("app_events").doc("new_year_2027").get());
+  if (publicSnap.data().enabled !== true) {
+    throw new Error("Expected enabled event to be readable by ordinary users");
+  }
+  await assertSucceeds(unauthDb.collection("app_events").where("enabled", "==", true).get());
+  await assertFails(aliceDb.collection("app_events").doc("new_year_2027").update({ enabled: false }));
+  await assertFails(aliceDb.collection("app_events").doc("new_year_2027").delete());
+
+  // 7. Admin disables and deletes cleanly
+  await assertSucceeds(
+    ownerDb.collection("app_events").doc("new_year_2027").delete()
+  );
+  await assertFails(aliceDb.collection("app_events").doc("new_year_2027").get());
+});
+
+

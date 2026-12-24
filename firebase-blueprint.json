@@ -593,6 +593,29 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "AppEvent": {
+      "title": "AppEvent",
+      "description": "Remote-controlled festival and celebration event configuration managed by verified VYNOZA admins.",
+      "type": "object",
+      "properties": {
+        "eventId": { "type": "string", "description": "Unique event document ID." },
+        "title": { "type": "string", "description": "Event title (1-80 characters)." },
+        "greetingMessage": { "type": "string", "description": "Greeting displayed on Home banner and modal (1-240 characters)." },
+        "bannerUrl": { "type": "string", "description": "Optional Cloudinary HTTPS banner URL under vynoza/events." },
+        "festiveLogoUrl": { "type": "string", "description": "Optional Cloudinary HTTPS festive logo URL under vynoza/events." },
+        "bannerPublicId": { "type": "string", "description": "Optional Cloudinary public_id under vynoza/events/." },
+        "festiveLogoPublicId": { "type": "string", "description": "Optional Cloudinary public_id under vynoza/events/." },
+        "themeKey": { "type": "string", "enum": ["purple_gold", "emerald_gold", "crimson_gold", "royal_blue", "vynoza_purple"] },
+        "launcherIconKey": { "type": "string", "enum": ["default", "new_year_2027"] },
+        "startAt": { "type": "string", "format": "date-time", "description": "UTC event start timestamp." },
+        "endAt": { "type": "string", "format": "date-time", "description": "UTC event end timestamp (must be after startAt)." },
+        "enabled": { "type": "boolean", "description": "Whether the event is activated remotely." },
+        "updatedByUid": { "type": "string", "description": "Admin UID that last created or updated the event." },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["eventId", "title", "greetingMessage", "bannerUrl", "festiveLogoUrl", "startAt", "endAt", "enabled", "updatedByUid", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -655,6 +678,10 @@
     "/music_tracks/{trackId}": {
       "schema": { "$ref": "#/entities/MusicTrack" },
       "description": "Public VYNOZA audio library tracks readable by signed-in users when published and managed only by the owner."
+    },
+    "/app_events/{eventId}": {
+      "schema": { "$ref": "#/entities/AppEvent" },
+      "description": "Remote Festival & Events Manager configuration; enabled events readable publicly, all writes strictly restricted to verified admins."
     }
   }
 }

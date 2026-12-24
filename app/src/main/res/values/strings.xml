@@ -656,6 +656,11 @@
     <string name="publish_share_now">Share post</string>
     <string name="publish_share_after_post">Open share sheet after posting</string>
     <string name="publish_include_in_caption">Include in caption when posting</string>
+
+    <!-- Festival & Events Manager -->
+    <string name="admin_events_title">Festival &amp; Events Manager</string>
+    <string name="admin_events_subtitle">Schedule banners, festive logos &amp; launcher icon events</string>
+    <string name="home_festive_banner_dismiss">Dismiss event banner</string>
 </resources>
 
 

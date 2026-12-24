@@ -132,10 +132,15 @@ import com.vynoza.app.ui.profile.PublicProfileViewModel
 import com.vynoza.app.ui.settings.SettingsScreen
 import com.vynoza.app.ui.settings.SettingsViewModel
 import com.vynoza.app.core.studio.CaptureMode
+import com.vynoza.app.data.events.AppEventsRepository
+import com.vynoza.app.data.events.AppLauncherIconManager
 import com.vynoza.app.data.templates.AdminTemplateRepository
 import com.vynoza.app.data.templates.VideoTemplateRepository
+import com.vynoza.app.ui.admin.AdminFestivalEventsScreen
+import com.vynoza.app.ui.admin.AdminFestivalEventsViewModel
 import com.vynoza.app.ui.admin.AdminTemplateManagerScreen
 import com.vynoza.app.ui.admin.AdminTemplateManagerViewModel
+import com.vynoza.app.ui.events.ActiveEventController
 import com.vynoza.app.ui.create.CreateHubScreen
 import com.vynoza.app.ui.studio.CameraStudioRoute
 import com.vynoza.app.ui.studio.VideoEditorRoute
@@ -160,6 +165,7 @@ private const val ADMIN_LOGIN_ROUTE = "admin_login"
 private const val ADMIN_DASHBOARD_ROUTE = "admin_dashboard"
 private const val ADMIN_MUSIC_ROUTE = "admin_music"
 private const val ADMIN_TEMPLATES_ROUTE = "admin_templates"
+private const val ADMIN_EVENTS_ROUTE = "admin_events"
 private const val ADMIN_USERS_ROUTE = "admin_users"
 private const val ADMIN_VERIFIED_ROUTE = "admin_verified"
 private const val ADMIN_MODERATION_ROUTE = "admin_moderation"
@@ -754,6 +760,28 @@ internal fun VynozaMainShell(
     remember(appContext) { WorkerAdminVerifiedAccountsRepository(context = appContext) }
   val videoTemplateRepository = remember(appContext) { VideoTemplateRepository(context = appContext) }
   val adminTemplateRepository = remember(appContext) { AdminTemplateRepository(context = appContext) }
+  val appEventsRepository =
+    remember(appContext, resolvedMediaStorageService) {
+      AppEventsRepository(
+        context = appContext,
+        mediaStorageService = resolvedMediaStorageService,
+      )
+    }
+  val launcherIconManager = remember(appContext) { AppLauncherIconManager(context = appContext) }
+  val activeEventController: ActiveEventController =
+    viewModel(
+      key = "active_event_controller",
+      factory = viewModelFactory {
+        initializer {
+          ActiveEventController(
+            eventsSource = appEventsRepository,
+            preferencesSource = resolvedPreferencesSource,
+            iconSwitcher = launcherIconManager,
+          )
+        }
+      },
+    )
+  val activeEventState by activeEventController.uiState.collectAsStateWithLifecycle()
   val updateDiagnosticsRepository =
     remember(appContext) {
       com.vynoza.app.data.update.WorkerUpdateDiagnosticsRepository(context = appContext)
@@ -1042,6 +1070,7 @@ internal fun VynozaMainShell(
       LifecycleEventObserver { _, event ->
         if (event == Lifecycle.Event.ON_RESUME) {
           appUpdateVm.onAppResumed(appContext)
+          activeEventController.refreshClockEvaluation()
           if (!isGuest) {
             shellScope.launch { userSource.touchPresence(currentUserId) }
           }
@@ -1086,6 +1115,7 @@ internal fun VynozaMainShell(
         currentRoute == ADMIN_DASHBOARD_ROUTE ||
         currentRoute == ADMIN_MUSIC_ROUTE ||
         currentRoute == ADMIN_TEMPLATES_ROUTE ||
+        currentRoute == ADMIN_EVENTS_ROUTE ||
         currentRoute == ADMIN_USERS_ROUTE ||
         currentRoute == ADMIN_VERIFIED_ROUTE ||
         currentRoute == ADMIN_MODERATION_ROUTE ||
@@ -1271,6 +1301,9 @@ internal fun VynozaMainShell(
                 moderationSource = moderationRepository,
                 isGuest = isGuest,
                 onRequireAuth = requireGuestAuth,
+                activeEvent = activeEventState.activeEvent,
+                isEventBannerDismissed = activeEventState.isBannerDismissed,
+                onDismissEventBanner = activeEventController::dismissActiveBanner,
               )
             }
 
@@ -1773,6 +1806,27 @@ internal fun VynozaMainShell(
                     launchSingleTop = true
                   }
                 },
+                onOpenFestivalEvents = {
+                  navController.navigate(ADMIN_EVENTS_ROUTE) {
+                    launchSingleTop = true
+                  }
+                },
+              )
+            }
+
+            composable(ADMIN_EVENTS_ROUTE) {
+              val adminEventsVm: AdminFestivalEventsViewModel =
+                viewModel(
+                  key = "admin_events_$currentUserId",
+                  factory = viewModelFactory {
+                    initializer {
+                      AdminFestivalEventsViewModel(eventsSource = appEventsRepository)
+                    }
+                  },
+                )
+              AdminFestivalEventsScreen(
+                viewModel = adminEventsVm,
+                onBack = { navController.popBackStack(ADMIN_EVENTS_ROUTE, inclusive = true) },
               )
             }
 

@@ -221,6 +221,39 @@ service cloud.firestore {
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
 
+    function isValidEventCloudinaryUrl(url) {
+      return url is string &&
+             url.size() <= 500 &&
+             (url == '' ||
+              url.matches('^https://res\\.cloudinary\\.com/idkq3e9l/image/upload/([a-zA-Z0-9_\\-.,=/]+/)?vynoza/events/[a-zA-Z0-9_\\-]+(\\.[a-zA-Z0-9]+)?$'));
+    }
+
+    function isValidEventPublicId(publicId) {
+      return publicId is string &&
+             publicId.size() <= 240 &&
+             (publicId == '' ||
+              publicId.matches('^vynoza/events/[a-zA-Z0-9_\\-]+$'));
+    }
+
+    function isValidAppEvent(data, eventId) {
+      return data.eventId == eventId &&
+             data.title is string && data.title.trim().size() >= 1 && data.title.size() <= 80 &&
+             data.greetingMessage is string && data.greetingMessage.trim().size() >= 1 && data.greetingMessage.size() <= 240 &&
+             isValidEventCloudinaryUrl(data.bannerUrl) &&
+             isValidEventCloudinaryUrl(data.festiveLogoUrl) &&
+             (!('bannerPublicId' in data) || isValidEventPublicId(data.bannerPublicId)) &&
+             (!('festiveLogoPublicId' in data) || isValidEventPublicId(data.festiveLogoPublicId)) &&
+             (!('themeKey' in data) || data.themeKey in ['purple_gold', 'emerald_gold', 'crimson_gold', 'royal_blue', 'vynoza_purple']) &&
+             (!('launcherIconKey' in data) || data.launcherIconKey in ['default', 'new_year_2027']) &&
+             data.startAt is timestamp &&
+             data.endAt is timestamp &&
+             data.endAt > data.startAt &&
+             data.enabled is bool &&
+             data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
     function commentMentionsUser(commentText, userId) {
       return commentText.lower().matches(
                '(?s)(^|.*[^a-z0-9_.])@' +
@@ -1115,6 +1148,47 @@ service cloud.firestore {
                        isValidVideoTemplate(incoming(), templateId);
 
       allow delete: if isValidId(templateId) && isLibraryOwner();
+    }
+
+    // 5c. Remote Festival & Events Manager (/app_events)
+    // Public users may read only enabled events; create/update/delete strictly restricted to verified admins.
+    match /app_events/{eventId} {
+      allow get: if isValidId(eventId) &&
+                    (existing().enabled == true || isLibraryOwner());
+
+      allow list: if existing().enabled == true || isLibraryOwner();
+
+      allow create: if isValidId(eventId) &&
+                       isLibraryOwner() &&
+                       incoming().updatedByUid == request.auth.uid &&
+                       incoming().keys().hasAll([
+                         'eventId', 'title', 'greetingMessage', 'bannerUrl', 'festiveLogoUrl',
+                         'startAt', 'endAt', 'enabled', 'updatedByUid', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'eventId', 'title', 'greetingMessage', 'bannerUrl', 'festiveLogoUrl',
+                         'bannerPublicId', 'festiveLogoPublicId', 'themeKey', 'launcherIconKey',
+                         'startAt', 'endAt', 'enabled', 'updatedByUid', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidAppEvent(incoming(), eventId);
+
+      allow update: if isValidId(eventId) &&
+                       isLibraryOwner() &&
+                       incoming().eventId == existing().eventId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedByUid == request.auth.uid &&
+                       incoming().keys().hasAll([
+                         'eventId', 'title', 'greetingMessage', 'bannerUrl', 'festiveLogoUrl',
+                         'startAt', 'endAt', 'enabled', 'updatedByUid', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'eventId', 'title', 'greetingMessage', 'bannerUrl', 'festiveLogoUrl',
+                         'bannerPublicId', 'festiveLogoPublicId', 'themeKey', 'launcherIconKey',
+                         'startAt', 'endAt', 'enabled', 'updatedByUid', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidAppEvent(incoming(), eventId);
+
+      allow delete: if isValidId(eventId) && isLibraryOwner();
     }
 
     // 6. Atomic case-insensitive username reservations (lowercase key only; no list scraping)

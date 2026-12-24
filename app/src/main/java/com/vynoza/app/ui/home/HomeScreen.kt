@@ -76,6 +76,8 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vynoza.app.R
+import com.vynoza.app.core.events.AppEvent
+import com.vynoza.app.core.events.AppLauncherIconKey
 import com.vynoza.app.core.model.StoryPost
 import com.vynoza.app.core.model.UiState
 import com.vynoza.app.core.model.UserPublicProfile
@@ -95,6 +97,9 @@ import com.vynoza.app.ui.components.VynozaVideoPlayer
 import com.vynoza.app.ui.components.copyVideoLinkToClipboard
 import com.vynoza.app.ui.components.launchVideoShareSheet
 import com.vynoza.app.ui.components.resolveCloudinaryThumbnailUrl
+import com.vynoza.app.ui.events.FestiveEventGreetingDialog
+import com.vynoza.app.ui.events.HomeFestiveEventBanner
+import com.vynoza.app.ui.events.HomeFestiveLogoBadge
 import com.vynoza.app.ui.theme.VynozaBorderSubtle
 import com.vynoza.app.ui.theme.VynozaLavenderSoft
 import com.vynoza.app.ui.theme.VynozaObsidian
@@ -122,6 +127,9 @@ fun HomeScreen(
   moderationSource: com.vynoza.app.data.moderation.ModerationSource? = null,
   isGuest: Boolean = false,
   onRequireAuth: () -> Unit = {},
+  activeEvent: AppEvent? = null,
+  isEventBannerDismissed: Boolean = false,
+  onDismissEventBanner: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
@@ -155,6 +163,7 @@ fun HomeScreen(
   var reportTargetVideo by remember { mutableStateOf<VideoPost?>(null) }
   var isSubmittingReport by remember { mutableStateOf(false) }
   var reportError by remember { mutableStateOf<String?>(null) }
+  var isEventGreetingVisible by remember(activeEvent?.eventId) { mutableStateOf(false) }
 
   val playerPool = remember { VynozaPlayerPool(context) }
   DisposableEffect(playerPool) {
@@ -168,12 +177,22 @@ fun HomeScreen(
       activeActionsVideo != null ||
       activeStory != null ||
       commentsState.activeVideoId != null ||
-      reportTargetVideo != null
+      reportTargetVideo != null ||
+      (isEventGreetingVisible && activeEvent != null)
 
   LaunchedEffect(isModalPaused) {
     if (isModalPaused) {
       playerPool.pauseAll()
     }
+  }
+
+  if (isEventGreetingVisible && activeEvent != null) {
+    FestiveEventGreetingDialog(
+      event = activeEvent,
+      onDismiss = { isEventGreetingVisible = false },
+      useBundledNewYearPreviewFallback =
+        activeEvent.launcherIconKey == AppLauncherIconKey.NEW_YEAR_2027 && activeEvent.bannerUrl.isBlank(),
+    )
   }
 
   reportTargetVideo?.let { targetVideo ->
@@ -711,6 +730,12 @@ fun HomeScreen(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
       ) {
+        if (activeEvent != null) {
+          HomeFestiveLogoBadge(
+            event = activeEvent,
+            onClick = { isEventGreetingVisible = true },
+          )
+        }
         Row(
           modifier = Modifier
             .weight(1f)
@@ -820,6 +845,22 @@ fun HomeScreen(
           creatorProfiles = successFeedData?.creatorProfiles.orEmpty(),
           onOpenStory = { story -> activeStory = story },
         )
+      }
+
+      AnimatedVisibility(
+        visible = activeEvent != null && !isEventBannerDismissed,
+        enter = fadeIn() + scaleIn(initialScale = 0.96f),
+        exit = fadeOut() + scaleOut(targetScale = 0.96f),
+      ) {
+        activeEvent?.let { event ->
+          HomeFestiveEventBanner(
+            event = event,
+            onClick = { isEventGreetingVisible = true },
+            onDismiss = onDismissEventBanner,
+            useBundledNewYearPreviewFallback =
+              event.launcherIconKey == AppLauncherIconKey.NEW_YEAR_2027 && event.bannerUrl.isBlank(),
+          )
+        }
       }
 
       val bannerMessage = downloadStatusBanner

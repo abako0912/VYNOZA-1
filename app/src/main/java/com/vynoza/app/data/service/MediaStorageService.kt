@@ -101,6 +101,14 @@ interface MediaStorageService {
     onProgress: (Float?) -> Unit = {},
   ): ImageUploadResult = ImageUploadResult.Error("Profile image upload is not available.")
 
+  suspend fun uploadEventImage(
+    context: Context,
+    uri: Uri,
+    eventId: String,
+    assetKind: String,
+    onProgress: (Float?) -> Unit = {},
+  ): ImageUploadResult = ImageUploadResult.Error("Event image upload is not available.")
+
   suspend fun deleteRemoteVideoMedia(
     workerBaseUrl: String,
     firebaseIdToken: String,
@@ -386,6 +394,112 @@ class CloudinaryMediaStorageService(
     } catch (e: Exception) {
       ImageUploadResult.Error(
         e.localizedMessage ?: "Unexpected error while uploading profile picture to Cloudinary."
+      )
+    }
+  }
+
+  override suspend fun uploadEventImage(
+    context: Context,
+    uri: Uri,
+    eventId: String,
+    assetKind: String,
+    onProgress: (Float?) -> Unit,
+  ): ImageUploadResult {
+    val cleanEventId =
+      eventId.trim().replace(Regex("[^a-zA-Z0-9_\\-]"), "_").take(64).ifBlank { "event" }
+    val cleanKind = if (assetKind.equals("logo", ignoreCase = true)) "logo" else "banner"
+    val resolver = context.contentResolver
+    val mimeType = resolveImageMimeType(resolver, uri)
+      ?: return ImageUploadResult.Error("Please choose a valid JPEG, PNG, WebP, or HEIC image.")
+    val sizeBytes = resolveAssetLength(resolver, uri)
+    if (sizeBytes != null && sizeBytes <= 0L) {
+      return ImageUploadResult.Error("The selected event image file is empty.")
+    }
+    if (sizeBytes != null && sizeBytes > MAX_IMAGE_SIZE_BYTES) {
+      return ImageUploadResult.Error("Event image must be 10 MB or smaller.")
+    }
+
+    val mediaType = mimeType.toMediaTypeOrNull() ?: "image/jpeg".toMediaType()
+    val ext =
+      when (mimeType.lowercase()) {
+        "image/png" -> "png"
+        "image/webp" -> "webp"
+        "image/heic" -> "heic"
+        "image/heif" -> "heif"
+        else -> MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType)?.takeIf { it.isNotBlank() } ?: "jpg"
+      }
+    val fileBody =
+      UriStreamingRequestBody(
+        contentResolver = resolver,
+        uri = uri,
+        mediaType = mediaType,
+        knownSizeBytes = sizeBytes,
+        maxAllowedBytes = MAX_IMAGE_SIZE_BYTES,
+        onProgress = onProgress,
+      )
+    val multipartBody =
+      MultipartBody.Builder()
+        .setType(MultipartBody.FORM)
+        .addFormDataPart("upload_preset", CLOUDINARY_EVENT_PRESET)
+        .addFormDataPart("folder", CLOUDINARY_EVENT_FOLDER)
+        .addFormDataPart("file", "vynoza_${cleanEventId}_${cleanKind}.$ext", fileBody)
+        .build()
+    val request =
+      Request.Builder()
+        .url(imageUploadEndpoint)
+        .post(multipartBody)
+        .build()
+
+    return try {
+      onProgress(if (sizeBytes != null && sizeBytes > 0L) 0f else null)
+      when (
+        val result =
+          executeCall(
+            request = request,
+            isAuthenticatedUpload = false,
+            expectedPreset = CLOUDINARY_EVENT_PRESET,
+          )
+      ) {
+        is VideoUploadResult.Success -> {
+          val expectedPrefix = "https://res.cloudinary.com/$CLOUDINARY_CLOUD_NAME/image/upload/"
+          val hasEventsFolder = result.secureUrl.contains("/$CLOUDINARY_EVENT_FOLDER/")
+          if (!result.secureUrl.startsWith(expectedPrefix) || !hasEventsFolder) {
+            ImageUploadResult.Error(
+              "Upload succeeded outside '$CLOUDINARY_EVENT_FOLDER' on cloud '$CLOUDINARY_CLOUD_NAME'. Check preset '$CLOUDINARY_EVENT_PRESET'."
+            )
+          } else {
+            ImageUploadResult.Success(result.secureUrl, result.publicId)
+          }
+        }
+        is VideoUploadResult.Error -> {
+          val lowerMsg = result.message.lowercase()
+          val isPresetIssue =
+            lowerMsg.contains("upload preset not found") ||
+              lowerMsg.contains("whitelisted") ||
+              lowerMsg.contains("unsigned") ||
+              lowerMsg.contains(CLOUDINARY_EVENT_PRESET)
+          val msg =
+            if (isPresetIssue) {
+              "Cloudinary upload failed: Create an Unsigned Image preset named '$CLOUDINARY_EVENT_PRESET' targeting folder '$CLOUDINARY_EVENT_FOLDER' in cloud '$CLOUDINARY_CLOUD_NAME'."
+            } else {
+              result.message
+            }
+          ImageUploadResult.Error(msg)
+        }
+      }
+    } catch (e: CancellationException) {
+      throw e
+    } catch (e: UnknownHostException) {
+      ImageUploadResult.Error("No internet connection. Reconnect and try uploading again.")
+    } catch (e: SocketTimeoutException) {
+      ImageUploadResult.Error("Event image upload timed out. Please try again.")
+    } catch (e: IOException) {
+      ImageUploadResult.Error(
+        e.message?.takeIf { it.isNotBlank() } ?: "Network error while uploading event image."
+      )
+    } catch (e: Exception) {
+      ImageUploadResult.Error(
+        e.localizedMessage ?: "Unexpected error while uploading event image to Cloudinary."
       )
     }
   }
@@ -931,6 +1045,8 @@ class CloudinaryMediaStorageService(
     const val CLOUDINARY_UPLOAD_FOLDER = "vynoza/videos"
     const val CLOUDINARY_AVATAR_PRESET = "vynoza_avatars"
     const val CLOUDINARY_AVATAR_FOLDER = "vynoza/avatars"
+    const val CLOUDINARY_EVENT_PRESET = "vynoza_events"
+    const val CLOUDINARY_EVENT_FOLDER = "vynoza/events"
     const val CLOUDINARY_MUSIC_FOLDER = "vynoza/music"
     const val CLOUDINARY_VIDEO_UPLOAD_ENDPOINT =
       "https://api.cloudinary.com/v1_1/$CLOUDINARY_CLOUD_NAME/video/upload"

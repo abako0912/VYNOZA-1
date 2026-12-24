@@ -56,6 +56,9 @@ data class VynozaAppPreferences(
   val onboardingCompleted: Boolean = false,
   val selectedInterests: List<String> = emptyList(),
   val interestsSynced: Boolean = false,
+  val cachedEventsJson: String = "",
+  val dismissedEventKey: String = "",
+  val lastAppliedLauncherIconKey: String = "default",
 )
 
 data class PendingFcmTokenRemoval(
@@ -158,6 +161,9 @@ interface VynozaPreferencesSource {
   suspend fun setVideoCacheLimitMb(limitMb: Int) {}
   suspend fun markVideoNotInterested(videoId: String) {}
   suspend fun unmarkVideoNotInterested(videoId: String) {}
+  suspend fun setCachedEventsJson(json: String) {}
+  suspend fun setDismissedEventKey(key: String) {}
+  suspend fun setLastAppliedLauncherIconKey(key: String) {}
 
   companion object {
     const val DEFAULT_INSTALLATION_ID = "inst_default"
@@ -278,6 +284,9 @@ class DataStoreVynozaPreferences(
         } else {
           false
         },
+      cachedEventsJson = prefs[KEY_CACHED_EVENTS_JSON].orEmpty(),
+      dismissedEventKey = prefs[KEY_DISMISSED_EVENT_KEY].orEmpty(),
+      lastAppliedLauncherIconKey = prefs[KEY_LAST_LAUNCHER_ICON_KEY].orEmpty().ifBlank { "default" },
     )
   }
 
@@ -619,6 +628,24 @@ class DataStoreVynozaPreferences(
     }
   }
 
+  override suspend fun setCachedEventsJson(json: String) {
+    dataStore.edit { prefs ->
+      prefs[KEY_CACHED_EVENTS_JSON] = json
+    }
+  }
+
+  override suspend fun setDismissedEventKey(key: String) {
+    dataStore.edit { prefs ->
+      prefs[KEY_DISMISSED_EVENT_KEY] = key.trim()
+    }
+  }
+
+  override suspend fun setLastAppliedLauncherIconKey(key: String) {
+    dataStore.edit { prefs ->
+      prefs[KEY_LAST_LAUNCHER_ICON_KEY] = key.trim().ifBlank { "default" }
+    }
+  }
+
   private fun encodeInterests(interests: List<String>): String {
     val array = JSONArray()
     interests.forEach { array.put(it) }
@@ -745,6 +772,9 @@ class DataStoreVynozaPreferences(
     val KEY_IS_GUEST_MODE = booleanPreferencesKey("is_guest_mode")
     val KEY_ONBOARDING_COMPLETED = booleanPreferencesKey("onboarding_completed")
     val KEY_SELECTED_INTERESTS_JSON = stringPreferencesKey("selected_interests_json")
+    val KEY_CACHED_EVENTS_JSON = stringPreferencesKey("cached_events_json")
+    val KEY_DISMISSED_EVENT_KEY = stringPreferencesKey("dismissed_event_key")
+    val KEY_LAST_LAUNCHER_ICON_KEY = stringPreferencesKey("last_applied_launcher_icon_key")
   }
 }
 
@@ -1066,5 +1096,17 @@ class InMemoryVynozaPreferences(
       state.value.copy(
         notInterestedVideoIds = state.value.notInterestedVideoIds - cleanId
       )
+  }
+
+  override suspend fun setCachedEventsJson(json: String) {
+    state.value = state.value.copy(cachedEventsJson = json)
+  }
+
+  override suspend fun setDismissedEventKey(key: String) {
+    state.value = state.value.copy(dismissedEventKey = key.trim())
+  }
+
+  override suspend fun setLastAppliedLauncherIconKey(key: String) {
+    state.value = state.value.copy(lastAppliedLauncherIconKey = key.trim().ifBlank { "default" })
   }
 }
