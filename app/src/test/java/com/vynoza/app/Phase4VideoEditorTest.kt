@@ -543,6 +543,7 @@ class Phase4VideoEditorTest {
 
       try {
         var uploadedClipName: String? = null
+        var uploadedVisibility: String? = null
         var publishedCaption: String? = null
         var publishedVisibility: String? = null
         var publishedUrl: String? = null
@@ -561,11 +562,40 @@ class Phase4VideoEditorTest {
               onProgress: (Float?) -> Unit,
             ): VideoUploadResult {
               uploadedClipName = clip.displayName
+              uploadedVisibility = "public"
               onProgress(0.75f)
               return VideoUploadResult.Success(
                 secureUrl = "https://res.cloudinary.com/idkq3e9l/video/upload/v99/mixed.mp4",
                 publicId = "mixed_99",
+                deliveryType = "upload",
               )
+            }
+
+            override suspend fun uploadVideo(
+              context: Context,
+              clip: LocalVideoClip,
+              visibility: String,
+              workerBaseUrl: String,
+              firebaseIdToken: String?,
+              installationId: String?,
+              onProgress: (Float?) -> Unit,
+            ): VideoUploadResult {
+              uploadedClipName = clip.displayName
+              uploadedVisibility = visibility
+              onProgress(0.75f)
+              return if (visibility == "followers" || visibility == "private") {
+                VideoUploadResult.Success(
+                  secureUrl = "",
+                  publicId = "vynoza/videos/mixed_99",
+                  deliveryType = "authenticated",
+                )
+              } else {
+                VideoUploadResult.Success(
+                  secureUrl = "https://res.cloudinary.com/idkq3e9l/video/upload/v99/mixed.mp4",
+                  publicId = "mixed_99",
+                  deliveryType = "upload",
+                )
+              }
             }
           }
 
@@ -644,7 +674,7 @@ class Phase4VideoEditorTest {
         editorVm.updateOriginalAudioVolume(0.5f)
         assertTrue(editorVm.uiState.value.exportState is VideoEditorExportState.Idle)
 
-        // Publish automatically runs export + Cloudinary upload + Firestore post save
+        // Publish automatically runs export + authenticated Cloudinary upload + Firestore post save
         editorVm.publishToVynoza(context)
         awaitMainCondition {
           createVm.uiState.value.publishState is PublishPostState.Success ||
@@ -654,9 +684,10 @@ class Phase4VideoEditorTest {
         val pubState = createVm.uiState.value.publishState
         assertTrue("Expected PublishPostState.Success, got $pubState", pubState is PublishPostState.Success)
         assertNotNull(uploadedClipName)
+        assertEquals("private", uploadedVisibility)
         assertEquals("Night studio session @audius #vynoza", publishedCaption)
         assertEquals("private", publishedVisibility)
-        assertEquals("https://res.cloudinary.com/idkq3e9l/video/upload/v99/mixed.mp4", publishedUrl)
+        assertEquals("", publishedUrl)
       } finally {
         scope.cancel()
         sourceVideo.delete()
