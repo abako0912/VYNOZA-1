@@ -1,0 +1,92 @@
+{
+  "project_info": {
+    "project_number": "793715939776",
+    "project_id": "gen-lang-client-0304923032",
+    "storage_bucket": "gen-lang-client-0304923032.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:793715939776:android:42e05cd16f7d02bbaa5025",
+        "android_client_info": {
+          "package_name": "com.aistudio.vynoza.qrmxkp"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "793715939776-or60sgrln4l0ob1m4v0d3qq012jb16qs.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.aistudio.vynoza.qrmxkp",
+            "certificate_hash": "04c2fe6e23cd6c9ecf04c6e9160384dcfd6f2fb8"
+          }
+        },
+        {
+          "client_id": "793715939776-3kfdauq1bi1kdqio4eucn20h701md1j3.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCwwRVEDorW_UnpBWnhXiz0G1PTip77jdg"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "793715939776-3kfdauq1bi1kdqio4eucn20h701md1j3.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    },
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:793715939776:android:217cf65f129f9b9eaa5025",
+        "android_client_info": {
+          "package_name": "com.vynoza.app"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "793715939776-8bgs1pphk5qs1jsev4c5u9r7ievedvus.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.vynoza.app",
+            "certificate_hash": "59131e64d2bc7a477afe25a25d2c9cfad691311b"
+          }
+        },
+        {
+          "client_id": "793715939776-8bhtermr30nlarptfoq1nvc6g9j019b7.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.vynoza.app",
+            "certificate_hash": "04c2fe6e23cd6c9ecf04c6e9160384dcfd6f2fb8"
+          }
+        },
+        {
+          "client_id": "793715939776-3kfdauq1bi1kdqio4eucn20h701md1j3.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCwwRVEDorW_UnpBWnhXiz0G1PTip77jdg"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "793715939776-3kfdauq1bi1kdqio4eucn20h701md1j3.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
