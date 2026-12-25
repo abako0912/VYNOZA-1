@@ -84,7 +84,16 @@ interface MediaStorageService {
     firebaseIdToken: String?,
     installationId: String?,
     onProgress: (Float?) -> Unit,
-  ): VideoUploadResult = uploadVideo(context, clip, onProgress)
+  ): VideoUploadResult {
+    val cleanVisibility = visibility.trim().lowercase()
+    return if (cleanVisibility == "public") {
+      uploadVideo(context, clip, onProgress)
+    } else {
+      VideoUploadResult.Error(
+        "Protected video upload requires an authenticated media storage implementation."
+      )
+    }
+  }
 
   suspend fun resolveProtectedPlaybackMedia(
     workerBaseUrl: String,
@@ -254,6 +263,11 @@ class CloudinaryMediaStorageService(
     val valid = validation as ClipValidationResult.Valid
 
     val cleanVisibility = visibility.trim().lowercase()
+    if (cleanVisibility != "public" && cleanVisibility != "followers" && cleanVisibility != "private") {
+      return VideoUploadResult.Error(
+        "Unsupported video visibility '$cleanVisibility'. Choose public, followers, or private."
+      )
+    }
     val requiresProtectedUpload = cleanVisibility == "followers" || cleanVisibility == "private"
     val signedParams =
       if (requiresProtectedUpload) {
@@ -262,7 +276,12 @@ class CloudinaryMediaStorageService(
           firebaseIdToken = firebaseIdToken.orEmpty(),
           visibility = cleanVisibility,
           installationId = installationId,
-        )
+        ).getOrElse { err ->
+          return VideoUploadResult.Error(
+            err.message?.takeIf { it.isNotBlank() }
+              ?: "Protected video upload failed: unable to obtain authenticated upload credentials."
+          )
+        }
       } else {
         null
       }
@@ -279,17 +298,33 @@ class CloudinaryMediaStorageService(
         onProgress = onProgress,
       )
 
-    val isAuthenticatedUpload = signedParams?.signed == true
     val request =
-      if (isAuthenticatedUpload && signedParams != null) {
+      if (requiresProtectedUpload) {
+        val params =
+          signedParams
+            ?: return VideoUploadResult.Error(
+              "Protected video upload aborted: authenticated upload credentials are missing."
+            )
+        if (!params.signed ||
+          params.deliveryType != "authenticated" ||
+          params.uploadType != "authenticated" ||
+          params.apiKey.isBlank() ||
+          params.timestamp.isBlank() ||
+          params.signature.isBlank() ||
+          params.folder.isBlank()
+        ) {
+          return VideoUploadResult.Error(
+            "Protected video upload aborted: upload credentials are not authenticated."
+          )
+        }
         buildSignedAuthenticatedUploadRequest(
           fileName = safeFileName,
           fileBody = streamingBody,
-          apiKey = signedParams.apiKey,
-          timestamp = signedParams.timestamp,
-          signature = signedParams.signature,
-          folder = signedParams.folder,
-          uploadType = signedParams.uploadType,
+          apiKey = params.apiKey,
+          timestamp = params.timestamp,
+          signature = params.signature,
+          folder = params.folder,
+          uploadType = params.uploadType,
         )
       } else {
         buildUnsignedUploadRequest(fileName = safeFileName, fileBody = streamingBody)
@@ -297,7 +332,19 @@ class CloudinaryMediaStorageService(
 
     return try {
       onProgress(if (valid.sizeBytes != null && valid.sizeBytes > 0L) 0f else null)
-      executeCall(request, isAuthenticatedUpload = isAuthenticatedUpload)
+      val result = executeCall(request, isAuthenticatedUpload = requiresProtectedUpload)
+      // Final security guard before returning upload success for protected videos.
+      if (requiresProtectedUpload && result is VideoUploadResult.Success) {
+        if (result.deliveryType != "authenticated" ||
+          result.secureUrl.isNotBlank() ||
+          result.publicId.isBlank()
+        ) {
+          return VideoUploadResult.Error(
+            "Protected video upload rejected: authenticated delivery was not confirmed."
+          )
+        }
+      }
+      result
     } catch (e: CancellationException) {
       throw e
     } catch (e: UnknownHostException) {
@@ -569,6 +616,7 @@ class CloudinaryMediaStorageService(
     val timestamp: String,
     val signature: String,
     val folder: String,
+    val deliveryType: String,
     val uploadType: String,
   )
 
@@ -577,10 +625,16 @@ class CloudinaryMediaStorageService(
     firebaseIdToken: String,
     visibility: String,
     installationId: String?,
-  ): SignedUploadParams? {
-    val cleanBase = PushDispatchClient.resolveConfiguredWorkerUrl(workerBaseUrl)?.removeSuffix("/notify")
-      ?: return null
-    if (firebaseIdToken.isBlank()) return null
+  ): Result<SignedUploadParams> {
+    val cleanBase = PushDispatchClient.resolveConfiguredWorkerUrl(workerBaseUrl)?.removeSuffix("/notify")?.trimEnd('/')
+      ?: return Result.failure(
+        IllegalStateException("Protected video uploads require a configured VYNOZA Worker URL.")
+      )
+    if (firebaseIdToken.isBlank()) {
+      return Result.failure(
+        IllegalStateException("Sign in again to authorize protected video uploads.")
+      )
+    }
 
     val bodyJson = JSONObject().apply { put("visibility", visibility) }
     val requestBuilder =
@@ -600,36 +654,111 @@ class CloudinaryMediaStorageService(
       call.enqueue(
         object : Callback {
           override fun onFailure(call: Call, e: IOException) {
-            if (continuation.isActive) continuation.resume(null)
+            if (continuation.isActive) {
+              continuation.resume(
+                Result.failure(
+                  IOException(
+                    "Unable to reach the upload authorization server. Please check your connection and try again.",
+                    e,
+                  )
+                )
+              )
+            }
           }
 
           override fun onResponse(call: Call, response: Response) {
             response.use { res ->
-              val bodyText = runCatching { res.body?.string().orEmpty() }.getOrDefault("")
+              val bodyText =
+                try {
+                  res.body?.string().orEmpty()
+                } catch (e: IOException) {
+                  if (continuation.isActive) {
+                    continuation.resume(
+                      Result.failure(
+                        IOException("Failed to read upload authorization server response.", e)
+                      )
+                    )
+                  }
+                  return
+                }
               if (!continuation.isActive) return
-              if (!res.isSuccessful || bodyText.isBlank()) {
-                continuation.resume(null)
+              if (!res.isSuccessful) {
+                val serverError =
+                  runCatching {
+                    JSONObject(bodyText).optString("error", "").trim().takeIf { it.isNotBlank() }
+                  }.getOrNull()
+                val message =
+                  when {
+                    res.code == 401 || res.code == 403 ->
+                      serverError ?: "Upload authorization denied (${res.code}). Please sign in again."
+                    res.code == 503 ->
+                      serverError ?: "Protected video upload signing is temporarily unavailable (503)."
+                    else ->
+                      serverError ?: "Protected upload authorization failed (HTTP ${res.code})."
+                  }
+                continuation.resume(Result.failure(IOException(message)))
+                return
+              }
+              if (bodyText.isBlank()) {
+                continuation.resume(
+                  Result.failure(IOException("Upload authorization server returned an empty response."))
+                )
                 return
               }
               val parsed =
-                runCatching {
+                try {
                   val json = JSONObject(bodyText)
-                  if (!json.optBoolean("signed", false)) return@runCatching null
-                  val apiKey = json.optString("apiKey", "").trim()
-                  val timestamp = json.optString("timestamp", "").trim()
-                  val signature = json.optString("signature", "").trim()
-                  val folder = json.optString("folder", CLOUDINARY_UPLOAD_FOLDER).trim()
-                  val uploadType = json.optString("uploadType", "authenticated").trim()
-                  if (apiKey.isBlank() || timestamp.isBlank() || signature.isBlank()) return@runCatching null
-                  SignedUploadParams(
-                    signed = true,
-                    apiKey = apiKey,
-                    timestamp = timestamp,
-                    signature = signature,
-                    folder = folder,
-                    uploadType = uploadType,
+                  if (json.opt("signed") != true) {
+                    Result.failure(
+                      IllegalStateException(
+                        "Protected video upload rejected: authorization server returned an unsigned response."
+                      )
+                    )
+                  } else {
+                    val apiKey = json.optString("apiKey", "").trim()
+                    val timestamp = json.optString("timestamp", "").trim()
+                    val signature = json.optString("signature", "").trim()
+                    val folder = json.optString("folder", "").trim()
+                    val deliveryType = json.optString("deliveryType", "").trim().lowercase()
+                    val uploadType = json.optString("uploadType", "").trim().lowercase()
+                    when {
+                      deliveryType != "authenticated" || uploadType != "authenticated" ->
+                        Result.failure(
+                          IllegalStateException(
+                            "Protected video upload rejected: invalid delivery or upload type from authorization server."
+                          )
+                        )
+                      apiKey.isBlank() || timestamp.isBlank() || signature.isBlank() || folder.isBlank() ->
+                        Result.failure(
+                          IllegalStateException(
+                            "Protected video upload rejected: incomplete authenticated upload credentials."
+                          )
+                        )
+                      !timestamp.all { it.isDigit() } ->
+                        Result.failure(
+                          IllegalStateException(
+                            "Protected video upload rejected: invalid upload signature timestamp."
+                          )
+                        )
+                      else ->
+                        Result.success(
+                          SignedUploadParams(
+                            signed = true,
+                            apiKey = apiKey,
+                            timestamp = timestamp,
+                            signature = signature,
+                            folder = folder,
+                            deliveryType = deliveryType,
+                            uploadType = uploadType,
+                          )
+                        )
+                    }
+                  }
+                } catch (e: Exception) {
+                  Result.failure(
+                    IOException("Upload authorization server returned invalid JSON.", e)
                   )
-                }.getOrNull()
+                }
               continuation.resume(parsed)
             }
           }
@@ -816,6 +945,12 @@ class CloudinaryMediaStorageService(
     folder: String = CLOUDINARY_UPLOAD_FOLDER,
     uploadType: String = "authenticated",
   ): Request {
+    require(uploadType == "authenticated") {
+      "Protected video uploads require uploadType='authenticated'."
+    }
+    require(apiKey.isNotBlank() && timestamp.isNotBlank() && signature.isNotBlank() && folder.isNotBlank()) {
+      "Protected video uploads require complete signed upload credentials."
+    }
     val multipartBody =
       MultipartBody.Builder()
         .setType(MultipartBody.FORM)
@@ -1105,6 +1240,20 @@ class CloudinaryMediaStorageService(
           )
         }
         if (isAuthenticatedUpload) {
+          val returnedType = json.optString("type", "").trim().lowercase()
+          if (returnedType.isNotEmpty() && returnedType != "authenticated") {
+            return VideoUploadResult.Error(
+              "Cloudinary returned unexpected delivery type '$returnedType' for a protected video."
+            )
+          }
+          if (secureUrl.isNotEmpty() &&
+            (secureUrl.contains("/video/upload/", ignoreCase = true) ||
+              secureUrl.contains("/image/upload/", ignoreCase = true))
+          ) {
+            return VideoUploadResult.Error(
+              "Cloudinary returned a public delivery URL for a protected video."
+            )
+          }
           return VideoUploadResult.Success(
             secureUrl = "",
             publicId = publicId,

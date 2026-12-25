@@ -220,9 +220,13 @@ class CreateViewModel private constructor(
     viewModelScope.launch {
       try {
         val clipKey = clip.uri.toString()
+        val requiresProtectedDelivery =
+          snapshot.visibility == "followers" || snapshot.visibility == "private"
         val cached =
           uploadedClipCache?.takeIf {
             it.clipUri == clipKey &&
+              (!requiresProtectedDelivery ||
+                (it.deliveryType == "authenticated" && it.secureUrl.isBlank())) &&
               (it.visibility == snapshot.visibility ||
                 (it.visibility != "public" && snapshot.visibility != "public" && it.deliveryType == "authenticated"))
           }
@@ -255,6 +259,19 @@ class CreateViewModel private constructor(
                 }
             ) {
               is VideoUploadResult.Success -> {
+                if (requiresProtectedDelivery &&
+                  (uploadResult.deliveryType != "authenticated" || uploadResult.secureUrl.isNotBlank())
+                ) {
+                  _uiState.update {
+                    it.copy(
+                      publishState =
+                        PublishPostState.Error(
+                          "Protected video upload rejected: authenticated delivery was not confirmed."
+                        )
+                    )
+                  }
+                  return@launch
+                }
                 uploadedClipCache =
                   UploadedClipCache(
                     clipUri = clipKey,
@@ -273,6 +290,18 @@ class CreateViewModel private constructor(
               }
             }
           }
+
+        if (requiresProtectedDelivery && (deliveryType != "authenticated" || secureUrl.isNotBlank())) {
+          _uiState.update {
+            it.copy(
+              publishState =
+                PublishPostState.Error(
+                  "Protected video cannot be published without authenticated media delivery."
+                )
+            )
+          }
+          return@launch
+        }
 
         _uiState.update { it.copy(publishState = PublishPostState.SavingPost) }
         val saveResult =

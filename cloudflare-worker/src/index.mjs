@@ -1818,12 +1818,20 @@ async function handleMediaUploadSignature(request, env, projectId, databaseId, a
   const { cloudName, apiKey, apiSecret, configured: cloudinaryConfigured } = resolveCloudinaryConfig(env);
   const requiresProtectedDelivery = visibility === "followers" || visibility === "private";
 
-  if (!requiresProtectedDelivery || !cloudinaryConfigured) {
+  if (!requiresProtectedDelivery) {
     return jsonResponse(200, {
       signed: false,
       cloudName,
       deliveryType: "upload",
-      reason: requiresProtectedDelivery ? "cloudinary_credentials_not_configured" : "public_visibility",
+      reason: "public_visibility",
+    });
+  }
+
+  if (!cloudinaryConfigured) {
+    return jsonResponse(503, {
+      error: "Protected media upload signing credentials are not configured on the Worker.",
+      code: "cloudinary_credentials_not_configured",
+      signed: false,
     });
   }
 
@@ -1838,6 +1846,13 @@ async function handleMediaUploadSignature(request, env, projectId, databaseId, a
     },
     apiSecret
   );
+  if (!apiKey || !timestamp || !signature) {
+    return jsonResponse(503, {
+      error: "Protected media upload signing failed to produce valid credentials.",
+      code: "cloudinary_signing_failed",
+      signed: false,
+    });
+  }
 
   return jsonResponse(200, {
     signed: true,

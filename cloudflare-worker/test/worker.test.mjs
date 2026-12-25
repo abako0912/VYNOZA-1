@@ -6916,6 +6916,112 @@ test("Admin Template Manager endpoints enforce owner-only access, Cloudinary sig
   assert.equal(savedTemplates.size, 0);
 });
 
+test("Worker /media/upload-signature fails closed with HTTP 503 for protected videos when Cloudinary credentials are missing", async () => {
+  resetWorkerCachesForTest();
+  const fixtures = await generateRsaTestFixtures();
+  const db = createInMemoryD1();
+  const nowMs = 1_700_500_000_000;
+  const nowSec = Math.floor(nowMs / 1000);
+  const activeAuthSec = nowSec - 10;
+
+  const mockFetch = async (url) => {
+    const target = String(url);
+    if (target.includes("securetoken@system.gserviceaccount.com")) {
+      return new Response(JSON.stringify({ keys: [fixtures.firebasePublicJwk] }), { status: 200 });
+    }
+    if (target === "https://oauth2.googleapis.com/token") {
+      return new Response(JSON.stringify({ access_token: "sa_token_upload_sec", expires_in: 3600 }), { status: 200 });
+    }
+    if (target.endsWith("/documents/users/alice/sessions/inst_alice_sec")) {
+      return new Response(
+        JSON.stringify({
+          fields: {
+            installationId: { stringValue: "inst_alice_sec" },
+            userId: { stringValue: "alice" },
+            revoked: { booleanValue: false },
+            expiresAt: { timestampValue: new Date(nowMs + 86_400_000).toISOString() },
+            authTimeSec: { integerValue: String(activeAuthSec) },
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response("Not found", { status: 404 });
+  };
+
+  const aliceJwt = await signFirebaseJwt(fixtures.firebasePrivateKey, "alice", nowSec, 3600, activeAuthSec);
+  const baseEnv = {
+    FIREBASE_PROJECT_ID: PROJECT_ID,
+    FIRESTORE_DATABASE_ID: DATABASE_ID,
+    FIREBASE_SERVICE_ACCOUNT_EMAIL: "worker@test.iam.gserviceaccount.com",
+    FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY: fixtures.saPem,
+    CLOUDINARY_CLOUD_NAME: "idkq3e9l",
+    DB: db,
+  };
+
+  const postSig = (env, visibility) =>
+    handleRequest(
+      new Request("https://worker.test/media/upload-signature", {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${aliceJwt}`,
+          "x-vynoza-installation-id": "inst_alice_sec",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ visibility }),
+      }),
+      env,
+      { fetchImpl: mockFetch, nowMs: () => nowMs }
+    );
+
+  // 1. Missing and whitespace-only credentials return HTTP 503 for private and followers
+  for (const creds of [
+    {},
+    { CLOUDINARY_API_KEY: "   ", CLOUDINARY_API_SECRET: "secret_only" },
+    { CLOUDINARY_API_KEY: "key_only", CLOUDINARY_API_SECRET: "\n  " },
+  ]) {
+    for (const visibility of ["private", "followers"]) {
+      const res = await postSig({ ...baseEnv, ...creds }, visibility);
+      assert.equal(res.status, 503);
+      const body = await res.json();
+      assert.equal(body.signed, false);
+      assert.equal(body.code, "cloudinary_credentials_not_configured");
+      assert.equal(body.deliveryType, undefined);
+      assert.equal(JSON.stringify(body).includes("secret_only"), false);
+    }
+  }
+
+  // 2. Public visibility still returns HTTP 200 unsigned response even without Cloudinary signing secrets
+  const publicRes = await postSig(baseEnv, "public");
+  assert.equal(publicRes.status, 200);
+  const publicBody = await publicRes.json();
+  assert.equal(publicBody.signed, false);
+  assert.equal(publicBody.deliveryType, "upload");
+  assert.equal(publicBody.reason, "public_visibility");
+
+  // 3. Configured credentials return signed authenticated upload parameters for private and followers
+  const configuredEnv = {
+    ...baseEnv,
+    CLOUDINARY_API_KEY: "test_cloud_key_123",
+    CLOUDINARY_API_SECRET: "test_cloud_secret_never_leak",
+  };
+  for (const visibility of ["private", "followers"]) {
+    const res = await postSig(configuredEnv, visibility);
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.signed, true);
+    assert.equal(body.deliveryType, "authenticated");
+    assert.equal(body.uploadType, "authenticated");
+    assert.equal(body.folder, "vynoza/videos");
+    assert.equal(body.apiKey, "test_cloud_key_123");
+    assert.equal(typeof body.timestamp, "string");
+    assert.equal(typeof body.signature, "string");
+    assert.ok(body.signature.length > 0);
+    assert.equal(JSON.stringify(body).includes("test_cloud_secret_never_leak"), false);
+  }
+});
+
+
 
 
 

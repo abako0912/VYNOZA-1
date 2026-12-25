@@ -22,8 +22,12 @@ debug.keystore.base64
 *.keystore
 *.keystore.base64
 *.jks
+*.jks.base64
+*.b64
+*.key
 *.p12
 *.pem
+/google-services (1).json
 key.properties
 signing.properties
 .build-outputs/
