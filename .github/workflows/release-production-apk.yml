@@ -1,0 +1,502 @@
+name: Build Release VYNOZA APK (Manual Verification Only)
+
+# Stage 1 production release-signing workflow (security-hardened).
+# - Manual dispatch only; does NOT publish a GitHub Release, tag, APKPure, or Uptodown upload.
+# - Uses read-only permissions and persist-credentials: false so nothing can push, tag, or deploy.
+# - Keeps the existing debug workflow (.github/workflows/release-apk.yml) unchanged.
+# - Builds an unsigned release APK via an ephemeral AGP 9.1.1 finalizeDsl init script (zero
+#   keystore/passwords passed to Gradle CLI or Gradle caches), aligns to 16 KB boundaries, signs
+#   directly with apksigner using env: password variables (v1 + v2 + v3), and pins the certificate
+#   against mandatory VYNOZA_RELEASE_EXPECTED_SHA256.
+on:
+  workflow_dispatch:
+    inputs:
+      run_tests:
+        description: "Run Android unit & Robolectric tests before building release APK"
+        type: boolean
+        required: false
+        default: true
+      release_notes:
+        description: "Release notes to record inside the artifact vynoza-update.json metadata"
+        required: false
+        default: "VYNOZA production release candidate build."
+
+permissions:
+  contents: read
+
+jobs:
+  build-release-apk:
+    name: Build & Verify Signed Release APK (No Publish)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Verify required GitHub secrets are configured
+        env:
+          KEYSTORE_B64: ${{ secrets.VYNOZA_RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.VYNOZA_RELEASE_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.VYNOZA_RELEASE_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.VYNOZA_RELEASE_KEY_PASSWORD }}
+          EXPECTED_SHA256_RAW: ${{ secrets.VYNOZA_RELEASE_EXPECTED_SHA256 }}
+          GOOGLE_SERVICES_RAW: ${{ secrets.VYNOZA_GOOGLE_SERVICES_JSON }}
+          AUDIUS_API_KEY_SECRET: ${{ secrets.AUDIUS_API_KEY }}
+        run: |
+          missing=0
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::error::Missing secret VYNOZA_RELEASE_KEYSTORE_BASE64."
+            missing=1
+          fi
+          if [ -z "$STORE_PASSWORD" ]; then
+            echo "::error::Missing secret VYNOZA_RELEASE_STORE_PASSWORD."
+            missing=1
+          fi
+          if [ -z "$KEY_ALIAS" ]; then
+            echo "::error::Missing secret VYNOZA_RELEASE_KEY_ALIAS (expected: vynoza-upload)."
+            missing=1
+          elif [ "$KEY_ALIAS" != "vynoza-upload" ]; then
+            echo "::error::VYNOZA_RELEASE_KEY_ALIAS must equal exactly 'vynoza-upload'."
+            missing=1
+          fi
+          if [ -z "$KEY_PASSWORD" ]; then
+            echo "::error::Missing secret VYNOZA_RELEASE_KEY_PASSWORD."
+            missing=1
+          fi
+          if [ -z "$EXPECTED_SHA256_RAW" ]; then
+            echo "::error::Missing mandatory secret VYNOZA_RELEASE_EXPECTED_SHA256."
+            missing=1
+          else
+            NORMALIZED_SHA256=$(printf '%s' "$EXPECTED_SHA256_RAW" | tr -d ': \t\r\n' | tr '[:upper:]' '[:lower:]')
+            if ! printf '%s' "$NORMALIZED_SHA256" | grep -Eq '^[0-9a-f]{64}$'; then
+              echo "::error::VYNOZA_RELEASE_EXPECTED_SHA256 must be a valid 64-character hex SHA-256 fingerprint."
+              missing=1
+            fi
+          fi
+          if [ ! -f app/google-services.json ] && [ -z "$GOOGLE_SERVICES_RAW" ]; then
+            echo "::error::app/google-services.json is missing and secret VYNOZA_GOOGLE_SERVICES_JSON is not set."
+            missing=1
+          fi
+          if [ -z "$AUDIUS_API_KEY_SECRET" ]; then
+            echo "::error::Missing secret AUDIUS_API_KEY."
+            missing=1
+          fi
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: false
+          packages: |
+            platform-tools
+            build-tools;36.0.0
+
+      - name: Verify Android Build Tools (zipalign, apksigner, aapt2)
+        id: build_tools
+        run: |
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$SDK_DIR" ] || [ ! -d "${SDK_DIR}/build-tools" ]; then
+            echo "::error::Android SDK build-tools directory not found."
+            exit 1
+          fi
+          BT_DIR=$(ls -d "${SDK_DIR}/build-tools/"* | sort -V | tail -n1)
+          BT_MAJOR=$(basename "$BT_DIR" | cut -d. -f1)
+          if ! printf '%s' "$BT_MAJOR" | grep -Eq '^[0-9]+$' || [ "$BT_MAJOR" -lt 35 ]; then
+            echo "::error::Android Build Tools 35+ is required for 16 KB zipalign (-P 16). Found: ${BT_DIR}"
+            exit 1
+          fi
+          for tool in zipalign apksigner aapt2; do
+            if [ ! -x "${BT_DIR}/${tool}" ]; then
+              echo "::error::Required Android Build Tool missing or not executable: ${BT_DIR}/${tool}"
+              exit 1
+            fi
+          done
+          if ! "${BT_DIR}/zipalign" 2>&1 | grep -qF -- "-P <pagesize_kb>"; then
+            echo "::error::${BT_DIR}/zipalign does not support -P <pagesize_kb> for 16 KB alignment."
+            exit 1
+          fi
+          echo "Verified Android Build Tools at: ${BT_DIR}"
+          echo "dir=${BT_DIR}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Restore and validate release keystore outside repo workspace
+        id: keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.VYNOZA_RELEASE_KEYSTORE_BASE64 }}
+          VYNOZA_RELEASE_STORE_PASSWORD: ${{ secrets.VYNOZA_RELEASE_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.VYNOZA_RELEASE_KEY_ALIAS }}
+          EXPECTED_SHA256_RAW: ${{ secrets.VYNOZA_RELEASE_EXPECTED_SHA256 }}
+        run: |
+          umask 077
+          KS_PATH="${RUNNER_TEMP}/vynoza-release.jks"
+          printf '%s' "$KEYSTORE_B64" | tr -d '\r\n ' | base64 --decode > "$KS_PATH"
+          chmod 600 "$KS_PATH"
+
+          if [ ! -s "$KS_PATH" ]; then
+            echo "::error::Decoded release keystore is empty."
+            rm -f "$KS_PATH"
+            exit 1
+          fi
+
+          EXPECTED_SHA256=$(printf '%s' "$EXPECTED_SHA256_RAW" | tr -d ': \t\r\n' | tr '[:upper:]' '[:lower:]')
+          if ! printf '%s' "$EXPECTED_SHA256" | grep -Eq '^[0-9a-f]{64}$'; then
+            echo "::error::VYNOZA_RELEASE_EXPECTED_SHA256 is missing or malformed."
+            rm -f "$KS_PATH"
+            exit 1
+          fi
+
+          if [ "$KEY_ALIAS" != "vynoza-upload" ]; then
+            echo "::error::VYNOZA_RELEASE_KEY_ALIAS must equal exactly 'vynoza-upload'."
+            rm -f "$KS_PATH"
+            exit 1
+          fi
+
+          CERT_INFO=$(keytool -list -v \
+            -keystore "$KS_PATH" \
+            -storepass:env VYNOZA_RELEASE_STORE_PASSWORD \
+            -alias "$KEY_ALIAS")
+
+          CERT_DN=$(echo "$CERT_INFO" | grep -m1 -E '^\s*Owner:' | sed 's/^[[:space:]]*Owner:[[:space:]]*//')
+          CERT_SHA1=$(echo "$CERT_INFO" | grep -m1 -E '^\s*SHA1:' | awk '{print tolower($2)}' | tr -d ':')
+          CERT_SHA256=$(echo "$CERT_INFO" | grep -m1 -E '^\s*SHA256:' | awk '{print tolower($2)}' | tr -d ':')
+
+          if [ -z "$CERT_SHA1" ] || [ -z "$CERT_SHA256" ]; then
+            echo "::error::Failed to read certificate fingerprints for alias '${KEY_ALIAS}'."
+            rm -f "$KS_PATH"
+            exit 1
+          fi
+
+          DEBUG_SHA1="04c2fe6e23cd6c9ecf04c6e9160384dcfd6f2fb8"
+          DEBUG_SHA256="5150cc7de8a9658c4fb3f9e1734990dfb0168035bcff0d5ff64f91a5457e2187"
+          if [ "$CERT_SHA1" = "$DEBUG_SHA1" ] || [ "$CERT_SHA256" = "$DEBUG_SHA256" ]; then
+            echo "::error::Refusing to sign release build with the Android debug keystore."
+            rm -f "$KS_PATH"
+            exit 1
+          fi
+          if echo "$CERT_DN" | grep -qi "CN=Android Debug"; then
+            echo "::error::Refusing to sign release build with an Android Debug certificate."
+            rm -f "$KS_PATH"
+            exit 1
+          fi
+
+          if [ "$CERT_SHA256" != "$EXPECTED_SHA256" ]; then
+            echo "::error::Release keystore SHA-256 fingerprint does not match mandatory VYNOZA_RELEASE_EXPECTED_SHA256. Aborting."
+            rm -f "$KS_PATH"
+            exit 1
+          fi
+
+          echo "Validated release keystore alias: ${KEY_ALIAS}"
+          echo "Release certificate SHA-1: ${CERT_SHA1}"
+          echo "Release certificate SHA-256: ${CERT_SHA256}"
+          echo "path=${KS_PATH}" >> "$GITHUB_OUTPUT"
+          echo "cert_sha1=${CERT_SHA1}" >> "$GITHUB_OUTPUT"
+          echo "cert_sha256=${CERT_SHA256}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore and verify Firebase google-services.json
+        id: firebase_cfg
+        env:
+          GOOGLE_SERVICES_RAW: ${{ secrets.VYNOZA_GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -f app/google-services.json ]; then
+            echo "Found app/google-services.json in repository checkout; validating..."
+            echo "restored=false" >> "$GITHUB_OUTPUT"
+          else
+            python3 - <<'PY'
+          import base64, os, sys
+
+          raw = os.environ.get("GOOGLE_SERVICES_RAW", "").strip()
+          if not raw:
+              sys.exit("Missing VYNOZA_GOOGLE_SERVICES_JSON secret.")
+          if raw.startswith("{"):
+              content = raw
+          else:
+              content = base64.b64decode("".join(raw.split())).decode("utf-8")
+
+          with open("app/google-services.json", "w", encoding="utf-8") as f:
+              f.write(content)
+          PY
+            echo "restored=true" >> "$GITHUB_OUTPUT"
+          fi
+
+          # Always validate app/google-services.json whether checked in or restored from secret
+          python3 - <<'PY'
+          import json, sys
+
+          expected_project_id = "gen-lang-client-0304923032"
+          expected_package = "com.vynoza.app"
+          expected_release_sha1 = "59131e64d2bc7a477afe25a25d2c9cfad691311b"
+
+          with open("app/google-services.json", "r", encoding="utf-8") as f:
+              parsed = json.load(f)
+
+          project_id = parsed.get("project_info", {}).get("project_id")
+          clients = parsed.get("client", [])
+          vynoza_clients = [
+              c for c in clients
+              if c.get("client_info", {}).get("android_client_info", {}).get("package_name") == expected_package
+          ]
+          if project_id != expected_project_id or not vynoza_clients:
+              packages = [
+                  c.get("client_info", {}).get("android_client_info", {}).get("package_name")
+                  for c in clients
+              ]
+              sys.exit(f"Invalid app/google-services.json (project_id={project_id}, packages={packages}).")
+
+          oauth_sha1s = set()
+          for c in vynoza_clients:
+              for o in c.get("oauth_client", []):
+                  if o.get("client_type") == 1:
+                      ai = o.get("android_info", {})
+                      if ai.get("package_name") == expected_package and ai.get("certificate_hash"):
+                          oauth_sha1s.add(ai["certificate_hash"].replace(":", "").strip().lower())
+
+          if expected_release_sha1 not in oauth_sha1s:
+              sys.exit(
+                  f"Invalid app/google-services.json: missing release OAuth SHA-1 "
+                  f"{expected_release_sha1} for {expected_package}."
+              )
+
+          print(
+              "Verified app/google-services.json "
+              f"(project_id={expected_project_id}, package={expected_package}, "
+              f"release_oauth_sha1={expected_release_sha1})."
+          )
+          PY
+
+      - name: Read app version metadata
+        id: meta
+        run: |
+          VERSION_CODE=$(grep -E '^\s*versionCode\s*=' app/build.gradle.kts | head -n1 | sed -E 's/[^0-9]//g')
+          VERSION_NAME=$(grep -E '^\s*versionName\s*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+          APP_ID=$(grep -E '^\s*applicationId\s*=' app/build.gradle.kts | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+          if [ -z "$VERSION_CODE" ] || [ -z "$VERSION_NAME" ] || [ -z "$APP_ID" ]; then
+            echo "::error::Failed to parse applicationId, versionCode, or versionName from app/build.gradle.kts"
+            exit 1
+          fi
+          if [ "$APP_ID" != "com.vynoza.app" ]; then
+            echo "::error::Unexpected applicationId: ${APP_ID} (expected com.vynoza.app)"
+            exit 1
+          fi
+          echo "app_id=${APP_ID}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Configure build environment variables
+        env:
+          AUDIUS_API_KEY_SECRET: ${{ secrets.AUDIUS_API_KEY }}
+          PUSH_WORKER_URL_SECRET: ${{ secrets.VYNOZA_PUSH_WORKER_URL }}
+        run: |
+          umask 077
+          CLEAN_KEY=$(printf '%s' "$AUDIUS_API_KEY_SECRET" | tr -d '\r\n ')
+          if [ -z "$CLEAN_KEY" ]; then
+            echo "::error::AUDIUS_API_KEY secret is empty after trimming whitespace."
+            exit 1
+          fi
+          printf 'AUDIUS_API_KEY=%s\n' "$CLEAN_KEY" > .env
+          CLEAN_WORKER_URL=$(printf '%s' "$PUSH_WORKER_URL_SECRET" | tr -d '\r\n ')
+          if [ -n "$CLEAN_WORKER_URL" ]; then
+            printf 'VYNOZA_PUSH_WORKER_URL=%s\n' "$CLEAN_WORKER_URL" >> .env
+          fi
+
+      - name: Make Gradle wrapper executable
+        run: chmod +x gradlew
+
+      - name: Run unit tests
+        if: ${{ inputs.run_tests != false }}
+        run: ./gradlew :app:testDebugUnitTest --no-daemon
+
+      - name: Build unsigned release APK (no signing credentials exposed to Gradle)
+        run: |
+          umask 077
+          INIT_SCRIPT="${RUNNER_TEMP}/vynoza-unsigned-release.init.gradle"
+          cat > "$INIT_SCRIPT" <<'GRADLE'
+          allprojects { proj ->
+            proj.plugins.withId("com.android.application") {
+              def androidComponents = proj.extensions.getByName("androidComponents")
+              androidComponents.finalizeDsl { dsl ->
+                def releaseType = dsl.buildTypes.findByName("release")
+                if (releaseType != null) {
+                  releaseType.signingConfig = null
+                }
+              }
+            }
+          }
+          GRADLE
+          chmod 600 "$INIT_SCRIPT"
+          ./gradlew :app:assembleRelease --no-daemon -I "$INIT_SCRIPT"
+          rm -f "$INIT_SCRIPT"
+
+      - name: Align, sign with apksigner (env passwords only), and verify APK
+        id: pkg
+        env:
+          BUILD_TOOLS_DIR: ${{ steps.build_tools.outputs.dir }}
+          KS_PATH: ${{ steps.keystore.outputs.path }}
+          VYNOZA_RELEASE_STORE_PASSWORD: ${{ secrets.VYNOZA_RELEASE_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.VYNOZA_RELEASE_KEY_ALIAS }}
+          VYNOZA_RELEASE_KEY_PASSWORD: ${{ secrets.VYNOZA_RELEASE_KEY_PASSWORD }}
+          EXPECTED_SHA256_RAW: ${{ secrets.VYNOZA_RELEASE_EXPECTED_SHA256 }}
+          EXPECTED_CERT_SHA1: ${{ steps.keystore.outputs.cert_sha1 }}
+          EXPECTED_CERT_SHA256: ${{ steps.keystore.outputs.cert_sha256 }}
+          VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          APP_ID: ${{ steps.meta.outputs.app_id }}
+        run: |
+          umask 077
+          SRC_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+          if [ ! -f "$SRC_APK" ]; then
+            echo "::error::Expected unsigned release APK not found at ${SRC_APK}"
+            exit 1
+          fi
+
+          EXPECTED_SHA256=$(printf '%s' "$EXPECTED_SHA256_RAW" | tr -d ': \t\r\n' | tr '[:upper:]' '[:lower:]')
+          if ! printf '%s' "$EXPECTED_SHA256" | grep -Eq '^[0-9a-f]{64}$'; then
+            echo "::error::VYNOZA_RELEASE_EXPECTED_SHA256 is missing or malformed."
+            exit 1
+          fi
+
+          if [ "$KEY_ALIAS" != "vynoza-upload" ]; then
+            echo "::error::VYNOZA_RELEASE_KEY_ALIAS must equal exactly 'vynoza-upload'."
+            exit 1
+          fi
+
+          ALIGNED_APK="${RUNNER_TEMP}/app-release-aligned.apk"
+          OUT_APK="vynoza-release-v${VERSION_NAME}-b${VERSION_CODE}.apk"
+
+          # 1. Align strictly BEFORE signing (including 16 KB page alignment for Android 15/16+ .so libs)
+          "${BUILD_TOOLS_DIR}/zipalign" -f -P 16 4 "$SRC_APK" "$ALIGNED_APK"
+          "${BUILD_TOOLS_DIR}/zipalign" -c -P 16 4 "$ALIGNED_APK" >/dev/null
+
+          # 2. Sign using Android's official apksigner with passwords passed strictly via env vars
+          "${BUILD_TOOLS_DIR}/apksigner" sign \
+            --ks "$KS_PATH" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:VYNOZA_RELEASE_STORE_PASSWORD \
+            --key-pass env:VYNOZA_RELEASE_KEY_PASSWORD \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "$OUT_APK" \
+            "$ALIGNED_APK"
+          rm -f "$ALIGNED_APK"
+
+          # 3. Verify package identity, version, and non-debuggable flag
+          FULL_BADGING=$("${BUILD_TOOLS_DIR}/aapt2" dump badging "$OUT_APK")
+          HEADER_BADGING=$(echo "$FULL_BADGING" | head -n 5)
+          echo "$HEADER_BADGING"
+          echo "$HEADER_BADGING" | grep -q "name='${APP_ID}'"
+          echo "$HEADER_BADGING" | grep -q "versionCode='${VERSION_CODE}'"
+          echo "$HEADER_BADGING" | grep -q "versionName='${VERSION_NAME}'"
+
+          if echo "$FULL_BADGING" | grep -q "application-debuggable"; then
+            echo "::error::Release APK contains application-debuggable! Aborting."
+            exit 1
+          fi
+
+          # 4. Verify alignment remained intact after signing
+          "${BUILD_TOOLS_DIR}/zipalign" -c -P 16 4 "$OUT_APK" >/dev/null
+
+          # 5. Verify v1, v2, and v3 signatures and EXACTLY ONE expected permanent certificate
+          FINAL_VERIFY=$("${BUILD_TOOLS_DIR}/apksigner" verify --min-sdk-version 21 --verbose --print-certs "$OUT_APK" 2>&1)
+          echo "$FINAL_VERIFY" | grep -v "^WARNING:"
+          echo "$FINAL_VERIFY" | grep -q "Verified using v1 scheme (JAR signing): true"
+          echo "$FINAL_VERIFY" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true"
+          echo "$FINAL_VERIFY" | grep -q "Verified using v3 scheme (APK Signature Scheme v3): true"
+
+          if echo "$FINAL_VERIFY" | grep -q "Number of signers:" && \
+             ! echo "$FINAL_VERIFY" | grep -qx "Number of signers: 1"; then
+            echo "::error::APK must be signed by exactly 1 signer! Aborting."
+            exit 1
+          fi
+
+          SIGNER_DN_COUNT=$(echo "$FINAL_VERIFY" | grep -ci "certificate DN:" || true)
+          SIGNER_SHA1_COUNT=$(echo "$FINAL_VERIFY" | grep -ci "certificate SHA-1 digest:" || true)
+          SIGNER_SHA256_COUNT=$(echo "$FINAL_VERIFY" | grep -ci "certificate SHA-256 digest:" || true)
+          if [ "$SIGNER_DN_COUNT" -ne 1 ] || [ "$SIGNER_SHA1_COUNT" -ne 1 ] || [ "$SIGNER_SHA256_COUNT" -ne 1 ]; then
+            echo "::error::Expected exactly 1 signing certificate (found DN=${SIGNER_DN_COUNT}, SHA1=${SIGNER_SHA1_COUNT}, SHA256=${SIGNER_SHA256_COUNT}). Aborting."
+            exit 1
+          fi
+
+          ACTUAL_SHA1=$(echo "$FINAL_VERIFY" | grep -i "certificate SHA-1 digest:" | awk '{print tolower($NF)}' | tr -d ':')
+          ACTUAL_SHA256=$(echo "$FINAL_VERIFY" | grep -i "certificate SHA-256 digest:" | awk '{print tolower($NF)}' | tr -d ':')
+          SIGNER_DN=$(echo "$FINAL_VERIFY" | grep -i "certificate DN:" | sed 's/^.*certificate DN:[[:space:]]*//')
+
+          DEBUG_SHA1="04c2fe6e23cd6c9ecf04c6e9160384dcfd6f2fb8"
+          DEBUG_SHA256="5150cc7de8a9658c4fb3f9e1734990dfb0168035bcff0d5ff64f91a5457e2187"
+          if echo "$SIGNER_DN" | grep -qi "CN=Android Debug"; then
+            echo "::error::APK is signed with an Android Debug certificate! Aborting."
+            exit 1
+          fi
+          if [ "$ACTUAL_SHA1" = "$DEBUG_SHA1" ] || [ "$ACTUAL_SHA256" = "$DEBUG_SHA256" ]; then
+            echo "::error::APK is signed with the Android Debug keystore! Aborting."
+            exit 1
+          fi
+          if [ "$ACTUAL_SHA1" != "$EXPECTED_CERT_SHA1" ] || [ "$ACTUAL_SHA256" != "$EXPECTED_CERT_SHA256" ]; then
+            echo "::error::APK signing certificate fingerprint does not match the validated release keystore! Aborting."
+            exit 1
+          fi
+          if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+            echo "::error::APK signing certificate SHA-256 does not match mandatory VYNOZA_RELEASE_EXPECTED_SHA256! Aborting."
+            exit 1
+          fi
+
+          APK_SHA256=$(sha256sum "$OUT_APK" | awk '{print $1}')
+          APK_SIZE=$(wc -c < "$OUT_APK" | tr -d ' ')
+          printf '%s  %s\n' "$APK_SHA256" "$OUT_APK" > "${OUT_APK}.sha256"
+
+          echo "Verified non-debuggable release APK: ${OUT_APK}"
+          echo "APK size (bytes): ${APK_SIZE}"
+          echo "APK SHA-256: ${APK_SHA256}"
+          echo "apk_file=${OUT_APK}" >> "$GITHUB_OUTPUT"
+          echo "apk_sha256=${APK_SHA256}" >> "$GITHUB_OUTPUT"
+          echo "apk_size=${APK_SIZE}" >> "$GITHUB_OUTPUT"
+
+      - name: Generate verification metadata (not published)
+        env:
+          INPUT_NOTES: ${{ inputs.release_notes }}
+        run: |
+          cat > vynoza-update.json <<EOF
+          {
+            "versionCode": ${{ steps.meta.outputs.version_code }},
+            "versionName": "${{ steps.meta.outputs.version_name }}",
+            "tagName": "v${{ steps.meta.outputs.version_name }}",
+            "releaseNotes": $(python3 -c 'import json,os; print(json.dumps(os.environ.get("INPUT_NOTES") or "VYNOZA production release candidate build."))'),
+            "apkSizeBytes": ${{ steps.pkg.outputs.apk_size }},
+            "sha256": "${{ steps.pkg.outputs.apk_sha256 }}",
+            "certSha256": "${{ steps.keystore.outputs.cert_sha256 }}"
+          }
+          EOF
+
+      - name: Clean up temporary keystore, init script, Firebase, and secret files
+        if: always()
+        run: |
+          rm -f "${RUNNER_TEMP}/vynoza-release.jks" \
+                "${RUNNER_TEMP}/vynoza-unsigned-release.init.gradle" \
+                "${RUNNER_TEMP}/app-release-aligned.apk" \
+                .env
+          if [ "${{ steps.firebase_cfg.outputs.restored }}" = "true" ]; then
+            rm -f app/google-services.json
+          fi
+
+      - name: Upload release APK artifact for manual review (no public publish)
+        uses: actions/upload-artifact@v4
+        with:
+          name: vynoza-release-v${{ steps.meta.outputs.version_name }}-b${{ steps.meta.outputs.version_code }}
+          retention-days: 30
+          if-no-files-found: error
+          path: |
+            ${{ steps.pkg.outputs.apk_file }}
+            ${{ steps.pkg.outputs.apk_file }}.sha256
+            vynoza-update.json
