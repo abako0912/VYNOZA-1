@@ -10,10 +10,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -73,7 +76,7 @@ fun ChallengeParticipantScreen(
   var message by remember { mutableStateOf<String?>(null) }
 
   Column(
-    modifier = Modifier.fillMaxSize().background(VynozaObsidian).padding(18.dp),
+    modifier = Modifier.fillMaxSize().background(VynozaObsidian).verticalScroll(rememberScrollState()).padding(18.dp),
     verticalArrangement = Arrangement.spacedBy(12.dp),
   ) {
     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -182,7 +185,7 @@ fun ChallengeParticipantScreen(
         )
       } else {
         LazyColumn(
-          modifier = Modifier.weight(1f, fill = false),
+          modifier = Modifier.fillMaxWidth().heightIn(max = 220.dp),
           contentPadding = PaddingValues(vertical = 4.dp),
           verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
