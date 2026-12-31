@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - feature/vynoza-challenges
+      - feature/challenge-camera-entry
 
 permissions:
   contents: read
@@ -17,7 +18,7 @@ jobs:
       - name: Check out feature branch
         uses: actions/checkout@v4
         with:
-          ref: feature/vynoza-challenges
+          ref: ${{ github.sha }}
 
       - name: Verify test-build configuration
         env:
