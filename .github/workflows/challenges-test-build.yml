@@ -1,0 +1,117 @@
+name: VYNOZA Challenges Test Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feature/vynoza-challenges
+
+permissions:
+  contents: read
+
+jobs:
+  test-build:
+    name: Test and build installable APK (no release)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out feature branch
+        uses: actions/checkout@v4
+        with:
+          ref: feature/vynoza-challenges
+
+      - name: Verify test-build configuration
+        env:
+          KEYSTORE_B64: ${{ secrets.VYNOZA_DEBUG_KEYSTORE_BASE64 }}
+          GOOGLE_SERVICES_RAW: ${{ secrets.VYNOZA_GOOGLE_SERVICES_JSON }}
+          AUDIUS_API_KEY_SECRET: ${{ secrets.AUDIUS_API_KEY }}
+        run: |
+          test -n "$KEYSTORE_B64" || { echo "::error::Missing VYNOZA_DEBUG_KEYSTORE_BASE64"; exit 1; }
+          test -n "$GOOGLE_SERVICES_RAW" || { echo "::error::Missing VYNOZA_GOOGLE_SERVICES_JSON"; exit 1; }
+          test -n "$AUDIUS_API_KEY_SECRET" || { echo "::error::Missing AUDIUS_API_KEY"; exit 1; }
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          accept-android-sdk-licenses: true
+          log-accepted-android-sdk-licenses: false
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Restore original debug signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.VYNOZA_DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          printf '%s' "$KEYSTORE_B64" | tr -d '\r\n ' | base64 --decode > debug.keystore
+          CERT_SHA1=$(keytool -list -v -keystore debug.keystore -storepass android -alias androiddebugkey | grep -E '^\s*SHA1:' | awk '{print $2}')
+          EXPECTED_SHA1="04:C2:FE:6E:23:CD:6C:9E:CF:04:C6:E9:16:03:84:DC:FD:6F:2F:B8"
+          if [ "$CERT_SHA1" != "$EXPECTED_SHA1" ]; then
+            echo "::error::Debug signing certificate mismatch."
+            exit 1
+          fi
+
+      - name: Restore Firebase configuration
+        env:
+          GOOGLE_SERVICES_RAW: ${{ secrets.VYNOZA_GOOGLE_SERVICES_JSON }}
+        run: |
+          python3 - <<'PY'
+          import base64, json, os
+          raw = os.environ["GOOGLE_SERVICES_RAW"].strip()
+          content = raw if raw.startswith("{") else base64.b64decode("".join(raw.split())).decode("utf-8")
+          parsed = json.loads(content)
+          project = parsed.get("project_info", {}).get("project_id")
+          packages = [c.get("client_info", {}).get("android_client_info", {}).get("package_name") for c in parsed.get("client", [])]
+          if project != "gen-lang-client-0304923032" or "com.vynoza.app" not in packages:
+              raise SystemExit("Firebase configuration does not match VYNOZA.")
+          os.makedirs("app", exist_ok=True)
+          with open("app/google-services.json", "w", encoding="utf-8") as f:
+              f.write(content)
+          PY
+
+      - name: Configure app environment
+        env:
+          AUDIUS_API_KEY_SECRET: ${{ secrets.AUDIUS_API_KEY }}
+          PUSH_WORKER_URL_SECRET: ${{ secrets.VYNOZA_PUSH_WORKER_URL }}
+        run: |
+          printf 'AUDIUS_API_KEY=%s\n' "$(printf '%s' "$AUDIUS_API_KEY_SECRET" | tr -d '\r\n ')" > .env
+          if [ -n "$PUSH_WORKER_URL_SECRET" ]; then
+            printf 'VYNOZA_PUSH_WORKER_URL=%s\n' "$(printf '%s' "$PUSH_WORKER_URL_SECRET" | tr -d '\r\n ')" >> .env
+          fi
+
+      - name: Run Android unit tests
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:testDebugUnitTest --no-daemon
+
+      - name: Build test APK
+        run: ./gradlew :app:assembleDebug --no-daemon
+
+      - name: Verify APK and prepare test artifact
+        run: |
+          APK="app/build/outputs/apk/debug/app-debug.apk"
+          test -f "$APK"
+          BUILD_TOOLS_DIR=$(ls -d "${ANDROID_HOME}/build-tools/"* | sort -V | tail -n1)
+          "${BUILD_TOOLS_DIR}/aapt2" dump badging "$APK" | grep -q "name='com.vynoza.app'"
+          "${BUILD_TOOLS_DIR}/apksigner" verify --verbose --print-certs "$APK"
+          mkdir -p test-output
+          cp "$APK" test-output/vynoza-challenges-test.apk
+          sha256sum test-output/vynoza-challenges-test.apk > test-output/SHA256SUMS.txt
+
+      - name: Remove temporary credentials
+        if: always()
+        run: |
+          rm -f debug.keystore .env app/google-services.json
+
+      - name: Upload test APK (no GitHub Release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: vynoza-challenges-test-apk
+          path: test-output/
+          retention-days: 14
+          if-no-files-found: error
