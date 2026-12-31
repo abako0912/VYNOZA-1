@@ -1567,12 +1567,35 @@ internal fun VynozaMainShell(
                     navController.popBackStack()
                   },
                   onNavigateToHome = {
-                    if (!sharedCreateVm.uiState.value.isPublishing) {
-                      sharedCreateVm.clearSelection()
+                    val challengeId = pendingChallengeId
+                    val published = sharedCreateVm.uiState.value.publishState
+                      as? com.vynoza.app.ui.create.PublishPostState.Success
+                    if (challengeId != null && published != null) {
+                      val entryCaption = sharedCreateVm.uiState.value.caption
+                      shellScope.launch {
+                        val result = challengesRepository.submitEntry(challengeId, published.videoId, entryCaption)
+                        pendingChallengeId = null
+                        if (!sharedCreateVm.uiState.value.isPublishing) {
+                          sharedCreateVm.clearSelection()
+                        }
+                        pendingEditorDraft = null
+                        navController.popBackStack()
+                        val notice = if (result.isSuccess) {
+                          "Your video was published and submitted to the challenge for review."
+                        } else {
+                          result.exceptionOrNull()?.localizedMessage
+                            ?: "Your video was published, but challenge submission failed. Select that video from your existing videos."
+                        }
+                        android.widget.Toast.makeText(appContext, notice, android.widget.Toast.LENGTH_LONG).show()
+                      }
+                    } else {
+                      if (!sharedCreateVm.uiState.value.isPublishing) {
+                        sharedCreateVm.clearSelection()
+                      }
+                      pendingChallengeId = null
+                      pendingEditorDraft = null
+                      navigateTo(VynozaDestination.HOME.route)
                     }
-                    pendingChallengeId = null
-                    pendingEditorDraft = null
-                    navigateTo(VynozaDestination.HOME.route)
                   },
                   onViewPublishedPost = { videoId ->
                     val challengeId = pendingChallengeId
