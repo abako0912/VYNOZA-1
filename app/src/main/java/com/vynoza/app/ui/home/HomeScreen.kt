@@ -82,6 +82,8 @@ import com.vynoza.app.core.model.StoryPost
 import com.vynoza.app.core.model.UiState
 import com.vynoza.app.core.model.UserPublicProfile
 import com.vynoza.app.core.model.VideoPost
+import com.vynoza.app.core.challenges.VynozaChallenge
+import com.vynoza.app.data.challenges.VynozaChallengesSource
 import com.vynoza.app.data.media.VideoDownloadHelper
 import com.vynoza.app.data.media.VideoDownloadResult
 import com.vynoza.app.data.media.VynozaVideoCache
@@ -130,6 +132,8 @@ fun HomeScreen(
   activeEvent: AppEvent? = null,
   isEventBannerDismissed: Boolean = false,
   onDismissEventBanner: () -> Unit = {},
+  challengesSource: VynozaChallengesSource? = null,
+  onOpenChallenges: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
@@ -144,6 +148,11 @@ fun HomeScreen(
   val followingUserIds by viewModel.followingUserIds.collectAsStateWithLifecycle()
   val actionError by viewModel.actionError.collectAsStateWithLifecycle()
   val commentsState by viewModel.commentsState.collectAsStateWithLifecycle()
+  var homeChallenges by remember { mutableStateOf<List<VynozaChallenge>>(emptyList()) }
+  LaunchedEffect(challengesSource) {
+    val source = challengesSource ?: return@LaunchedEffect
+    source.observeEnabledChallenges().collect { homeChallenges = it }
+  }
   val shareUnavailableMsg = stringResource(R.string.share_unavailable)
   val downloadCreatorDisabledMsg = stringResource(R.string.video_download_creator_disabled)
   val downloadStartedMsg = stringResource(R.string.home_download_started)
@@ -933,6 +942,34 @@ fun HomeScreen(
               )
             }
           }
+        }
+      }
+    }
+
+    val featuredChallenge = homeChallenges.firstOrNull()
+    if (isScreenVisible && featuredChallenge != null) {
+      Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = VynozaSurfaceElevated.copy(alpha = 0.96f),
+        border = BorderStroke(1.dp, VynozaPurplePrimary.copy(alpha = 0.7f)),
+        modifier = Modifier
+          .align(Alignment.TopCenter)
+          .fillMaxWidth()
+          .padding(start = 14.dp, end = 14.dp, top = 72.dp)
+          .clickable(onClick = onOpenChallenges)
+          .testTag("home_official_challenge_banner"),
+      ) {
+        Row(
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text("OFFICIAL VYNOZA CHALLENGE", style = MaterialTheme.typography.labelSmall, color = VynozaLavenderSoft, fontWeight = FontWeight.Bold)
+            Text(featuredChallenge.title, style = MaterialTheme.typography.titleSmall, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text("Join creators • Explore challenge", style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.78f))
+          }
+          Text("JOIN", style = MaterialTheme.typography.labelLarge, color = VynozaLavenderSoft, fontWeight = FontWeight.Bold)
         }
       }
     }
