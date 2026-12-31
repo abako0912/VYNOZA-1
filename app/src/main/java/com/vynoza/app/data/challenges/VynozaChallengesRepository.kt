@@ -228,9 +228,9 @@ class VynozaChallengesRepository internal constructor(
       }
       require(video["visibility"] == "public") { "Challenge entries must be public videos." }
       if (challenge.mode == "in_app_only") {
-        require(video["deliveryType"] == "authenticated") {
-          "This is a VYNOZA Originals challenge. Record the entry inside VYNOZA."
-        }
+        throw IllegalStateException(
+          "VYNOZA Originals submissions are temporarily unavailable while secure in-app recording verification is being completed."
+        )
       }
 
       val entry = VynozaChallengeEntry(
