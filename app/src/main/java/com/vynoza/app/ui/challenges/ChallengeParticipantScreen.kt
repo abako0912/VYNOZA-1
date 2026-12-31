@@ -123,7 +123,6 @@ fun ChallengeParticipantScreen(
             },
             color = VynozaPurplePrimary,
           )
-          Text("Video ID: ${ownEntry?.videoId}", style = MaterialTheme.typography.bodySmall)
           if (ownEntry?.caption?.isNotBlank() == true) Text(ownEntry!!.caption)
         }
       }
