@@ -67,8 +67,8 @@ jobs:
           parsed = json.loads(content)
           project = parsed.get("project_info", {}).get("project_id")
           packages = [c.get("client_info", {}).get("android_client_info", {}).get("package_name") for c in parsed.get("client", [])]
-          if project != "gen-lang-client-0304923032" or "com.vynoza.app" not in packages:
-              raise SystemExit("Firebase configuration does not match VYNOZA.")
+          if project != "gen-lang-client-0304923032" or "com.vynoza.app" not in packages or "com.vynoza.app.test" not in packages:
+              raise SystemExit("Firebase configuration must include both com.vynoza.app and com.vynoza.app.test. Register the test Android app in Firebase and update VYNOZA_GOOGLE_SERVICES_JSON.")
           os.makedirs("app", exist_ok=True)
           with open("app/google-services.json", "w", encoding="utf-8") as f:
               f.write(content)
@@ -112,7 +112,7 @@ jobs:
           APK="app/build/outputs/apk/debug/app-debug.apk"
           test -f "$APK"
           BUILD_TOOLS_DIR=$(ls -d "${ANDROID_HOME}/build-tools/"* | sort -V | tail -n1)
-          "${BUILD_TOOLS_DIR}/aapt2" dump badging "$APK" | grep -q "name='com.vynoza.app'"
+          "${BUILD_TOOLS_DIR}/aapt2" dump badging "$APK" | grep -q "name='com.vynoza.app.test'"
           "${BUILD_TOOLS_DIR}/apksigner" verify --verbose --print-certs "$APK"
           mkdir -p test-output
           cp "$APK" test-output/vynoza-challenges-test.apk
