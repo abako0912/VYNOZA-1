@@ -950,7 +950,7 @@ fun HomeScreen(
     }
 
     val featuredChallenge = homeChallenges.firstOrNull()
-    if (isScreenVisible && featuredChallenge != null) {
+    if (isScreenVisible) {
       Surface(
         shape = RoundedCornerShape(16.dp),
         color = VynozaSurfaceElevated.copy(alpha = 0.96f),
@@ -968,11 +968,21 @@ fun HomeScreen(
           verticalAlignment = Alignment.CenterVertically,
         ) {
           Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text("OFFICIAL VYNOZA CHALLENGE", style = MaterialTheme.typography.labelSmall, color = VynozaLavenderSoft, fontWeight = FontWeight.Bold)
-            Text(featuredChallenge.title, style = MaterialTheme.typography.titleSmall, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text("Join creators • Explore challenge", style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.78f))
+            Text("VYNOZA CHALLENGES", style = MaterialTheme.typography.labelSmall, color = VynozaLavenderSoft, fontWeight = FontWeight.Bold)
+            Text(
+              featuredChallenge?.title ?: "Discover daily, weekly & special challenges",
+              style = MaterialTheme.typography.titleSmall,
+              color = Color.White,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+              if (featuredChallenge != null) "Join creators • Explore challenge" else "Tap to explore official community challenges",
+              style = MaterialTheme.typography.labelSmall,
+              color = Color.White.copy(alpha = 0.78f),
+            )
           }
-          Text("JOIN", style = MaterialTheme.typography.labelLarge, color = VynozaLavenderSoft, fontWeight = FontWeight.Bold)
+          Text("EXPLORE", style = MaterialTheme.typography.labelLarge, color = VynozaLavenderSoft, fontWeight = FontWeight.Bold)
         }
       }
     }
