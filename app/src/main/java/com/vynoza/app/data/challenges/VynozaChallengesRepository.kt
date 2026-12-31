@@ -227,6 +227,11 @@ class VynozaChallengesRepository internal constructor(
         "This video is not eligible for a challenge."
       }
       require(video["visibility"] == "public") { "Challenge entries must be public videos." }
+      if (challenge.mode == "in_app_only") {
+        require(video["deliveryType"] == "authenticated") {
+          "This is a VYNOZA Originals challenge. Record the entry inside VYNOZA."
+        }
+      }
 
       val entry = VynozaChallengeEntry(
         id = uid,
