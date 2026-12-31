@@ -1259,7 +1259,11 @@ service cloud.firestore {
                          get(/databases/$(database)/documents/videos/$(incoming().videoId)).data.authorId == request.auth.uid &&
                          get(/databases/$(database)/documents/videos/$(incoming().videoId)).data.status == 'ready' &&
                          get(/databases/$(database)/documents/videos/$(incoming().videoId)).data.visibility == 'public' &&
-                         get(/databases/$(database)/documents/videos/$(incoming().videoId)).data.get('moderationHidden', false) == false;
+                         get(/databases/$(database)/documents/videos/$(incoming().videoId)).data.get('moderationHidden', false) == false &&
+                         (
+                           get(/databases/$(database)/documents/vynoza_challenges/$(challengeId)).data.mode == 'open_upload' ||
+                           get(/databases/$(database)/documents/videos/$(incoming().videoId)).data.deliveryType == 'authenticated'
+                         );
 
         allow update: if isLibraryOwner() &&
                          incoming().entryId == existing().entryId &&
