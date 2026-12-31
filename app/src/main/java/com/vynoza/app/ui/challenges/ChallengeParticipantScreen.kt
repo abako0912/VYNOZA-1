@@ -1,5 +1,6 @@
 package com.vynoza.app.ui.challenges
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -20,7 +21,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -143,9 +143,11 @@ fun ChallengeParticipantScreen(
         ) {
           items(eligibleVideos, key = { it.id }) { video ->
             val selected = selectedVideoId == video.id
-            OutlinedCard(
-              onClick = { selectedVideoId = video.id },
-              modifier = Modifier.fillMaxWidth(),
+            Surface(
+              modifier = Modifier.fillMaxWidth().clickable { selectedVideoId = video.id },
+              shape = RoundedCornerShape(12.dp),
+              color = VynozaSurfaceDeep,
+              border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
             ) {
               Row(
                 modifier = Modifier.fillMaxWidth().padding(14.dp),
