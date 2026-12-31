@@ -1562,6 +1562,7 @@ internal fun VynozaMainShell(
                     if (!sharedCreateVm.uiState.value.isPublishing) {
                       sharedCreateVm.clearSelection()
                     }
+                    pendingChallengeId = null
                     pendingEditorDraft = null
                     navController.popBackStack()
                   },
@@ -1569,6 +1570,7 @@ internal fun VynozaMainShell(
                     if (!sharedCreateVm.uiState.value.isPublishing) {
                       sharedCreateVm.clearSelection()
                     }
+                    pendingChallengeId = null
                     pendingEditorDraft = null
                     navigateTo(VynozaDestination.HOME.route)
                   },
