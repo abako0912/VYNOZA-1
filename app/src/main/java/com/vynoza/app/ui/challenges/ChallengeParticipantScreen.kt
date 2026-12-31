@@ -55,6 +55,8 @@ fun ChallengeParticipantScreen(
     .collectAsStateWithLifecycle(initialValue = emptyList())
   val ownEntry by challengesSource.observeMyEntry(challengeId)
     .collectAsStateWithLifecycle(initialValue = null)
+  val approvedEntries by challengesSource.observeApprovedEntries(challengeId)
+    .collectAsStateWithLifecycle(initialValue = emptyList())
   val ownVideos by videoSource.observeUserVideos(currentUserId)
     .collectAsStateWithLifecycle(initialValue = emptyList())
   val challenge = challenges.firstOrNull { it.id == challengeId }
@@ -101,6 +103,50 @@ fun ChallengeParticipantScreen(
       "Ends: ${challenge.endsAt?.toDate()?.let { java.text.DateFormat.getDateTimeInstance().format(it) } ?: "To be announced"}",
       style = MaterialTheme.typography.labelMedium,
     )
+
+    Surface(
+      color = VynozaSurfaceDeep,
+      shape = RoundedCornerShape(14.dp),
+      modifier = Modifier.fillMaxWidth(),
+    ) {
+      Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Approved entries", style = MaterialTheme.typography.titleMedium)
+        Text(
+          "${approvedEntries.size} approved entr${if (approvedEntries.size == 1) "y" else "ies"}",
+          style = MaterialTheme.typography.labelMedium,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (approvedEntries.isEmpty()) {
+          Text(
+            "Approved challenge entries will appear here after admin review.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        } else {
+          approvedEntries.take(8).forEach { approved ->
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+              Text(
+                approved.caption.ifBlank { "Approved challenge entry" },
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 2,
+              )
+              Text(
+                "Approved",
+                style = MaterialTheme.typography.labelSmall,
+                color = VynozaPurplePrimary,
+              )
+            }
+          }
+          if (approvedEntries.size > 8) {
+            Text(
+              "Showing 8 of ${approvedEntries.size} approved entries.",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+        }
+      }
+    }
 
     if (challenge.mode == "in_app_only") {
       Text(
