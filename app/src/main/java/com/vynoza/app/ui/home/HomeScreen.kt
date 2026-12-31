@@ -767,6 +767,36 @@ fun HomeScreen(
             },
             modifier = Modifier.testTag("home_tab_drama"),
           )
+          Surface(
+            onClick = onOpenChallenges,
+            shape = RoundedCornerShape(999.dp),
+            color = VynozaPurplePrimary.copy(alpha = 0.22f),
+            border = BorderStroke(1.dp, VynozaPurplePrimary.copy(alpha = 0.8f)),
+            modifier = Modifier
+              .minimumInteractiveComponentSize()
+              .testTag("home_challenges_top_button"),
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.EmojiEvents,
+                contentDescription = null,
+                tint = VynozaLavenderSoft,
+                modifier = Modifier.size(16.dp),
+              )
+              Text(
+                "Challenges",
+                color = VynozaLavenderSoft,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                softWrap = false,
+              )
+            }
+          }
           HomeTopNavTab(
             label = stringResource(R.string.home_tab_community),
             selected = selectedTab == HomeFeedTab.COMMUNITY,
@@ -949,51 +979,6 @@ fun HomeScreen(
       }
     }
 
-    val featuredChallenge = homeChallenges.firstOrNull()
-    if (isScreenVisible) {
-      Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = VynozaSurfaceElevated.copy(alpha = 0.96f),
-        border = BorderStroke(1.dp, VynozaPurplePrimary.copy(alpha = 0.7f)),
-        modifier = Modifier
-          .align(Alignment.TopCenter)
-          .fillMaxWidth()
-          .padding(start = 14.dp, end = 14.dp, top = 112.dp)
-          .clickable(onClick = onOpenChallenges)
-          .testTag("home_official_challenge_banner"),
-      ) {
-        Row(
-          modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
-          horizontalArrangement = Arrangement.SpaceBetween,
-          verticalAlignment = Alignment.CenterVertically,
-        ) {
-          Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text("VYNOZA CHALLENGES", style = MaterialTheme.typography.labelSmall, color = VynozaLavenderSoft, fontWeight = FontWeight.Bold)
-            Text(
-              featuredChallenge?.title ?: "Discover daily, weekly & special challenges",
-              style = MaterialTheme.typography.titleSmall,
-              color = Color.White,
-              maxLines = 1,
-              overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-              if (featuredChallenge != null) "Join creators • Explore challenge" else "Tap to explore official community challenges",
-              style = MaterialTheme.typography.labelSmall,
-              color = Color.White.copy(alpha = 0.78f),
-            )
-          }
-          Text(
-            "EXPLORE",
-            style = MaterialTheme.typography.labelMedium,
-            color = VynozaLavenderSoft,
-            fontWeight = FontWeight.Bold,
-            maxLines = 1,
-            softWrap = false,
-            modifier = Modifier.padding(start = 8.dp),
-          )
-        }
-      }
-    }
   }
 }
 
