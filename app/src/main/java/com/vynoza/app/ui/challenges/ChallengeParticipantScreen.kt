@@ -52,6 +52,7 @@ fun ChallengeParticipantScreen(
   challengesSource: VynozaChallengesSource,
   videoSource: VynozaVideoSource,
   onBack: () -> Unit,
+  onCreateNewVideo: () -> Unit = {},
 ) {
   val scope = rememberCoroutineScope()
   val challenges by challengesSource.observeEnabledChallenges()
@@ -177,7 +178,29 @@ fun ChallengeParticipantScreen(
       }
       Text("One entry per account is allowed for this challenge.", style = MaterialTheme.typography.bodySmall)
     } else {
-      Text("Select one of your eligible videos", style = MaterialTheme.typography.titleMedium)
+      if (challenge.mode == "open_upload" && challenge.isAcceptingEntries(System.currentTimeMillis())) {
+        Surface(
+          color = VynozaSurfaceDeep,
+          shape = RoundedCornerShape(14.dp),
+          modifier = Modifier.fillMaxWidth(),
+        ) {
+          Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Create a fresh entry", style = MaterialTheme.typography.titleMedium)
+            Text(
+              "Record a new video with the VYNOZA camera. After publishing it publicly, VYNOZA will submit it to this challenge for review.",
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Button(
+              onClick = onCreateNewVideo,
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Text("Record challenge video")
+            }
+          }
+        }
+      }
+      Text("Or choose an existing eligible video", style = MaterialTheme.typography.titleMedium)
       if (eligibleVideos.isEmpty()) {
         Text(
           "You don't have an eligible video yet. Publish a public video first, then return here.",
