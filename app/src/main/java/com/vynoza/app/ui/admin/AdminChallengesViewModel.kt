@@ -22,7 +22,7 @@ data class AdminChallengeForm(
   val title: String = "",
   val description: String = "",
   val category: String = "General",
-  val mode: String = VynozaChallengeMode.IN_APP_ONLY.wireValue,
+  val mode: String = VynozaChallengeMode.OPEN_UPLOAD.wireValue,
   val cadence: String = VynozaChallengeCadence.WEEKLY.wireValue,
   val status: String = VynozaChallengeStatus.UPCOMING.wireValue,
   val enabled: Boolean = false,
