@@ -347,8 +347,19 @@ class VynozaChallengesRepository internal constructor(
         val approvedQuery = entries
           .whereEqualTo("status", VynozaChallengeEntryStatus.APPROVED.wireValue)
           .limit(500)
+        val challengeRef = firestoreProvider().collection(COLLECTION_CHALLENGES)
+          .document(entry.challengeId)
         firestoreProvider().runTransaction { transaction ->
+          val challengeSnapshot = transaction.get(challengeRef)
+          val challengeStatus = challengeSnapshot.getString("status")
+          require(challengeStatus == VynozaChallengeStatus.CLOSED.wireValue ||
+            challengeStatus == VynozaChallengeStatus.COMPLETED.wireValue) {
+            "Close or complete the challenge before selecting its winner."
+          }
           val snapshot = transaction.get(approvedQuery)
+          require(snapshot.size() < 500) {
+            "This challenge has too many approved entries for safe winner selection. Contact VYNOZA support."
+          }
           val target = snapshot.documents.firstOrNull { it.id == entry.id }
             ?: throw IllegalStateException("Only an approved entry can be selected as the winner.")
           snapshot.documents.forEach { document ->
