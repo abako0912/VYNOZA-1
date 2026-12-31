@@ -131,7 +131,7 @@ fun ChallengeParticipantScreen(
                 maxLines = 2,
               )
               Text(
-                "Approved",
+                if (approved.winner) "🏆 VYNOZA Challenge Winner" else "Approved entry",
                 style = MaterialTheme.typography.labelSmall,
                 color = VynozaPurplePrimary,
               )
