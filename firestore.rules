@@ -1274,8 +1274,14 @@ service cloud.firestore {
                          incoming().status in ['pending', 'approved', 'rejected'] &&
                          incoming().reviewedByUid == request.auth.uid &&
                          incoming().reviewedAt is timestamp &&
+                         (!('winner' in incoming()) || incoming().winner is bool) &&
+                         (!('winnerSelectedByUid' in incoming()) ||
+                           incoming().winnerSelectedByUid == request.auth.uid) &&
+                         (!('winnerSelectedAt' in incoming()) ||
+                           incoming().winnerSelectedAt is timestamp) &&
                          incoming().diff(existing()).affectedKeys().hasOnly([
-                           'status', 'reviewedByUid', 'reviewedAt'
+                           'status', 'reviewedByUid', 'reviewedAt',
+                           'winner', 'winnerSelectedByUid', 'winnerSelectedAt'
                          ]);
 
         allow delete: if false;
