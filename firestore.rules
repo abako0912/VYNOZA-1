@@ -1150,7 +1150,136 @@ service cloud.firestore {
       allow delete: if isValidId(templateId) && isLibraryOwner();
     }
 
-    // 5c. Remote Festival & Events Manager (/app_events)
+    // 5c. VYNOZA Challenges: admin-managed challenges and moderated video entries.
+    match /vynoza_challenges/{challengeId} {
+      allow get: if isValidId(challengeId) &&
+                    (existing().enabled == true || isLibraryOwner());
+
+      allow list: if existing().enabled == true || isLibraryOwner();
+
+      allow create: if isValidId(challengeId) &&
+                       isLibraryOwner() &&
+                       incoming().challengeId == challengeId &&
+                       incoming().createdByUid == request.auth.uid &&
+                       incoming().updatedByUid == request.auth.uid &&
+                       incoming().enabled is bool &&
+                       incoming().status in ['upcoming', 'active', 'paused', 'closed', 'completed'] &&
+                       incoming().mode in ['in_app_only', 'open_upload'] &&
+                       incoming().cadence in ['daily', 'weekly', 'monthly', 'custom'] &&
+                       incoming().title is string &&
+                       incoming().title.size() >= 3 &&
+                       incoming().title.size() <= 80 &&
+                       incoming().description is string &&
+                       incoming().description.size() <= 1200 &&
+                       incoming().category is string &&
+                       incoming().category.size() >= 2 &&
+                       incoming().category.size() <= 40 &&
+                       incoming().startsAt is timestamp &&
+                       incoming().endsAt is timestamp &&
+                       incoming().startsAt < incoming().endsAt &&
+                       incoming().keys().hasAll([
+                         'challengeId', 'title', 'description', 'category', 'mode',
+                         'cadence', 'status', 'enabled', 'startsAt', 'endsAt',
+                         'createdByUid', 'updatedByUid', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'challengeId', 'title', 'description', 'category', 'mode',
+                         'cadence', 'status', 'enabled', 'startsAt', 'endsAt',
+                         'createdByUid', 'updatedByUid', 'createdAt', 'updatedAt'
+                       ]);
+
+      allow update: if isValidId(challengeId) &&
+                       isLibraryOwner() &&
+                       incoming().challengeId == existing().challengeId &&
+                       incoming().createdByUid == existing().createdByUid &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedByUid == request.auth.uid &&
+                       incoming().enabled is bool &&
+                       incoming().status in ['upcoming', 'active', 'paused', 'closed', 'completed'] &&
+                       incoming().mode in ['in_app_only', 'open_upload'] &&
+                       incoming().cadence in ['daily', 'weekly', 'monthly', 'custom'] &&
+                       incoming().title is string &&
+                       incoming().title.size() >= 3 &&
+                       incoming().title.size() <= 80 &&
+                       incoming().description is string &&
+                       incoming().description.size() <= 1200 &&
+                       incoming().category is string &&
+                       incoming().category.size() >= 2 &&
+                       incoming().category.size() <= 40 &&
+                       incoming().startsAt is timestamp &&
+                       incoming().endsAt is timestamp &&
+                       incoming().startsAt < incoming().endsAt &&
+                       incoming().keys().hasAll([
+                         'challengeId', 'title', 'description', 'category', 'mode',
+                         'cadence', 'status', 'enabled', 'startsAt', 'endsAt',
+                         'createdByUid', 'updatedByUid', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'challengeId', 'title', 'description', 'category', 'mode',
+                         'cadence', 'status', 'enabled', 'startsAt', 'endsAt',
+                         'createdByUid', 'updatedByUid', 'createdAt', 'updatedAt'
+                       ]);
+
+      allow delete: if isValidId(challengeId) && isLibraryOwner();
+
+      match /entries/{entryId} {
+        allow get, list: if isValidId(challengeId) &&
+                           exists(/databases/$(database)/documents/vynoza_challenges/$(challengeId)) &&
+                           (
+                             isLibraryOwner() ||
+                             existing().status == 'approved' ||
+                             (isSignedIn() && existing().userId == request.auth.uid)
+                           );
+
+        allow create: if isSignedIn() &&
+                         isValidId(challengeId) &&
+                         entryId == request.auth.uid &&
+                         incoming().entryId == request.auth.uid &&
+                         incoming().userId == request.auth.uid &&
+                         incoming().challengeId == challengeId &&
+                         incoming().videoId is string &&
+                         isValidId(incoming().videoId) &&
+                         incoming().caption is string &&
+                         incoming().caption.size() <= 500 &&
+                         incoming().status == 'pending' &&
+                         incoming().keys().hasAll([
+                           'entryId', 'challengeId', 'userId', 'videoId', 'caption',
+                           'status', 'submittedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'entryId', 'challengeId', 'userId', 'videoId', 'caption',
+                           'status', 'submittedAt'
+                         ]) &&
+                         exists(/databases/$(database)/documents/vynoza_challenges/$(challengeId)) &&
+                         get(/databases/$(database)/documents/vynoza_challenges/$(challengeId)).data.enabled == true &&
+                         get(/databases/$(database)/documents/vynoza_challenges/$(challengeId)).data.status == 'active' &&
+                         get(/databases/$(database)/documents/vynoza_challenges/$(challengeId)).data.startsAt <= request.time &&
+                         get(/databases/$(database)/documents/vynoza_challenges/$(challengeId)).data.endsAt >= request.time &&
+                         exists(/databases/$(database)/documents/videos/$(incoming().videoId)) &&
+                         get(/databases/$(database)/documents/videos/$(incoming().videoId)).data.authorId == request.auth.uid &&
+                         get(/databases/$(database)/documents/videos/$(incoming().videoId)).data.status == 'ready' &&
+                         get(/databases/$(database)/documents/videos/$(incoming().videoId)).data.visibility == 'public' &&
+                         get(/databases/$(database)/documents/videos/$(incoming().videoId)).data.get('moderationHidden', false) == false;
+
+        allow update: if isLibraryOwner() &&
+                         incoming().entryId == existing().entryId &&
+                         incoming().challengeId == existing().challengeId &&
+                         incoming().userId == existing().userId &&
+                         incoming().videoId == existing().videoId &&
+                         incoming().caption == existing().caption &&
+                         incoming().submittedAt == existing().submittedAt &&
+                         incoming().status in ['pending', 'approved', 'rejected'] &&
+                         incoming().reviewedByUid == request.auth.uid &&
+                         incoming().reviewedAt is timestamp &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'status', 'reviewedByUid', 'reviewedAt'
+                         ]);
+
+        allow delete: if false;
+      }
+    }
+
+    // 5d. Remote Festival & Events Manager (/app_events)
     // Public users may read only enabled events; create/update/delete strictly restricted to verified admins.
     match /app_events/{eventId} {
       allow get: if isValidId(eventId) &&
