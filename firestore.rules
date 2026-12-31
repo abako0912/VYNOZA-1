@@ -1153,9 +1153,13 @@ service cloud.firestore {
     // 5c. VYNOZA Challenges: admin-managed challenges and moderated video entries.
     match /vynoza_challenges/{challengeId} {
       allow get: if isValidId(challengeId) &&
-                    (existing().enabled == true || isLibraryOwner());
+                    (existing().enabled == true ||
+                     existing().status in ['closed', 'completed'] ||
+                     isLibraryOwner());
 
-      allow list: if existing().enabled == true || isLibraryOwner();
+      allow list: if existing().enabled == true ||
+                     existing().status in ['closed', 'completed'] ||
+                     isLibraryOwner();
 
       allow create: if isValidId(challengeId) &&
                        isLibraryOwner() &&
