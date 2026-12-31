@@ -364,9 +364,18 @@ class VynozaChallengesRepository internal constructor(
         require(isValidId(entry.challengeId) && isValidId(entry.id)) { "Invalid challenge entry." }
         val entries = firestoreProvider().collection(COLLECTION_CHALLENGES)
           .document(entry.challengeId).collection(COLLECTION_ENTRIES)
-        val approvedQuery = entries
+        // Firestore transactions can read document references, but not Query objects.
+        // Fetch the bounded candidate set first, then re-read every candidate inside
+        // the transaction before writing any winner metadata.
+        val approvedCandidates = entries
           .whereEqualTo("status", VynozaChallengeEntryStatus.APPROVED.wireValue)
           .limit(500)
+          .get()
+          .await()
+        require(approvedCandidates.size() < 500) {
+          "This challenge has too many approved entries for safe winner selection. Contact VYNOZA support."
+        }
+        val candidateRefs = approvedCandidates.documents.map { it.reference }
         val challengeRef = firestoreProvider().collection(COLLECTION_CHALLENGES)
           .document(entry.challengeId)
         firestoreProvider().runTransaction { transaction ->
@@ -376,13 +385,13 @@ class VynozaChallengesRepository internal constructor(
             challengeStatus == VynozaChallengeStatus.COMPLETED.wireValue) {
             "Close or complete the challenge before selecting its winner."
           }
-          val snapshot = transaction.get(approvedQuery)
-          require(snapshot.size() < 500) {
-            "This challenge has too many approved entries for safe winner selection. Contact VYNOZA support."
-          }
-          val target = snapshot.documents.firstOrNull { it.id == entry.id }
-            ?: throw IllegalStateException("Only an approved entry can be selected as the winner.")
-          snapshot.documents.forEach { document ->
+          val currentCandidates = candidateRefs.map { ref -> transaction.get(ref) }
+          val target = currentCandidates.firstOrNull {
+            it.id == entry.id && it.getString("status") == VynozaChallengeEntryStatus.APPROVED.wireValue
+          } ?: throw IllegalStateException("Only an approved entry can be selected as the winner.")
+          currentCandidates.filter {
+            it.exists() && it.getString("status") == VynozaChallengeEntryStatus.APPROVED.wireValue
+          }.forEach { document ->
             transaction.update(
               document.reference,
               mapOf(
