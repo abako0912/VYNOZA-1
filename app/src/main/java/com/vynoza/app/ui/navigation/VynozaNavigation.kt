@@ -96,6 +96,8 @@ import com.vynoza.app.push.VynozaNotificationDisplayHelper
 import com.vynoza.app.push.VynozaPushSyncSource
 import com.vynoza.app.data.admin.WorkerAdminUsersRepository
 import com.vynoza.app.data.admin.WorkerAdminVerifiedAccountsRepository
+import com.vynoza.app.ui.admin.AdminChallengesScreen
+import com.vynoza.app.ui.admin.AdminChallengesViewModel
 import com.vynoza.app.ui.admin.AdminDashboardScreen
 import com.vynoza.app.ui.admin.AdminDashboardViewModel
 import com.vynoza.app.ui.admin.AdminUsersScreen
@@ -132,6 +134,7 @@ import com.vynoza.app.ui.profile.PublicProfileViewModel
 import com.vynoza.app.ui.settings.SettingsScreen
 import com.vynoza.app.ui.settings.SettingsViewModel
 import com.vynoza.app.core.studio.CaptureMode
+import com.vynoza.app.data.challenges.VynozaChallengesRepository
 import com.vynoza.app.data.events.AppEventsRepository
 import com.vynoza.app.data.events.AppLauncherIconManager
 import com.vynoza.app.data.templates.AdminTemplateRepository
@@ -166,6 +169,7 @@ private const val ADMIN_DASHBOARD_ROUTE = "admin_dashboard"
 private const val ADMIN_MUSIC_ROUTE = "admin_music"
 private const val ADMIN_TEMPLATES_ROUTE = "admin_templates"
 private const val ADMIN_EVENTS_ROUTE = "admin_events"
+private const val ADMIN_CHALLENGES_ROUTE = "admin_challenges"
 private const val ADMIN_USERS_ROUTE = "admin_users"
 private const val ADMIN_VERIFIED_ROUTE = "admin_verified"
 private const val ADMIN_MODERATION_ROUTE = "admin_moderation"
@@ -760,6 +764,7 @@ internal fun VynozaMainShell(
     remember(appContext) { WorkerAdminVerifiedAccountsRepository(context = appContext) }
   val videoTemplateRepository = remember(appContext) { VideoTemplateRepository(context = appContext) }
   val adminTemplateRepository = remember(appContext) { AdminTemplateRepository(context = appContext) }
+  val challengesRepository = remember(appContext) { VynozaChallengesRepository(context = appContext) }
   val appEventsRepository =
     remember(appContext, resolvedMediaStorageService) {
       AppEventsRepository(
@@ -1116,6 +1121,7 @@ internal fun VynozaMainShell(
         currentRoute == ADMIN_MUSIC_ROUTE ||
         currentRoute == ADMIN_TEMPLATES_ROUTE ||
         currentRoute == ADMIN_EVENTS_ROUTE ||
+        currentRoute == ADMIN_CHALLENGES_ROUTE ||
         currentRoute == ADMIN_USERS_ROUTE ||
         currentRoute == ADMIN_VERIFIED_ROUTE ||
         currentRoute == ADMIN_MODERATION_ROUTE ||
@@ -1807,9 +1813,10 @@ internal fun VynozaMainShell(
                   }
                 },
                 onOpenFestivalEvents = {
-                  navController.navigate(ADMIN_EVENTS_ROUTE) {
-                    launchSingleTop = true
-                  }
+                  navController.navigate(ADMIN_EVENTS_ROUTE) { launchSingleTop = true }
+                },
+                onOpenChallenges = {
+                  navController.navigate(ADMIN_CHALLENGES_ROUTE) { launchSingleTop = true }
                 },
               )
             }
@@ -1827,6 +1834,19 @@ internal fun VynozaMainShell(
               AdminFestivalEventsScreen(
                 viewModel = adminEventsVm,
                 onBack = { navController.popBackStack(ADMIN_EVENTS_ROUTE, inclusive = true) },
+              )
+            }
+
+            composable(ADMIN_CHALLENGES_ROUTE) {
+              val challengesVm: AdminChallengesViewModel = viewModel(
+                key = "admin_challenges_$currentUserId",
+                factory = viewModelFactory {
+                  initializer { AdminChallengesViewModel(source = challengesRepository) }
+                },
+              )
+              AdminChallengesScreen(
+                viewModel = challengesVm,
+                onBack = { navController.popBackStack(ADMIN_CHALLENGES_ROUTE, inclusive = true) },
               )
             }
 
