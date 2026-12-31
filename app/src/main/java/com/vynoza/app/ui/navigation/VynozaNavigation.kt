@@ -111,6 +111,7 @@ import com.vynoza.app.ui.auth.VynozaAuthPromptDialog
 import com.vynoza.app.ui.create.CreateViewModel
 import com.vynoza.app.ui.discover.DiscoverScreen
 import com.vynoza.app.ui.discover.DiscoverViewModel
+import com.vynoza.app.ui.challenges.ChallengeParticipantScreen
 import com.vynoza.app.ui.home.HomeScreen
 import com.vynoza.app.ui.home.HomeViewModel
 import com.vynoza.app.ui.music.AdminLoginScreen
@@ -170,6 +171,7 @@ private const val ADMIN_MUSIC_ROUTE = "admin_music"
 private const val ADMIN_TEMPLATES_ROUTE = "admin_templates"
 private const val ADMIN_EVENTS_ROUTE = "admin_events"
 private const val ADMIN_CHALLENGES_ROUTE = "admin_challenges"
+private const val CHALLENGE_PARTICIPANT_ROUTE = "challenge/{challengeId}"
 private const val ADMIN_USERS_ROUTE = "admin_users"
 private const val ADMIN_VERIFIED_ROUTE = "admin_verified"
 private const val ADMIN_MODERATION_ROUTE = "admin_moderation"
@@ -1122,6 +1124,7 @@ internal fun VynozaMainShell(
         currentRoute == ADMIN_TEMPLATES_ROUTE ||
         currentRoute == ADMIN_EVENTS_ROUTE ||
         currentRoute == ADMIN_CHALLENGES_ROUTE ||
+        currentRoute == CHALLENGE_PARTICIPANT_ROUTE ||
         currentRoute == ADMIN_USERS_ROUTE ||
         currentRoute == ADMIN_VERIFIED_ROUTE ||
         currentRoute == ADMIN_MODERATION_ROUTE ||
@@ -1337,7 +1340,31 @@ internal fun VynozaMainShell(
                 isGuest = isGuest,
                 onRequireAuth = requireGuestAuth,
                 challengesSource = challengesRepository,
+                onOpenChallenge = { challengeId ->
+                  if (isGuest) requireGuestAuth()
+                  else navController.navigate("challenge/${Uri.encode(challengeId)}") { launchSingleTop = true }
+                },
               )
+            }
+
+            composable(
+              route = CHALLENGE_PARTICIPANT_ROUTE,
+              arguments = listOf(navArgument("challengeId") { type = NavType.StringType }),
+            ) { entry ->
+              if (isGuest) {
+                LaunchedEffect(Unit) {
+                  requireGuestAuth()
+                  navController.popBackStack()
+                }
+              } else {
+                ChallengeParticipantScreen(
+                  challengeId = entry.arguments?.getString("challengeId").orEmpty(),
+                  currentUserId = currentUserId,
+                  challengesSource = challengesRepository,
+                  videoSource = videoSource,
+                  onBack = { navController.popBackStack() },
+                )
+              }
             }
 
             composable(CREATE_HUB_ROUTE) {
