@@ -1,6 +1,8 @@
 package com.vynoza.app.ui.admin
 
 import android.app.DatePickerDialog
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -9,6 +11,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -17,6 +24,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -31,9 +39,19 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import coil.compose.AsyncImage
+import com.google.firebase.firestore.FirebaseFirestore
+import com.google.firebase.firestore.toObject
+import com.vynoza.app.R
+import com.vynoza.app.core.model.UserPublicProfile
+import com.vynoza.app.core.model.VideoPost
+import kotlinx.coroutines.tasks.await
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vynoza.app.core.challenges.VynozaChallenge
@@ -51,6 +69,24 @@ fun AdminChallengesScreen(
 ) {
   val state by viewModel.uiState.collectAsStateWithLifecycle()
   val context = LocalContext.current
+  val entryDetails = remember { mutableStateMapOf<String, Pair<UserPublicProfile?, VideoPost?>>() }
+  LaunchedEffect(state.entries) {
+    val databaseId = context.getString(R.string.firestore_database_id)
+    val db = FirebaseFirestore.getInstance(databaseId)
+    state.entries.forEach { entry ->
+      if (!entryDetails.containsKey(entry.id)) {
+        val profile = runCatching {
+          db.collection("users_public").document(entry.userId).get().await()
+            .takeIf { it.exists() }?.toObject<UserPublicProfile>()
+        }.getOrNull()
+        val video = runCatching {
+          db.collection("videos").document(entry.videoId).get().await()
+            .takeIf { it.exists() }?.toObject<VideoPost>()
+        }.getOrNull()
+        entryDetails[entry.id] = profile to video
+      }
+    }
+  }
   Surface(color = MaterialTheme.colorScheme.background, modifier = Modifier.fillMaxSize()) {
     Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
       Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -80,10 +116,61 @@ fun AdminChallengesScreen(
         LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
           items(state.entries, key = { it.id }) { entry ->
             Card {
-              Column(Modifier.padding(12.dp)) {
-                Text("Creator: ${entry.userId}")
-                Text("Video: ${entry.videoId}")
-                Text("Status: ${entry.status}")
+              Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                val details = entryDetails[entry.id]
+                val profile = details?.first
+                val video = details?.second
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                  AsyncImage(
+                    model = profile?.avatarUrl,
+                    contentDescription = "Creator profile photo",
+                    modifier = Modifier.size(48.dp).clip(CircleShape),
+                    contentScale = ContentScale.Crop,
+                  )
+                  Column(Modifier.weight(1f)) {
+                    Text(
+                      profile?.displayName?.takeIf { it.isNotBlank() }
+                        ?: video?.authorUsername?.takeIf { it.isNotBlank() }
+                        ?: "VYNOZA creator",
+                      style = MaterialTheme.typography.titleMedium,
+                    )
+                    Text(
+                      profile?.username?.takeIf { it.isNotBlank() }?.let { "@$it" }
+                        ?: video?.authorUsername?.takeIf { it.isNotBlank() }?.let { "@$it" }
+                        ?: "Creator profile unavailable",
+                      style = MaterialTheme.typography.bodySmall,
+                    )
+                  }
+                  Text(entry.status.uppercase(), style = MaterialTheme.typography.labelMedium,
+                    color = when (entry.status) {
+                      VynozaChallengeEntryStatus.APPROVED.wireValue -> MaterialTheme.colorScheme.primary
+                      VynozaChallengeEntryStatus.REJECTED.wireValue -> MaterialTheme.colorScheme.error
+                      else -> MaterialTheme.colorScheme.tertiary
+                    })
+                }
+                if (video != null) {
+                  Text(video.caption.ifBlank { entry.caption }.ifBlank { "No caption" },
+                    style = MaterialTheme.typography.bodyMedium)
+                  AssistChip(
+                    onClick = {
+                      val url = video.playbackUrl?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
+                      if (url != null) {
+                        runCatching {
+                          context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                            setDataAndType(Uri.parse(url), "video/*")
+                          })
+                        }
+                      }
+                    },
+                    enabled = !video.playbackUrl.isNullOrBlank(),
+                    label = { Text(if (video.playbackUrl.isNullOrBlank()) "Video unavailable" else "▶  Watch submitted video") },
+                  )
+                } else {
+                  Text("Loading video details…", style = MaterialTheme.typography.bodySmall)
+                }
+                if (entry.caption.isNotBlank() && entry.caption != video?.caption) {
+                  Text("Challenge note: ${entry.caption}", style = MaterialTheme.typography.bodySmall)
+                }
                 if (entry.winner) {
                   Text("CHALLENGE WINNER", color = MaterialTheme.colorScheme.primary,
                     style = MaterialTheme.typography.labelLarge)
