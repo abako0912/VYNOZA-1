@@ -9,6 +9,7 @@ import com.vynoza.app.core.challenges.VynozaChallengeEntry
 import com.vynoza.app.core.challenges.VynozaChallengeMode
 import com.vynoza.app.core.challenges.VynozaChallengeStatus
 import com.vynoza.app.data.challenges.VynozaChallengesSource
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -57,6 +58,7 @@ data class AdminChallengesUiState(
 class AdminChallengesViewModel(
   private val source: VynozaChallengesSource,
 ) : ViewModel() {
+  private var entriesJob: Job? = null
   private val _uiState = MutableStateFlow(AdminChallengesUiState())
   val uiState: StateFlow<AdminChallengesUiState> = _uiState.asStateFlow()
 
@@ -126,8 +128,9 @@ class AdminChallengesViewModel(
   }
 
   fun showEntries(challenge: VynozaChallenge) {
+    entriesJob?.cancel()
     _uiState.update { it.copy(selectedChallengeId = challenge.id, entries = emptyList(), message = null) }
-    viewModelScope.launch {
+    entriesJob = viewModelScope.launch {
       source.observeEntries(challenge.id).collect { entries ->
         if (_uiState.value.selectedChallengeId == challenge.id) _uiState.update { it.copy(entries = entries) }
       }
@@ -142,5 +145,9 @@ class AdminChallengesViewModel(
     }
   }
 
-  fun hideEntries() { _uiState.update { it.copy(selectedChallengeId = null, entries = emptyList()) } }
+  fun hideEntries() {
+    entriesJob?.cancel()
+    entriesJob = null
+    _uiState.update { it.copy(selectedChallengeId = null, entries = emptyList()) }
+  }
 }
