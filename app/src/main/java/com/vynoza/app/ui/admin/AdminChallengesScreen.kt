@@ -84,11 +84,20 @@ fun AdminChallengesScreen(
                 Text("Creator: ${entry.userId}")
                 Text("Video: ${entry.videoId}")
                 Text("Status: ${entry.status}")
+                if (entry.winner) {
+                  Text("CHALLENGE WINNER", color = MaterialTheme.colorScheme.primary,
+                    style = MaterialTheme.typography.labelLarge)
+                }
                 if (entry.status == VynozaChallengeEntryStatus.PENDING.wireValue) {
                   Row {
                     TextButton(onClick = { viewModel.review(entry, true) }) { Text("Approve") }
                     TextButton(onClick = { viewModel.review(entry, false) }) { Text("Reject") }
                   }
+                } else if (entry.status == VynozaChallengeEntryStatus.APPROVED.wireValue) {
+                  TextButton(
+                    onClick = { viewModel.selectWinner(entry) },
+                    enabled = !entry.winner,
+                  ) { Text(if (entry.winner) "Selected winner" else "Select as winner") }
                 }
               }
             }
