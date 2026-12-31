@@ -30,6 +30,7 @@ import java.util.Date
 interface VynozaChallengesSource {
   fun observeEnabledChallenges(): Flow<List<VynozaChallenge>>
   fun observeEntries(challengeId: String): Flow<List<VynozaChallengeEntry>>
+  fun observeMyEntry(challengeId: String): Flow<VynozaChallengeEntry?>
   suspend fun listAllChallenges(): Result<List<VynozaChallenge>>
   suspend fun saveChallenge(challenge: VynozaChallenge, isNew: Boolean): Result<VynozaChallenge>
   suspend fun setChallengeEnabled(challenge: VynozaChallenge, enabled: Boolean): Result<Unit>
