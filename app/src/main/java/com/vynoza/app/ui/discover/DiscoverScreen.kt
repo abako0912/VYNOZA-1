@@ -279,19 +279,38 @@ fun DiscoverScreen(
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+          Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
             Icon(Icons.Rounded.Explore, contentDescription = null, tint = VynozaLavenderSoft)
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-              Text("VYNOZA CHALLENGES", style = MaterialTheme.typography.titleSmall, color = VynozaLavenderSoft)
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+              Text(
+                "VYNOZA CHALLENGES",
+                style = MaterialTheme.typography.titleSmall,
+                color = VynozaLavenderSoft,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
               Text(
                 if (activeChallenges.isEmpty()) "Discover official community challenges"
                 else "${activeChallenges.size} active challenge(s) • Join now",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
               )
             }
           }
-          Text("EXPLORE", style = MaterialTheme.typography.labelLarge, color = VynozaLavenderSoft)
+          Text(
+            "EXPLORE",
+            style = MaterialTheme.typography.labelMedium,
+            color = VynozaLavenderSoft,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.padding(start = 8.dp),
+          )
         }
       }
 
