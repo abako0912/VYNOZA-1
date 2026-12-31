@@ -110,6 +110,7 @@ import com.vynoza.app.ui.theme.VynozaRoseAccent
 import com.vynoza.app.ui.theme.VynozaSurfaceDeep
 import com.vynoza.app.ui.theme.VynozaSurfaceElevated
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
 
 @Composable
@@ -151,7 +152,9 @@ fun HomeScreen(
   var homeChallenges by remember { mutableStateOf<List<VynozaChallenge>>(emptyList()) }
   LaunchedEffect(challengesSource) {
     val source = challengesSource ?: return@LaunchedEffect
-    source.observeEnabledChallenges().collect { homeChallenges = it }
+    source.observeEnabledChallenges()
+      .catch { homeChallenges = emptyList() }
+      .collect { homeChallenges = it }
   }
   val shareUnavailableMsg = stringResource(R.string.share_unavailable)
   val downloadCreatorDisabledMsg = stringResource(R.string.video_download_creator_disabled)
