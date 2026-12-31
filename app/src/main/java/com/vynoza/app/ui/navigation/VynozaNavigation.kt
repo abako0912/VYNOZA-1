@@ -1334,6 +1334,7 @@ internal fun VynozaMainShell(
                 onOpenCreatorProfile = ::openCreatorProfile,
                 isGuest = isGuest,
                 onRequireAuth = requireGuestAuth,
+                challengesSource = challengesRepository,
               )
             }
 
