@@ -1,5 +1,6 @@
 package com.vynoza.app.ui.discover
 
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -257,6 +258,38 @@ fun DiscoverScreen(
           selected = selectedFilter == DiscoverFilter.VIDEOS,
           onClick = { viewModel.selectFilter(DiscoverFilter.VIDEOS) },
         )
+      }
+
+      Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = VynozaSurfaceElevated,
+        border = BorderStroke(1.dp, VynozaPurplePrimary.copy(alpha = 0.65f)),
+        modifier = Modifier.fillMaxWidth().padding(top = 10.dp).testTag("discover_challenges_button"),
+        onClick = {
+          val challenge = activeChallenges.firstOrNull()
+          if (challenge != null) onOpenChallenge(challenge.id)
+          else Toast.makeText(context, "No active challenges right now. Please check back soon.", Toast.LENGTH_SHORT).show()
+        },
+      ) {
+        Row(
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Icon(Icons.Rounded.Explore, contentDescription = null, tint = VynozaLavenderSoft)
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+              Text("VYNOZA CHALLENGES", style = MaterialTheme.typography.titleSmall, color = VynozaLavenderSoft)
+              Text(
+                if (activeChallenges.isEmpty()) "Discover official community challenges"
+                else "${activeChallenges.size} active challenge(s) • Join now",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+          }
+          Text("EXPLORE", style = MaterialTheme.typography.labelLarge, color = VynozaLavenderSoft)
+        }
       }
 
       if (actionError != null) {
