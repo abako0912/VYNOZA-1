@@ -56,6 +56,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.flow.catch
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vynoza.app.R
 import com.vynoza.app.core.challenges.VynozaChallenge
@@ -103,7 +104,9 @@ fun DiscoverScreen(
 
   LaunchedEffect(challengesSource) {
     val source = challengesSource ?: return@LaunchedEffect
-    source.observeEnabledChallenges().collect { activeChallenges = it }
+    source.observeEnabledChallenges()
+      .catch { activeChallenges = emptyList() }
+      .collect { activeChallenges = it }
   }
 
   LaunchedEffect(Unit) {
