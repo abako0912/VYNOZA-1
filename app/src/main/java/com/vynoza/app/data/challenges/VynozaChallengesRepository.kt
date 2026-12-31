@@ -104,6 +104,54 @@ class VynozaChallengesRepository internal constructor(
     awaitClose { registration.remove() }
   }
 
+  override fun observeApprovedEntries(challengeId: String): Flow<List<VynozaChallengeEntry>> = callbackFlow {
+    val cleanId = challengeId.trim()
+    if (!isValidId(cleanId)) {
+      trySend(emptyList())
+      close()
+      return@callbackFlow
+    }
+    val registration = firestoreProvider()
+      .collection(COLLECTION_CHALLENGES)
+      .document(cleanId)
+      .collection(COLLECTION_ENTRIES)
+      .whereEqualTo("status", VynozaChallengeEntryStatus.APPROVED.wireValue)
+      .limit(200)
+      .addSnapshotListener(MetadataChanges.INCLUDE) { snapshot, error ->
+        if (error != null) {
+          Log.w(TAG, "Approved challenge entries listener failed: ${error.code}", error)
+          close(error)
+          return@addSnapshotListener
+        }
+        trySend(snapshot?.documents.orEmpty().mapNotNull(::parseEntry))
+      }
+    awaitClose { registration.remove() }
+  }
+
+  override fun observeMyEntry(challengeId: String): Flow<VynozaChallengeEntry?> = callbackFlow {
+    val cleanId = challengeId.trim()
+    val uid = currentUserIdProvider()?.trim().orEmpty()
+    if (!isValidId(cleanId) || uid.isBlank()) {
+      trySend(null)
+      close()
+      return@callbackFlow
+    }
+    val registration = firestoreProvider()
+      .collection(COLLECTION_CHALLENGES)
+      .document(cleanId)
+      .collection(COLLECTION_ENTRIES)
+      .document(uid)
+      .addSnapshotListener(MetadataChanges.INCLUDE) { snapshot, error ->
+        if (error != null) {
+          Log.w(TAG, "Own challenge entry listener failed: ${error.code}", error)
+          close(error)
+          return@addSnapshotListener
+        }
+        trySend(snapshot?.takeIf { it.exists() }?.let(::parseEntry))
+      }
+    awaitClose { registration.remove() }
+  }
+
   override suspend fun listAllChallenges(): Result<List<VynozaChallenge>> =
     withContext(ioDispatcher) {
       try {
