@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.weight
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -49,6 +50,7 @@ import coil.compose.AsyncImage
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.toObject
 import com.vynoza.app.R
+import com.vynoza.app.ui.components.resolveCloudinaryThumbnailUrl
 import com.vynoza.app.core.model.UserPublicProfile
 import com.vynoza.app.core.model.VideoPost
 import kotlinx.coroutines.tasks.await
@@ -151,6 +153,14 @@ fun AdminChallengesScreen(
                 if (video != null) {
                   Text(video.caption.ifBlank { entry.caption }.ifBlank { "No caption" },
                     style = MaterialTheme.typography.bodyMedium)
+                  resolveCloudinaryThumbnailUrl(video.playbackUrl)?.let { thumbnail ->
+                    AsyncImage(
+                      model = thumbnail,
+                      contentDescription = "Submitted challenge video preview",
+                      modifier = Modifier.fillMaxWidth().height(170.dp),
+                      contentScale = ContentScale.Crop,
+                    )
+                  }
                   AssistChip(
                     onClick = {
                       val url = video.playbackUrl?.takeIf { it.startsWith("https://") || it.startsWith("http://") }
