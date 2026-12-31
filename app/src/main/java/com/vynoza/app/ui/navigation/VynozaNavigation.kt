@@ -1310,6 +1310,8 @@ internal fun VynozaMainShell(
                 activeEvent = activeEventState.activeEvent,
                 isEventBannerDismissed = activeEventState.isBannerDismissed,
                 onDismissEventBanner = activeEventController::dismissActiveBanner,
+                challengesSource = challengesRepository,
+                onOpenChallenges = { navigateTo(VynozaDestination.DISCOVER.route) },
               )
             }
 
