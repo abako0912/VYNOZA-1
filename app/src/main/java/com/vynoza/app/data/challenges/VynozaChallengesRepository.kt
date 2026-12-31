@@ -38,6 +38,7 @@ interface VynozaChallengesSource {
   suspend fun deleteChallenge(challengeId: String): Result<Unit>
   suspend fun submitEntry(challengeId: String, videoId: String, caption: String): Result<VynozaChallengeEntry>
   suspend fun reviewEntry(entry: VynozaChallengeEntry, approved: Boolean): Result<Unit>
+  suspend fun selectWinner(entry: VynozaChallengeEntry): Result<Unit>
 }
 
 class VynozaChallengesRepository internal constructor(
@@ -336,6 +337,41 @@ class VynozaChallengesRepository internal constructor(
     }
   }
 
+  override suspend fun selectWinner(entry: VynozaChallengeEntry): Result<Unit> =
+    withContext(ioDispatcher) {
+      try {
+        val uid = requireUserId()
+        require(isValidId(entry.challengeId) && isValidId(entry.id)) { "Invalid challenge entry." }
+        val entries = firestoreProvider().collection(COLLECTION_CHALLENGES)
+          .document(entry.challengeId).collection(COLLECTION_ENTRIES)
+        val approvedQuery = entries
+          .whereEqualTo("status", VynozaChallengeEntryStatus.APPROVED.wireValue)
+          .limit(500)
+        firestoreProvider().runTransaction { transaction ->
+          val snapshot = transaction.get(approvedQuery)
+          val target = snapshot.documents.firstOrNull { it.id == entry.id }
+            ?: throw IllegalStateException("Only an approved entry can be selected as the winner.")
+          snapshot.documents.forEach { document ->
+            transaction.update(
+              document.reference,
+              mapOf(
+                "winner" to (document.id == target.id),
+                "winnerSelectedByUid" to uid,
+                "winnerSelectedAt" to FieldValue.serverTimestamp(),
+              ),
+            )
+          }
+          Unit
+        }.await()
+        Result.success(Unit)
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        Log.e(TAG, "selectWinner failed for challenge ${entry.challengeId}", e)
+        Result.failure(mapFirestoreException(e, "select challenge winner"))
+      }
+    }
+
   private fun parseChallenge(doc: DocumentSnapshot): VynozaChallenge? {
     val title = doc.getString("title")?.trim().orEmpty()
     val startsAt = doc.getTimestamp("startsAt") ?: return null
@@ -371,6 +407,9 @@ class VynozaChallengesRepository internal constructor(
       caption = doc.getString("caption").orEmpty(),
       status = doc.getString("status") ?: VynozaChallengeEntryStatus.PENDING.wireValue,
       reviewedByUid = doc.getString("reviewedByUid").orEmpty(),
+      winner = doc.getBoolean("winner") == true,
+      winnerSelectedByUid = doc.getString("winnerSelectedByUid").orEmpty(),
+      winnerSelectedAt = doc.getTimestamp("winnerSelectedAt"),
       submittedAt = doc.getTimestamp("submittedAt"),
       reviewedAt = doc.getTimestamp("reviewedAt"),
     )
