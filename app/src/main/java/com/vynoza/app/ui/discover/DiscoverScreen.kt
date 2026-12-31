@@ -86,6 +86,7 @@ fun DiscoverScreen(
   isGuest: Boolean = false,
   onRequireAuth: () -> Unit = {},
   challengesSource: VynozaChallengesSource? = null,
+  onOpenChallenge: (String) -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
@@ -312,7 +313,7 @@ fun DiscoverScreen(
                   shape = RoundedCornerShape(16.dp),
                   color = VynozaSurfaceElevated,
                   border = BorderStroke(1.dp, VynozaPurplePrimary.copy(alpha = 0.35f)),
-                  modifier = Modifier.fillMaxWidth().testTag("discover_challenge_${challenge.id}"),
+                  modifier = Modifier.fillMaxWidth().clickable { onOpenChallenge(challenge.id) }.testTag("discover_challenge_${challenge.id}"),
                 ) {
                   Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                     Text(challenge.title, style = MaterialTheme.typography.titleMedium, color = VynozaLavenderSoft)
