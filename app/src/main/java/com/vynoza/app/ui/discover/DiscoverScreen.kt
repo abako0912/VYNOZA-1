@@ -264,12 +264,15 @@ fun DiscoverScreen(
         shape = RoundedCornerShape(14.dp),
         color = VynozaSurfaceElevated,
         border = BorderStroke(1.dp, VynozaPurplePrimary.copy(alpha = 0.65f)),
-        modifier = Modifier.fillMaxWidth().padding(top = 10.dp).testTag("discover_challenges_button"),
-        onClick = {
-          val challenge = activeChallenges.firstOrNull()
-          if (challenge != null) onOpenChallenge(challenge.id)
-          else Toast.makeText(context, "No active challenges right now. Please check back soon.", Toast.LENGTH_SHORT).show()
-        },
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(top = 10.dp)
+          .clickable {
+            val challenge = activeChallenges.firstOrNull()
+            if (challenge != null) onOpenChallenge(challenge.id)
+            else Toast.makeText(context, "No active challenges right now. Please check back soon.", Toast.LENGTH_SHORT).show()
+          }
+          .testTag("discover_challenges_button"),
       ) {
         Row(
           modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
