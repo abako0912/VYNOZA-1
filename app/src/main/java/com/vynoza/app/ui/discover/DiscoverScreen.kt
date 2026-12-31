@@ -320,7 +320,7 @@ fun DiscoverScreen(
                     Text("${challenge.category} • ${challenge.cadence.replaceFirstChar { it.uppercase() }}", style = MaterialTheme.typography.labelSmall)
                     Text(challenge.description, style = MaterialTheme.typography.bodySmall, maxLines = 3, overflow = TextOverflow.Ellipsis)
                     Text(
-                      if (challenge.mode == "in_app_only") "VYNOZA Originals • Record inside VYNOZA" else "Open Challenge • Upload your own video",
+                      if (challenge.mode == "in_app_only") "VYNOZA Originals • Coming soon" else "Open Challenge • Upload your own video",
                       style = MaterialTheme.typography.labelSmall,
                     )
                     Text("Ends: ${challenge.endsAt?.toDate()?.let { java.text.DateFormat.getDateTimeInstance().format(it) } ?: "Date to be announced"}", style = MaterialTheme.typography.labelSmall)
