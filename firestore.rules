@@ -1260,10 +1260,9 @@ service cloud.firestore {
                          get(/databases/$(database)/documents/videos/$(incoming().videoId)).data.status == 'ready' &&
                          get(/databases/$(database)/documents/videos/$(incoming().videoId)).data.visibility == 'public' &&
                          get(/databases/$(database)/documents/videos/$(incoming().videoId)).data.get('moderationHidden', false) == false &&
-                         (
-                           get(/databases/$(database)/documents/vynoza_challenges/$(challengeId)).data.mode == 'open_upload' ||
-                           get(/databases/$(database)/documents/videos/$(incoming().videoId)).data.deliveryType == 'authenticated'
-                         );
+                         // Originals stay closed until a trusted server-issued camera attestation exists.
+                         get(/databases/$(database)/documents/vynoza_challenges/$(challengeId)).data.mode == 'open_upload' &&
+                         incoming().submittedAt == request.time;
 
         allow update: if isLibraryOwner() &&
                          incoming().entryId == existing().entryId &&
