@@ -89,6 +89,9 @@ data class VynozaChallengeEntry(
   val caption: String = "",
   val status: String = VynozaChallengeEntryStatus.PENDING.wireValue,
   val reviewedByUid: String = "",
+  val winner: Boolean = false,
+  val winnerSelectedByUid: String = "",
+  val winnerSelectedAt: Timestamp? = null,
   @ServerTimestamp val submittedAt: Timestamp? = null,
   val reviewedAt: Timestamp? = null,
 )
