@@ -958,7 +958,7 @@ fun HomeScreen(
         modifier = Modifier
           .align(Alignment.TopCenter)
           .fillMaxWidth()
-          .padding(start = 14.dp, end = 14.dp, top = 72.dp)
+          .padding(start = 14.dp, end = 14.dp, top = 112.dp)
           .clickable(onClick = onOpenChallenges)
           .testTag("home_official_challenge_banner"),
       ) {
@@ -982,7 +982,15 @@ fun HomeScreen(
               color = Color.White.copy(alpha = 0.78f),
             )
           }
-          Text("EXPLORE", style = MaterialTheme.typography.labelLarge, color = VynozaLavenderSoft, fontWeight = FontWeight.Bold)
+          Text(
+            "EXPLORE",
+            style = MaterialTheme.typography.labelMedium,
+            color = VynozaLavenderSoft,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.padding(start = 8.dp),
+          )
         }
       }
     }
