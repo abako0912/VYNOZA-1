@@ -82,6 +82,8 @@ import com.vynoza.app.core.model.StoryPost
 import com.vynoza.app.core.model.UiState
 import com.vynoza.app.core.model.UserPublicProfile
 import com.vynoza.app.core.model.VideoPost
+import com.vynoza.app.core.challenges.VynozaChallenge
+import com.vynoza.app.data.challenges.VynozaChallengesSource
 import com.vynoza.app.data.media.VideoDownloadHelper
 import com.vynoza.app.data.media.VideoDownloadResult
 import com.vynoza.app.data.media.VynozaVideoCache
@@ -108,6 +110,7 @@ import com.vynoza.app.ui.theme.VynozaRoseAccent
 import com.vynoza.app.ui.theme.VynozaSurfaceDeep
 import com.vynoza.app.ui.theme.VynozaSurfaceElevated
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.launch
 
 @Composable
@@ -130,6 +133,8 @@ fun HomeScreen(
   activeEvent: AppEvent? = null,
   isEventBannerDismissed: Boolean = false,
   onDismissEventBanner: () -> Unit = {},
+  challengesSource: VynozaChallengesSource? = null,
+  onOpenChallenges: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
@@ -144,6 +149,34 @@ fun HomeScreen(
   val followingUserIds by viewModel.followingUserIds.collectAsStateWithLifecycle()
   val actionError by viewModel.actionError.collectAsStateWithLifecycle()
   val commentsState by viewModel.commentsState.collectAsStateWithLifecycle()
+  var homeChallenges by remember { mutableStateOf<List<VynozaChallenge>>(emptyList()) }
+  val challengeNoticePrefs = remember(context) {
+    context.getSharedPreferences("vynoza_challenge_notices", 0)
+  }
+  val challengeNoticeKey = remember(viewModel.actorUserId) {
+    "seen_${viewModel.actorUserId.ifBlank { "device" }}"
+  }
+  var seenChallengeIds by remember(challengeNoticePrefs, challengeNoticeKey) {
+    mutableStateOf(
+      challengeNoticePrefs.getStringSet(challengeNoticeKey, emptySet()).orEmpty().toSet()
+    )
+  }
+  val latestActiveChallenge = homeChallenges.maxByOrNull {
+    it.createdAt?.toDate()?.time ?: it.startsAt?.toDate()?.time ?: 0L
+  }
+  val newChallengeNotice =
+    latestActiveChallenge?.takeIf { it.id.isNotBlank() && it.id !in seenChallengeIds }
+  val markChallengeNoticeSeen: (String) -> Unit = { challengeId ->
+    val updatedSeenIds = seenChallengeIds + challengeId
+    seenChallengeIds = updatedSeenIds
+    challengeNoticePrefs.edit().putStringSet(challengeNoticeKey, updatedSeenIds).apply()
+  }
+  LaunchedEffect(challengesSource) {
+    val source = challengesSource ?: return@LaunchedEffect
+    source.observeEnabledChallenges()
+      .catch { homeChallenges = emptyList() }
+      .collect { homeChallenges = it }
+  }
   val shareUnavailableMsg = stringResource(R.string.share_unavailable)
   val downloadCreatorDisabledMsg = stringResource(R.string.video_download_creator_disabled)
   val downloadStartedMsg = stringResource(R.string.home_download_started)
@@ -755,6 +788,39 @@ fun HomeScreen(
             },
             modifier = Modifier.testTag("home_tab_drama"),
           )
+          Surface(
+            onClick = {
+              newChallengeNotice?.id?.let(markChallengeNoticeSeen)
+              onOpenChallenges()
+            },
+            shape = RoundedCornerShape(999.dp),
+            color = VynozaPurplePrimary.copy(alpha = 0.22f),
+            border = BorderStroke(1.dp, VynozaPurplePrimary.copy(alpha = 0.8f)),
+            modifier = Modifier
+              .minimumInteractiveComponentSize()
+              .testTag("home_challenges_top_button"),
+          ) {
+            Row(
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.VideoLibrary,
+                contentDescription = null,
+                tint = VynozaLavenderSoft,
+                modifier = Modifier.size(16.dp),
+              )
+              Text(
+                "Challenges",
+                color = VynozaLavenderSoft,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                softWrap = false,
+              )
+            }
+          }
           HomeTopNavTab(
             label = stringResource(R.string.home_tab_community),
             selected = selectedTab == HomeFeedTab.COMMUNITY,
@@ -847,6 +913,17 @@ fun HomeScreen(
         )
       }
 
+      newChallengeNotice?.let { challenge ->
+        HomeNewChallengeBanner(
+          challenge = challenge,
+          onOpen = {
+            markChallengeNoticeSeen(challenge.id)
+            onOpenChallenges()
+          },
+          onDismiss = { markChallengeNoticeSeen(challenge.id) },
+        )
+      }
+
       AnimatedVisibility(
         visible = activeEvent != null && !isEventBannerDismissed,
         enter = fadeIn() + scaleIn(initialScale = 0.96f),
@@ -934,6 +1011,63 @@ fun HomeScreen(
             }
           }
         }
+      }
+    }
+
+  }
+}
+
+@Composable
+private fun HomeNewChallengeBanner(
+  challenge: VynozaChallenge,
+  onOpen: () -> Unit,
+  onDismiss: () -> Unit,
+) {
+  Surface(
+    shape = RoundedCornerShape(16.dp),
+    color = VynozaSurfaceElevated.copy(alpha = 0.96f),
+    border = BorderStroke(1.dp, VynozaPurplePrimary.copy(alpha = 0.7f)),
+    modifier = Modifier.fillMaxWidth().testTag("home_new_challenge_banner"),
+  ) {
+    Row(
+      modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      Column(
+        modifier = Modifier.weight(1f).clickable(onClick = onOpen).padding(vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+      ) {
+        Text(
+          text = "NEW VYNOZA CHALLENGE",
+          style = MaterialTheme.typography.labelSmall,
+          color = VynozaLavenderSoft,
+          fontWeight = FontWeight.Bold,
+        )
+        Text(
+          text = challenge.title,
+          style = MaterialTheme.typography.titleSmall,
+          color = MaterialTheme.colorScheme.onSurface,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+          text = "${challenge.category} • Tap to explore",
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
+      IconButton(
+        onClick = onDismiss,
+        modifier = Modifier.size(40.dp).testTag("home_dismiss_new_challenge_banner"),
+      ) {
+        Icon(
+          imageVector = Icons.Rounded.Close,
+          contentDescription = "Dismiss new challenge",
+          tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
       }
     }
   }

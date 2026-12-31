@@ -1,5 +1,6 @@
 package com.vynoza.app.ui.discover
 
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -56,8 +57,11 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.flow.catch
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.vynoza.app.R
+import com.vynoza.app.core.challenges.VynozaChallenge
+import com.vynoza.app.data.challenges.VynozaChallengesSource
 import com.vynoza.app.core.model.UiState
 import com.vynoza.app.core.model.UserPublicProfile
 import com.vynoza.app.core.model.VideoPost
@@ -83,6 +87,8 @@ fun DiscoverScreen(
   onOpenCreatorProfile: (String) -> Unit = {},
   isGuest: Boolean = false,
   onRequireAuth: () -> Unit = {},
+  challengesSource: VynozaChallengesSource? = null,
+  onOpenChallenge: (String) -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
@@ -95,6 +101,14 @@ fun DiscoverScreen(
   val followingUserIds by viewModel.followingUserIds.collectAsStateWithLifecycle()
   val commentsState by viewModel.commentsState.collectAsStateWithLifecycle()
   var selectedVideoId by remember { mutableStateOf<String?>(null) }
+  var activeChallenges by remember { mutableStateOf<List<VynozaChallenge>>(emptyList()) }
+
+  LaunchedEffect(challengesSource) {
+    val source = challengesSource ?: return@LaunchedEffect
+    source.observeEnabledChallenges()
+      .catch { activeChallenges = emptyList() }
+      .collect { activeChallenges = it }
+  }
 
   LaunchedEffect(Unit) {
     viewModel.refreshStaleAuthorProfiles()
@@ -246,6 +260,60 @@ fun DiscoverScreen(
         )
       }
 
+      Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = VynozaSurfaceElevated,
+        border = BorderStroke(1.dp, VynozaPurplePrimary.copy(alpha = 0.65f)),
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(top = 10.dp)
+          .clickable {
+            val challenge = activeChallenges.firstOrNull()
+            if (challenge != null) onOpenChallenge(challenge.id)
+            else Toast.makeText(context, "No active challenges right now. Please check back soon.", Toast.LENGTH_SHORT).show()
+          }
+          .testTag("discover_challenges_button"),
+      ) {
+        Row(
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+          Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            Icon(Icons.Rounded.Explore, contentDescription = null, tint = VynozaLavenderSoft)
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+              Text(
+                "VYNOZA CHALLENGES",
+                style = MaterialTheme.typography.titleSmall,
+                color = VynozaLavenderSoft,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+              Text(
+                if (activeChallenges.isEmpty()) "Discover official community challenges"
+                else "${activeChallenges.size} active challenge(s) • Join now",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+          }
+          Text(
+            "EXPLORE",
+            style = MaterialTheme.typography.labelMedium,
+            color = VynozaLavenderSoft,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.padding(start = 8.dp),
+          )
+        }
+      }
+
       if (actionError != null) {
         Spacer(modifier = Modifier.height(10.dp))
         VynozaErrorCard(
@@ -275,7 +343,7 @@ fun DiscoverScreen(
 
       is UiState.Success -> {
         val data = state.data
-        if (data.creators.isEmpty() && data.videos.isEmpty()) {
+        if (data.creators.isEmpty() && data.videos.isEmpty() && activeChallenges.isEmpty()) {
           Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             VynozaEmptyStateCard(
               icon = Icons.Rounded.Explore,
@@ -289,6 +357,35 @@ fun DiscoverScreen(
             contentPadding = PaddingValues(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
           ) {
+            if (activeChallenges.isNotEmpty()) {
+              item(key = "official_challenges_header") {
+                Text(
+                  text = "Official VYNOZA Challenges",
+                  style = MaterialTheme.typography.titleMedium,
+                  color = VynozaLavenderSoft,
+                  modifier = Modifier.padding(top = 4.dp),
+                )
+              }
+              items(activeChallenges, key = { "challenge_${it.id}" }) { challenge ->
+                Surface(
+                  shape = RoundedCornerShape(16.dp),
+                  color = VynozaSurfaceElevated,
+                  border = BorderStroke(1.dp, VynozaPurplePrimary.copy(alpha = 0.35f)),
+                  modifier = Modifier.fillMaxWidth().clickable { onOpenChallenge(challenge.id) }.testTag("discover_challenge_${challenge.id}"),
+                ) {
+                  Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Text(challenge.title, style = MaterialTheme.typography.titleMedium, color = VynozaLavenderSoft)
+                    Text("${challenge.category} • ${challenge.cadence.replaceFirstChar { it.uppercase() }}", style = MaterialTheme.typography.labelSmall)
+                    Text(challenge.description, style = MaterialTheme.typography.bodySmall, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                    Text(
+                      if (challenge.mode == "in_app_only") "VYNOZA Originals • Coming soon" else "Open Challenge • Upload your own video",
+                      style = MaterialTheme.typography.labelSmall,
+                    )
+                    Text("Ends: ${challenge.endsAt?.toDate()?.let { java.text.DateFormat.getDateTimeInstance().format(it) } ?: "Date to be announced"}", style = MaterialTheme.typography.labelSmall)
+                  }
+                }
+              }
+            }
             if (data.creators.isNotEmpty()) {
               item {
                 Text(

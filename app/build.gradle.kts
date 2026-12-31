@@ -53,6 +53,8 @@ android {
       signingConfig = signingConfigs.getByName("release")
     }
     debug {
+      // Keep test builds installable alongside the production VYNOZA app.
+      applicationIdSuffix = ".test"
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
       signingConfig = signingConfigs.getByName("debugConfig")
