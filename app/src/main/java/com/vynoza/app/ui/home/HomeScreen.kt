@@ -782,7 +782,7 @@ fun HomeScreen(
               horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
               Icon(
-                imageVector = Icons.Rounded.EmojiEvents,
+                imageVector = Icons.Rounded.VideoLibrary,
                 contentDescription = null,
                 tint = VynozaLavenderSoft,
                 modifier = Modifier.size(16.dp),
