@@ -28,6 +28,7 @@ import androidx.compose.material.icons.outlined.AdminPanelSettings
 import androidx.compose.material.icons.outlined.Analytics
 import androidx.compose.material.icons.outlined.Article
 import androidx.compose.material.icons.outlined.Celebration
+import androidx.compose.material.icons.outlined.EmojiEvents
 import androidx.compose.material.icons.outlined.GppGood
 import androidx.compose.material.icons.outlined.Group
 import androidx.compose.material.icons.outlined.LibraryMusic
@@ -88,6 +89,7 @@ fun AdminDashboardScreen(
   onOpenVerifiedAccounts: (() -> Unit)? = null,
   onOpenTemplateManager: (() -> Unit)? = null,
   onOpenFestivalEvents: (() -> Unit)? = null,
+  onOpenChallenges: (() -> Unit)? = null,
   modifier: Modifier = Modifier,
 ) {
   val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -429,6 +431,18 @@ fun AdminDashboardScreen(
                       badgeColor = VynozaSuccess,
                       onClick = onOpenFestivalEvents,
                       testTag = "admin_module_events",
+                    )
+                  }
+                  if (onOpenChallenges != null) {
+                    AdminConsoleDivider()
+                    AdminConsoleRow(
+                      icon = Icons.Outlined.EmojiEvents,
+                      title = "VYNOZA Challenges",
+                      subtitle = "Create challenges and review participant entries",
+                      badge = "New",
+                      badgeColor = VynozaSuccess,
+                      onClick = onOpenChallenges,
+                      testTag = "admin_module_challenges",
                     )
                   }
                   AdminConsoleDivider()
