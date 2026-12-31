@@ -145,6 +145,18 @@ class AdminChallengesViewModel(
     }
   }
 
+  fun selectWinner(entry: VynozaChallengeEntry) {
+    viewModelScope.launch {
+      source.selectWinner(entry)
+        .onSuccess {
+          _uiState.update { it.copy(message = "Winner selected. Only one approved entry is marked as the winner.") }
+        }
+        .onFailure { e ->
+          _uiState.update { it.copy(error = e.localizedMessage ?: "Unable to select winner.") }
+        }
+    }
+  }
+
   fun hideEntries() {
     entriesJob?.cancel()
     entriesJob = null
