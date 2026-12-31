@@ -574,6 +574,7 @@ internal fun VynozaMainShell(
   val navBackStackEntry by navController.currentBackStackEntryAsState()
   val currentRoute = navBackStackEntry?.destination?.route
   var pendingEditorDraft by remember { mutableStateOf<CreateStudioDraft?>(null) }
+  var pendingChallengeId by remember { mutableStateOf<String?>(null) }
   var localTargetVideoId by remember { mutableStateOf<String?>(null) }
   var localTargetCommentId by remember { mutableStateOf<String?>(null) }
   var openSecurityAlertsInSettings by remember { mutableStateOf(false) }
@@ -628,6 +629,20 @@ internal fun VynozaMainShell(
       if (comingFromCreateHub && !textMode) {
         popUpTo(CREATE_HUB_ROUTE) { inclusive = true }
       }
+      launchSingleTop = true
+    }
+  }
+
+  fun openChallengeCamera(challengeId: String) {
+    if (isGuest) {
+      showGuestAuthPrompt = true
+      return
+    }
+    if (!sharedCreateVm.uiState.value.isPublishing) {
+      sharedCreateVm.clearSelection()
+    }
+    pendingChallengeId = challengeId
+    navController.navigate(CAMERA_STUDIO_ROUTE) {
       launchSingleTop = true
     }
   }
@@ -1363,6 +1378,7 @@ internal fun VynozaMainShell(
                   challengesSource = challengesRepository,
                   videoSource = videoSource,
                   onBack = { navController.popBackStack() },
+                  onCreateNewVideo = { openChallengeCamera(entry.arguments?.getString("challengeId").orEmpty()) },
                 )
               }
             }
@@ -1400,7 +1416,10 @@ internal fun VynozaMainShell(
                 }
                 return@composable
               }
-              val onCloseCamera: () -> Unit = { navController.popBackStack() }
+              val onCloseCamera: () -> Unit = {
+                if (pendingChallengeId != null) pendingChallengeId = null
+                navController.popBackStack()
+              }
               val onCaptureDone: (CameraCaptureOutput) -> Unit = { output ->
                 openVideoEditorWithDraft(
                   CreateStudioDraft(
@@ -1554,12 +1573,40 @@ internal fun VynozaMainShell(
                     navigateTo(VynozaDestination.HOME.route)
                   },
                   onViewPublishedPost = { videoId ->
-                    if (!sharedCreateVm.uiState.value.isPublishing) {
-                      sharedCreateVm.clearSelection()
+                    val challengeId = pendingChallengeId
+                    if (challengeId != null) {
+                      val entryCaption = sharedCreateVm.uiState.value.caption
+                      shellScope.launch {
+                        val result = challengesRepository.submitEntry(challengeId, videoId, entryCaption)
+                        pendingChallengeId = null
+                        if (!sharedCreateVm.uiState.value.isPublishing) {
+                          sharedCreateVm.clearSelection()
+                        }
+                        pendingEditorDraft = null
+                        navController.popBackStack()
+                        if (result.isFailure) {
+                          android.widget.Toast.makeText(
+                            appContext,
+                            result.exceptionOrNull()?.localizedMessage
+                              ?: "Your video was published, but challenge submission failed. Select that video from your existing videos.",
+                            android.widget.Toast.LENGTH_LONG,
+                          ).show()
+                        } else {
+                          android.widget.Toast.makeText(
+                            appContext,
+                            "Your video was published and submitted to the challenge for review.",
+                            android.widget.Toast.LENGTH_LONG,
+                          ).show()
+                        }
+                      }
+                    } else {
+                      if (!sharedCreateVm.uiState.value.isPublishing) {
+                        sharedCreateVm.clearSelection()
+                      }
+                      pendingEditorDraft = null
+                      localTargetVideoId = videoId.takeIf { it.isNotBlank() }
+                      navigateTo(VynozaDestination.HOME.route)
                     }
-                    pendingEditorDraft = null
-                    localTargetVideoId = videoId.takeIf { it.isNotBlank() }
-                    navigateTo(VynozaDestination.HOME.route)
                   },
                   userId = currentUserId,
                   vynozaMusicSource = vynozaMusicRepository,
