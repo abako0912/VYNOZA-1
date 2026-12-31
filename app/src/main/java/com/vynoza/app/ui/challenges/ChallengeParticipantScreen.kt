@@ -103,7 +103,12 @@ fun ChallengeParticipantScreen(
       style = MaterialTheme.typography.labelMedium,
     )
 
-    if (challenge.mode == "in_app_only") {\n      Text(\n        "VYNOZA Originals is coming soon. Secure in-app recording verification is still being completed.",\n        color = MaterialTheme.colorScheme.onSurfaceVariant,\n      )\n    } else if (ownEntry != null) {
+    if (challenge.mode == "in_app_only") {
+      Text(
+        "VYNOZA Originals is coming soon. Secure in-app recording verification is still being completed.",
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+    } else if (ownEntry != null) {
       Surface(
         color = VynozaSurfaceDeep,
         shape = RoundedCornerShape(14.dp),
