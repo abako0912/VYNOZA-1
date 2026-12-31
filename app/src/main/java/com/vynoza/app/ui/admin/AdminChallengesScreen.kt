@@ -125,7 +125,7 @@ fun AdminChallengesScreen(
           OutlinedTextField(value = form.category, onValueChange = { viewModel.updateForm(form.copy(category = it)) }, label = { Text("Category") }, singleLine = true)
           Text("Challenge type")
           Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            FilterChip(selected = form.mode == VynozaChallengeMode.IN_APP_ONLY.wireValue, onClick = { viewModel.updateForm(form.copy(mode = VynozaChallengeMode.IN_APP_ONLY.wireValue)) }, label = { Text("VYNOZA Originals") })
+            FilterChip(selected = form.mode == VynozaChallengeMode.IN_APP_ONLY.wireValue, onClick = {}, enabled = false, label = { Text("VYNOZA Originals • Coming soon") })
             FilterChip(selected = form.mode == VynozaChallengeMode.OPEN_UPLOAD.wireValue, onClick = { viewModel.updateForm(form.copy(mode = VynozaChallengeMode.OPEN_UPLOAD.wireValue)) }, label = { Text("Open upload") })
           }
           Text("Frequency")
@@ -156,7 +156,7 @@ fun AdminChallengesScreen(
               viewModel.updateForm(form.copy(enabled = enabled, status = if (enabled) "active" else "upcoming"))
             })
           }
-          Text("New challenges are disabled by default. Only activate when ready.", style = MaterialTheme.typography.bodySmall)
+          Text("Open Upload is available now. VYNOZA Originals will unlock after secure camera-origin verification is implemented. New challenges are disabled by default; activate only when ready.", style = MaterialTheme.typography.bodySmall)
         }
       },
       confirmButton = { TextButton(enabled = !state.saving, onClick = viewModel::save) { Text(if (state.saving) "Saving…" else "Save") } },
