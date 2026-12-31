@@ -63,8 +63,16 @@ class VynozaChallengesRepository internal constructor(
       ?: throw IllegalStateException("Sign in to use VYNOZA Challenges.")
 
   override fun observeEnabledChallenges(): Flow<List<VynozaChallenge>> = callbackFlow {
-    val registration = firestoreProvider()
-      .collection(COLLECTION_CHALLENGES)
+    var enabledChallenges = emptyList<VynozaChallenge>()
+    var completedChallenges = emptyList<VynozaChallenge>()
+    fun emitChallenges() {
+      trySend((enabledChallenges + completedChallenges)
+        .distinctBy { it.id }
+        .sortedWith(compareBy<VynozaChallenge> { it.startsAt?.toDate()?.time ?: Long.MAX_VALUE }
+          .thenBy { it.title.lowercase() }))
+    }
+    val collection = firestoreProvider().collection(COLLECTION_CHALLENGES)
+    val enabledRegistration = collection
       .whereEqualTo("enabled", true)
       .limit(100)
       .addSnapshotListener(MetadataChanges.INCLUDE) { snapshot, error ->
@@ -73,13 +81,25 @@ class VynozaChallengesRepository internal constructor(
           close(error)
           return@addSnapshotListener
         }
-        val challenges = snapshot?.documents.orEmpty()
-          .mapNotNull(::parseChallenge)
-          .sortedWith(compareBy<VynozaChallenge> { it.startsAt?.toDate()?.time ?: Long.MAX_VALUE }
-            .thenBy { it.title.lowercase() })
-        trySend(challenges)
+        enabledChallenges = snapshot?.documents.orEmpty().mapNotNull(::parseChallenge)
+        emitChallenges()
       }
-    awaitClose { registration.remove() }
+    val completedRegistration = collection
+      .whereIn("status", listOf(VynozaChallengeStatus.CLOSED.wireValue, VynozaChallengeStatus.COMPLETED.wireValue))
+      .limit(100)
+      .addSnapshotListener(MetadataChanges.INCLUDE) { snapshot, error ->
+        if (error != null) {
+          Log.w(TAG, "Completed challenges listener failed: ${error.code}", error)
+          close(error)
+          return@addSnapshotListener
+        }
+        completedChallenges = snapshot?.documents.orEmpty().mapNotNull(::parseChallenge)
+        emitChallenges()
+      }
+    awaitClose {
+      enabledRegistration.remove()
+      completedRegistration.remove()
+    }
   }
 
   override fun observeEntries(challengeId: String): Flow<List<VynozaChallengeEntry>> = callbackFlow {
