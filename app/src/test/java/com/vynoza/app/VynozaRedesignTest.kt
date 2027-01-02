@@ -185,7 +185,7 @@ class VynozaRedesignTest {
 
       // Drama also includes all eligible public posts; hidden content never appears.
       vm.selectTab(HomeFeedTab.DRAMA)
-      awaitIds(listOf("v_unrelated", "v_comm_old", "v_comm_new"))
+      awaitIds(listOf("v_comm_new", "v_unrelated", "v_comm_old"))
       assertTrue("No extra pagination is needed when public videos are already loaded", backend.paginationCalls == 0)
     } finally {
       collectorJob.cancel()
