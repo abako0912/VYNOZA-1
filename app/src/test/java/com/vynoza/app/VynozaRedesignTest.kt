@@ -80,7 +80,7 @@ class VynozaRedesignTest {
   }
 
   @Test
-  fun `home tabs filter drama and community from real public posts only`() {
+  fun `home tabs make every eligible public post discoverable in Drama and Community`() {
     val backend = RedesignFakeSocialBackend(
       videos = listOf(
         VideoPost(id = "v1", authorId = "a1", authorUsername = "alex", caption = "Late night #drama episode 1"),
@@ -108,17 +108,17 @@ class VynozaRedesignTest {
       awaitIds(listOf("v1", "v2", "v3"), ordered = false)
 
       vm.selectTab(HomeFeedTab.DRAMA)
-      awaitIds(listOf("v1"))
+      awaitIds(listOf("v1", "v2", "v3"), ordered = false)
 
       vm.selectTab(HomeFeedTab.COMMUNITY)
-      awaitIds(listOf("v2"))
+      awaitIds(listOf("v1", "v2", "v3"), ordered = false)
     } finally {
       collectorJob.cancel()
     }
   }
 
   @Test
-  fun `drama and community sort newest first, exclude hidden and false substring matches, and paginate on empty initial match`() {
+  fun `drama and community include all visible posts, prioritize relevant posts, and exclude hidden posts`() {
     val backend = RedesignFakeSocialBackend(
       videos = listOf(
         VideoPost(
@@ -179,14 +179,14 @@ class VynozaRedesignTest {
         Thread.sleep(10L)
       }
 
-      // Community sorts newest first and excludes unrelated apartment/factory false matches
+      // Community includes unrelated posts too, while relevant community posts are ranked first.
       vm.selectTab(HomeFeedTab.COMMUNITY)
-      awaitIds(listOf("v_comm_new", "v_comm_old"))
+      awaitIds(listOf("v_comm_new", "v_comm_old", "v_unrelated"))
 
-      // Drama has 0 visible matches initially (hidden one excluded), so it paginates and loads real v_drama_paged
+      // Drama also includes all eligible public posts; hidden content never appears.
       vm.selectTab(HomeFeedTab.DRAMA)
-      awaitIds(listOf("v_drama_paged"))
-      assertTrue("Expected Drama tab switch to trigger pagination", backend.paginationCalls > 0)
+      awaitIds(listOf("v_unrelated", "v_comm_old", "v_comm_new"))
+      assertTrue("No extra pagination is needed when public videos are already loaded", backend.paginationCalls == 0)
     } finally {
       collectorJob.cancel()
     }
