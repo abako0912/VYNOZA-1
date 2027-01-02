@@ -229,12 +229,13 @@ class ForYouFeedShufflingTest {
       val followingOrder = awaitIds { it.size == 5 }
       assertEquals(listOf("a1", "b1", "a2", "b2", "a3"), followingOrder)
 
-      // Drama and Community filters stay preserved.
+      // Both discovery lanes reach every eligible public post, not only keyword matches.
+      val allPublicIds = setOf("a1", "a2", "a3", "b1", "b2")
       vm.selectTab(HomeFeedTab.DRAMA)
-      assertEquals(listOf("a1"), awaitIds { it == listOf("a1") })
+      assertEquals(allPublicIds, awaitIds { it.size == allPublicIds.size }.toSet())
 
       vm.selectTab(HomeFeedTab.COMMUNITY)
-      assertEquals(listOf("b1"), awaitIds { it == listOf("b1") })
+      assertEquals(allPublicIds, awaitIds { it.size == allPublicIds.size }.toSet())
     } finally {
       collector.cancel()
     }
