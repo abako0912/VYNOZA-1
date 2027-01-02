@@ -331,17 +331,9 @@ class HomeViewModel(
                   .filter { (it.authorId in followedIds || it.id == pinnedVideo?.id) && it.authorId !in blockedIds }
                   .sortedByDescending { it.createdAt?.seconds ?: 0L }
               HomeFeedTab.DRAMA ->
-                visiblePublic
-                  .filter { post ->
-                    !post.moderationHidden && matchesCategoryKeywords(post.caption, DRAMA_KEYWORDS)
-                  }
-                  .sortedByDescending { it.createdAt?.seconds ?: 0L }
+                rankDiscoveryVideos(visiblePublic, DRAMA_KEYWORDS)
               HomeFeedTab.COMMUNITY ->
-                visiblePublic
-                  .filter { post ->
-                    !post.moderationHidden && matchesCategoryKeywords(post.caption, COMMUNITY_KEYWORDS)
-                  }
-                  .sortedByDescending { it.createdAt?.seconds ?: 0L }
+                rankDiscoveryVideos(visiblePublic, COMMUNITY_KEYWORDS)
             }
           val creatorProfilesMap =
             creators
@@ -524,15 +516,7 @@ class HomeViewModel(
     _selectedTab.value = tab
     if ((tab == HomeFeedTab.DRAMA || tab == HomeFeedTab.COMMUNITY) && !noMorePaginatedVideos) {
       val currentSuccess = (feedState.value as? UiState.Success)?.data
-      val hasMatches =
-        currentSuccess?.videos?.any { post ->
-          !post.moderationHidden &&
-            matchesCategoryKeywords(
-              post.caption,
-              if (tab == HomeFeedTab.DRAMA) DRAMA_KEYWORDS else COMMUNITY_KEYWORDS,
-            )
-        } == true
-      if (!hasMatches) {
+      if (currentSuccess?.videos.isNullOrEmpty()) {
         loadMoreForYouVideos(force = false)
       }
     }
@@ -822,6 +806,19 @@ class HomeViewModel(
 
     fun defaultSessionSeed(): Long =
       kotlin.random.Random.nextLong() xor System.nanoTime()
+
+    /**
+     * Both discovery lanes are open to every eligible public post. Category relevance
+     * changes ordering only, so creators do not need special hashtags to be discovered.
+     */
+    fun rankDiscoveryVideos(videos: List<VideoPost>, keywords: List<String>): List<VideoPost> =
+      videos
+        .filterNot { it.moderationHidden }
+        .sortedWith(
+          compareByDescending<VideoPost> { matchesCategoryKeywords(it.caption, keywords) }
+            .thenByDescending { (it.likesCount * 2L) + (it.commentsCount * 3L) + it.sharesCount }
+            .thenByDescending { it.createdAt?.seconds ?: 0L }
+        )
 
     fun matchesCategoryKeywords(caption: String, keywords: List<String>): Boolean {
       if (caption.isBlank()) return false
